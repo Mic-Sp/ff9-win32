@@ -119,7 +119,7 @@ All function hotkeys require window focus and trigger on key-down (no repeat).
 | **F7** | Switch between OpenGL and SoftGPU. |
 | **F8** | Cycle post-processing through Off, Warm bloom, and Cool mist. |
 | **F9** | Toggle the FPS overlay (also prints queued audio ms, underruns, and queue resets once per second to stderr). |
-| **F10** | Reserved. |
+| **F10** | Open or close the OpenGL Quick Menu. Press **Esc** to close it. |
 | **F11 / Alt+Enter** | Toggle borderless fullscreen. |
 | **F12** | Save a PNG of the physical drawable to `./screenshots/`. |
 | **Ctrl+F12** | Warp to the Disc 1 World Map. |

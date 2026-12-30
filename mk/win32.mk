@@ -73,29 +73,35 @@ $(WG)/weak_defaults.ld: $(WPORT) $(WG)/tramp_x86.o mk/win32.mk
 	@mv $@.tmp $@
 	@rm -f $@.nm
 
-$(WIN)/ff9.exe: $(WNS) $(WG)/tramp_x86.o $(WPORT) $(WG)/psx_syms_port.ld $(WG)/weak_defaults.ld
-	@echo "LD   $@"
-	@$(WCC) $(WFLAGS) -Wl,--disable-dynamicbase,--disable-reloc-section,--defsym=_psx_ram=0x10000000 \
-		-o $@ $(WNS) $(WG)/tramp_x86.o $(WPORT) $(WG)/psx_syms.ld $(WG)/psx_syms_port.ld $(WG)/weak_defaults.ld -Wl,-Map,$(WIN)/ff9.map -L$(SDL_DIR)/lib -lSDL2 -lm
-
 $(WIN)/psxrel.bin: $(WG)/stamp tools/gen_relocs.py
 	@DECOMP=$(DECOMP) $(PYTHON) tools/gen_relocs.py $(WG)/linkinfo.json $@ $(WG)/relocs_report.txt
 
 WIMGUI := third_party/imgui
 WLAUNCH := $(WIN)/launcher
-WIMGUI_SRC := imgui imgui_draw imgui_tables imgui_widgets backends/imgui_impl_sdl2 backends/imgui_impl_opengl2
-WLAUNCH_OBJ := $(WLAUNCH)/main.o $(addprefix $(WLAUNCH)/imgui/,$(addsuffix .o,$(WIMGUI_SRC)))
-WLAUNCH_FLAGS := -O2 -std=c++17 -Wall -Wextra -I$(WIMGUI) -I$(SDL_DIR)/include/SDL2
+WIMGUI_SRC := imgui imgui_draw imgui_tables imgui_widgets backends/imgui_impl_sdl2
+WIMGUI_OBJ := $(addprefix $(WLAUNCH)/imgui/,$(addsuffix .o,$(WIMGUI_SRC)))
+WLAUNCH_OBJ := $(WLAUNCH)/main.o $(WIMGUI_OBJ) $(WLAUNCH)/imgui/backends/imgui_impl_opengl2.o
+WQUICKMENU_OBJ := $(WIN)/port/win32/gl_quickmenu.o $(WIMGUI_OBJ) $(WLAUNCH)/imgui/backends/imgui_impl_opengl3.o
+WIMGUI_FLAGS := -O2 -std=c++17 -Wall -Wextra -I$(WIMGUI) -I$(SDL_DIR)/include/SDL2
+
+$(WIN)/ff9.exe: $(WNS) $(WG)/tramp_x86.o $(WPORT) $(WQUICKMENU_OBJ) $(WG)/psx_syms_port.ld $(WG)/weak_defaults.ld
+	@echo "LD   $@"
+	@$(WCXX) $(WFLAGS) -static-libgcc -static-libstdc++ -Wl,--disable-dynamicbase,--disable-reloc-section,--defsym=_psx_ram=0x10000000 \
+		-o $@ $(WNS) $(WG)/tramp_x86.o $(WPORT) $(WQUICKMENU_OBJ) $(WG)/psx_syms.ld $(WG)/psx_syms_port.ld $(WG)/weak_defaults.ld -Wl,-Map,$(WIN)/ff9.map -L$(SDL_DIR)/lib -lSDL2 -lm
+
+$(WIN)/port/win32/gl_quickmenu.o: port/win32/gl_quickmenu.cpp mk/win32.mk
+	@mkdir -p $(dir $@)
+	@$(WCXX) $(WIMGUI_FLAGS) -MMD -MP -c $< -o $@
 
 $(WLAUNCH)/main.o: port/win32/launcher/main.cpp mk/win32.mk
 	@mkdir -p $(dir $@)
-	@$(WCXX) $(WLAUNCH_FLAGS) -MMD -MP -c $< -o $@
+	@$(WCXX) $(WIMGUI_FLAGS) -MMD -MP -c $< -o $@
 
 $(WLAUNCH)/imgui/%.o: $(WIMGUI)/%.cpp mk/win32.mk
 	@mkdir -p $(dir $@)
-	@$(WCXX) $(WLAUNCH_FLAGS) -MMD -MP -c $< -o $@
+	@$(WCXX) $(WIMGUI_FLAGS) -MMD -MP -c $< -o $@
 
--include $(WLAUNCH_OBJ:.o=.d)
+-include $(sort $(WLAUNCH_OBJ:.o=.d) $(WQUICKMENU_OBJ:.o=.d))
 
 $(WIN)/ff9_launcher.exe: $(WLAUNCH_OBJ) $(WIN)/port/win32/disc_setup.o
 	@echo "LD   $@"

@@ -30,7 +30,7 @@ const FF9HotkeyDefault ff9_hotkey_defaults[FF9_HOTKEY_COUNT] = {
     {"backend",        "Toggle OpenGL / SoftGPU",          {SDL_SCANCODE_F7, 0}},
     {"shader",         "Cycle post-process shader",        {SDL_SCANCODE_F8, 0}},
     {"fps",            "Toggle FPS overlay",               {SDL_SCANCODE_F9, 0}},
-    {"reserved",       "Reserved",                         {SDL_SCANCODE_F10, 0}},
+    {"quick_menu",     "Toggle Quick Menu",                {SDL_SCANCODE_F10, 0}},
     {"fullscreen",     "Toggle borderless fullscreen",     {SDL_SCANCODE_F11, 0}},
     {"screenshot",     "Save PNG screenshot",              {SDL_SCANCODE_F12, 0}},
     {"warp",           "Warp to the World Map",            {SDL_SCANCODE_F12, KMOD_CTRL}},
@@ -154,6 +154,7 @@ void ff9_load_bindings(FF9Bindings *bindings, const char *path) {
     if (!file) return;
 
     enum { OTHER, KEYBOARD, GAMEPAD, HOTKEYS } section = OTHER;
+    int has_quick_menu_binding = 0;
     char line[512];
     while (fgets(line, sizeof(line), file)) {
         if (!strchr(line, '\n') && !feof(file)) {
@@ -176,9 +177,14 @@ void ff9_load_bindings(FF9Bindings *bindings, const char *path) {
         key = trim(key);
         value = trim(value);
         if (section == HOTKEYS) {
-            for (int i = 0; i < FF9_HOTKEY_COUNT; ++i)
-                if (SDL_strcasecmp(key, ff9_hotkey_defaults[i].id) == 0)
-                    parse_hotkey(value, &bindings->hotkeys[i]);
+            if (!has_quick_menu_binding && SDL_strcasecmp(key, "reserved") == 0)
+                parse_hotkey(value, &bindings->hotkeys[KEY_QUICK_MENU]);
+            for (int i = 0; i < FF9_HOTKEY_COUNT; ++i) {
+                if (SDL_strcasecmp(key, ff9_hotkey_defaults[i].id) != 0) continue;
+                if (parse_hotkey(value, &bindings->hotkeys[i]) && i == KEY_QUICK_MENU)
+                    has_quick_menu_binding = 1;
+                break;
+            }
         } else {
             for (int i = 0; i < FF9_INPUT_COUNT; ++i) {
                 if (SDL_strcasecmp(key, ff9_input_defaults[i].id) != 0) continue;

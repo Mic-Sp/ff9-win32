@@ -58,6 +58,7 @@ static PFNGLBINDVERTEXARRAYPROC p_glBindVertexArray;
 static PFNGLDRAWARRAYSPROC p_glDrawArrays;
 
 static SDL_GLContext gl_ctx;
+static void (*draw_overlay)(void);
 static GLuint prog;
 static GLuint post_prog;
 static GLuint hud_prog;
@@ -733,6 +734,10 @@ void gl_present_shutdown(void) {
     rgba_tex_w = rgba_tex_h = 0;
 }
 
+void gl_present_set_overlay(void (*draw)(void)) {
+    draw_overlay = draw;
+}
+
 void gl_present_request_screenshot(void) {
     screenshot_pending = 1;
 }
@@ -868,6 +873,7 @@ static void draw_quad(SDL_Window *window, GLuint tex, int target_w, int target_h
     }
     /* Draw every toast after readback, including one already active when F12 was pressed. */
     draw_toast(vp_x, vp_y, vp_w, vp_h);
+    if (draw_overlay) draw_overlay();
     SDL_GL_SwapWindow(window);
 }
 

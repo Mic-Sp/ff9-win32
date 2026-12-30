@@ -21,6 +21,7 @@
 
 #include "../controller_config.h"
 #include "../disc_setup.h"
+#include "../launcher_config.h"
 #include "imgui.h"
 #include "backends/imgui_impl_opengl2.h"
 #include "backends/imgui_impl_sdl2.h"
@@ -40,6 +41,9 @@ struct Settings {
     int scale = 2;
     int wide = 1;
     int opengl = 1;
+    int interpolation = 0;
+    int lights = 1;
+    int shader = 0;
     int overrides = 1;
     int models = 1;
     int scenario = Title;
@@ -145,6 +149,9 @@ Settings read_settings(const std::string &ini) {
     if (s.scale == 3) s.scale = 2;
     s.wide = number("widescreen", s.wide, 0, 1);
     s.opengl = number("opengl", s.opengl, 0, 1);
+    s.interpolation = number("interpolation", s.interpolation, 0, 1);
+    s.lights = number("lights", s.lights, 0, 1);
+    s.shader = number("shader", s.shader, 0, 2);
     s.overrides = number("overrides", s.overrides, 0, 1);
     s.models = number("models", s.models, 0, 1);
     s.scenario = number("scenario", s.scenario, Title, World);
@@ -162,7 +169,18 @@ Settings read_settings(const std::string &ini) {
     return s;
 }
 
-bool save_settings(const std::string &dir, const std::string &ini, const Settings &s) {
+void refresh_hotkey_settings(Settings &s, Settings &baseline, const Settings &disk) {
+    int Settings::* const fields[] = {
+        &Settings::scale, &Settings::wide, &Settings::authentic, &Settings::interpolation,
+        &Settings::lights, &Settings::opengl, &Settings::shader, &Settings::show_fps
+    };
+    for (auto field : fields) {
+        if (s.*field == baseline.*field) s.*field = disk.*field;
+        baseline.*field = disk.*field;
+    }
+}
+
+bool write_settings(const std::string &dir, const std::string &ini, const Settings &s) {
     char temp[MAX_PATH];
     if (!GetTempFileNameA(dir.c_str(), "cfg", 0, temp)) return false;
     FILE *file = std::fopen(temp, "wb");
@@ -170,10 +188,12 @@ bool save_settings(const std::string &dir, const std::string &ini, const Setting
     if (file) {
         ok = std::fprintf(file,
             "[launcher]\r\nsource=%s\r\ndata_dir=%s\r\nauthentic=%d\r\nscale=%d\r\nwidescreen=%d\r\n"
-            "opengl=%d\r\noverrides=%d\r\nmodels=%d\r\nscenario=%d\r\nfield=%d\r\nbattle=%d\r\n"
+            "opengl=%d\r\ninterpolation=%d\r\nlights=%d\r\nshader=%d\r\n"
+            "overrides=%d\r\nmodels=%d\r\nscenario=%d\r\nfield=%d\r\nbattle=%d\r\n"
             "disc=%d\r\nworld_pos=%d\r\nworld_x=%d\r\nworld_y=%d\r\nno_movie=%d\r\n"
             "show_fps=%d\r\npad_index=%d\r\ndeadzone=%d\r\nstick_dpad=%d\r\n",
             s.source.c_str(), s.data.c_str(), s.authentic, s.scale, s.wide, s.opengl,
+            s.interpolation, s.lights, s.shader,
             s.overrides, s.models, s.scenario, s.field, s.battle, s.disc, s.world_pos,
             s.world_x, s.world_y, s.no_movie, s.show_fps, s.pad_index, s.deadzone, s.stick_dpad) >= 0;
         if (ok) ok = ff9_write_bindings(file, &s.bindings) != 0;
@@ -183,6 +203,16 @@ bool save_settings(const std::string &dir, const std::string &ini, const Setting
         return true;
     DeleteFileA(temp);
     return false;
+}
+
+bool save_settings(const std::string &dir, const std::string &ini, Settings &s, Settings &baseline) {
+    HANDLE lock = ff9_lock_launcher_config();
+    if (!lock) return false;
+    refresh_hotkey_settings(s, baseline, read_settings(ini));
+    const bool saved = write_settings(dir, ini, s);
+    if (saved) baseline = s;
+    ff9_unlock_launcher_config(lock);
+    return saved;
 }
 
 bool browse_folder(SDL_Window *window, const wchar_t *title, std::string &path, std::string &message) {
@@ -248,7 +278,7 @@ HANDLE launch_game(const std::string &exe, const std::string &cwd, const Setting
     std::string command = quote_argument(exe) + " --data " + quote_argument(s.data);
     if (s.opengl) command += " --gl-backend";
     command += " --scale " + std::to_string(s.scale);
-    command += (s.opengl && s.wide) ? " --aspect 16:9" : " --aspect 4:3";
+    command += s.wide ? " --aspect 16:9" : " --aspect 4:3";
     if (!s.overrides) command += " --no-overrides";
     if (!s.models) command += " --no-models";
     if (s.authentic) command += " --authentic";
@@ -370,6 +400,9 @@ void graphics(Settings &s) {
     int wide = locked ? 0 : s.wide;
     int overrides = locked ? 0 : s.overrides;
     int models = locked ? 0 : s.models;
+    int interpolation = locked ? 0 : s.interpolation;
+    int lights = locked ? 0 : s.lights;
+    int shader = locked ? 0 : s.shader;
     const ImGuiStyle &style = ImGui::GetStyle();
     const float checkbox_pair_width = ImGui::CalcTextSize(".glb model replacements").x +
                                       ImGui::CalcTextSize("Show FPS overlay").x +
@@ -381,10 +414,17 @@ void graphics(Settings &s) {
     if (ImGui::Combo("Internal scale", &scale, "1x\0" "2x\0" "4x\0")) s.scale = 1 << scale;
     ImGui::SetNextItemWidth(180);
     if (ImGui::Combo("Aspect", &wide, "4:3\0" "16:9 Hor+\0")) s.wide = wide;
+    checkbox("60 FPS interpolation", interpolation);
+    checkbox("Dynamic lights", lights);
+    ImGui::SetNextItemWidth(180);
+    ImGui::Combo("Post-processing", &shader, "Off\0Warm bloom\0Cool mist\0");
     checkbox("Texture and background overrides", overrides);
     checkbox(".glb model replacements", models);
     ImGui::EndDisabled();
     if (!locked) {
+        s.interpolation = interpolation;
+        s.lights = lights;
+        s.shader = shader;
         s.overrides = overrides;
         s.models = models;
     }
@@ -535,7 +575,7 @@ int binding_conflict(const FF9Bindings &bindings, BindingGroup group, int index)
 const char *overriding_hotkey(const FF9Bindings &bindings, SDL_Scancode key) {
     if (key == SDL_SCANCODE_UNKNOWN) return nullptr;
     for (int i = 0; i < FF9_HOTKEY_COUNT; ++i)
-        if (i != KEY_RESERVED && bindings.hotkeys[i].key == key && !bindings.hotkeys[i].modifiers)
+        if (bindings.hotkeys[i].key == key && !bindings.hotkeys[i].modifiers)
             return ff9_hotkey_defaults[i].label;
     return nullptr;
 }
@@ -766,6 +806,7 @@ void show_launcher(SDL_Window *window, const std::string &dir) {
     if (!file_present(cwd + "\\port\\win32\\platform.c")) cwd = dir;
 
     Settings s = read_settings(ini);
+    Settings baseline = s;
     s.data = select_game_data(dir, s.data);
     s.source = absolute_path(s.source);
     RuntimeFiles files = check_runtime(dir, exe, s.data);
@@ -811,6 +852,7 @@ void show_launcher(SDL_Window *window, const std::string &dir) {
             GetExitCodeProcess(game, &code);
             CloseHandle(game);
             game = nullptr;
+            refresh_hotkey_settings(s, baseline, read_settings(ini));
             message = code ? "ff9.exe exited with code " + std::to_string(code) + "." : "";
         }
 
@@ -897,7 +939,7 @@ void show_launcher(SDL_Window *window, const std::string &dir) {
 
             ImGui::SameLine();
             if (ImGui::Button("Save settings", ImVec2(save_width, 32))) {
-                message = save_settings(dir, ini, s) ? "Settings saved." : "Could not write ff9_config.ini beside ff9.exe.";
+                message = save_settings(dir, ini, s, baseline) ? "Settings saved." : "Could not write ff9_config.ini beside ff9.exe.";
             }
             ImGui::SameLine();
             ImGui::BeginDisabled(setup.thread != nullptr || game != nullptr || !files.ready());
@@ -905,7 +947,7 @@ void show_launcher(SDL_Window *window, const std::string &dir) {
                 files = check_runtime(dir, exe, s.data);
                 if (!files.ready()) message = "The game files have changed. Check the disc and data paths.";
                 else {
-                    const bool saved = save_settings(dir, ini, s);
+                    const bool saved = save_settings(dir, ini, s, baseline);
                     game = launch_game(exe, cwd, s, message);
                     if (game) message = saved ? "Game running." : "Game running. Could not save ff9_config.ini.";
                 }

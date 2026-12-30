@@ -16,11 +16,13 @@
 #include "gl_backend.h"
 #include "gl_model.h"
 #include "gl_present.h"
+#include "gl_quickmenu.h"
 #include "gl_scene.h"
 #include "gl_world_interp.h"
 #include "gl_battle_interp.h"
 #include "gl_field_interp.h"
 #include "gp0.h"
+#include "launcher_config.h"
 #include "movie_fv.h"
 #include "platform.h"
 #include "psx_display.h"
@@ -40,6 +42,7 @@ extern unsigned char *g_gameState; /* GameState *; mode is u8 at offset 8 */
 
 static const char *data_dir = "disks/us";
 static char pack_path[512];
+static char config_path[MAX_PATH], config_dir[MAX_PATH];
 static SDL_Window *window;
 static unsigned int fv_tex_seq;
 static SDL_GameController *controller;
@@ -56,13 +59,17 @@ static Uint8 hotkey_consumed[SDL_NUM_SCANCODES];
 static int ff_trigger_held;
 static int ff_toggle, ff_hold;
 static int wide_toggle = 1;
-static int gl_backend_ready, gl_backend_on, gl_backend_cli, dump_textures_cli, dump_bg_cli, widescreen_cli;
+static int gl_backend_ready, gl_backend_on, gl_backend_cli, dump_textures_cli, dump_bg_cli;
+static int quick_menu_open;
+static GlQuickMenuCommand quick_menu_command = {FF9_HOTKEY_COUNT, 0};
+static int widescreen_cli = -1;
 static int cli_scenario_kind; /* 0=none, 1=field, 2=battle, 3=world */
 static int cli_scenario_id;
 static int cli_scenario_disc = 1;
 static int cli_world_has_pos, cli_world_x, cli_world_y;
 static int cli_no_movie, cli_scale, cli_authentic, cli_no_overrides, cli_no_models;
 static int cli_show_fps;
+static int config_interp = -1, config_lights = -1, config_shader = -1;
 static void toggle_ps1_authentic_preset(void);
 static unsigned blocked;
 
@@ -285,6 +292,7 @@ static void set_gl_backend(int enable) {
 
 static void shutdown_sdl(void) {
     movie_fv_stop();
+    gl_quickmenu_close();
     if (gl_backend_on) {
         gl_backend_set_active(0);
         psx_softgpu_enable(1);
@@ -338,6 +346,13 @@ int port_wide_wanted(void) {
     return on && (mode == 2 || mode == 3);
 }
 
+static void set_interpolation(int on, int model_on) {
+    gl_world_interp_set_enabled(on);
+    gl_battle_interp_set_enabled(on);
+    gl_field_interp_set_enabled(on);
+    gl_model_set_interp(model_on);
+}
+
 void plat_video_init(void) {
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
@@ -355,8 +370,14 @@ void plat_video_init(void) {
         gl_backend_set_dump_bg_auto(1);
     if (gl_backend_ready && cli_scale)
         gl_backend_set_scale(cli_scale);
-    if (gl_backend_ready && widescreen_cli)
+    if (gl_backend_ready && widescreen_cli > 0)
         gl_backend_set_widescreen(1);
+    if (config_interp >= 0)
+        set_interpolation(config_interp, config_interp);
+    if (gl_backend_ready && config_lights >= 0)
+        gl_backend_set_bg_emissive(config_lights);
+    if (gl_backend_ready && config_shader >= 0)
+        gl_backend_set_shader_mode(config_shader);
     if (gl_backend_ready && cli_no_overrides)
         gl_backend_set_overrides_enabled(0);
     if (gl_backend_ready && cli_no_models)
@@ -504,7 +525,7 @@ static unsigned read_buttons(void) {
 }
 
 unsigned int plat_pad_buttons(int port) {
-    if (port || !focused) return 0;
+    if (port || !focused || quick_menu_open) return 0;
     unsigned bits = read_buttons();
     blocked &= bits;
     return bits & ~blocked;
@@ -699,6 +720,92 @@ typedef struct {
 
 static Ps1AuthenticPreset ps1_authentic;
 
+static char *read_launcher_config(void) {
+    FILE *file = fopen(config_path, "rb");
+    if (!file) return errno == ENOENT ? calloc(1, 1) : NULL;
+
+    const long size = fseek(file, 0, SEEK_END) == 0 ? ftell(file) : -1;
+    char *contents = NULL;
+    if (size >= 0 && fseek(file, 0, SEEK_SET) == 0) {
+        contents = malloc((size_t)size + 1);
+        if (contents) {
+            if (fread(contents, 1, (size_t)size, file) != (size_t)size ||
+                memchr(contents, '\0', (size_t)size)) {
+                free(contents);
+                contents = NULL;
+            } else {
+                contents[size] = '\0';
+            }
+        }
+    }
+    fclose(file);
+    return contents;
+}
+
+static int ini_name_matches(const char *start, const char *end, const char *name) {
+    while (end > start && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r')) --end;
+    return (size_t)(end - start) == strlen(name) && _strnicmp(start, name, end - start) == 0;
+}
+
+static void write_launcher_value(FILE *out, const char *contents, const char *key, int value) {
+    const char *first_newline = strchr(contents, '\n');
+    const char *newline = first_newline && (first_newline == contents || first_newline[-1] != '\r') ? "\n" : "\r\n";
+    const char *line = contents;
+    int in_launcher = 0, saw_launcher = 0, wrote_value = 0;
+    while (*line) {
+        const char *end = strchr(line, '\n');
+        if (!end) end = line + strlen(line);
+        const char *next = *end ? end + 1 : end;
+        const char *start = line;
+        while (start < end && (*start == ' ' || *start == '\t')) ++start;
+        if (*start == '[') {
+            if (in_launcher && !wrote_value) {
+                fprintf(out, "%s=%d%s", key, value, newline);
+                wrote_value = 1;
+            }
+            in_launcher = ini_name_matches(start, end, "[launcher]");
+            saw_launcher |= in_launcher;
+        }
+        const char *equals = in_launcher ? memchr(start, '=', end - start) : NULL;
+        if (equals && ini_name_matches(start, equals, key)) {
+            const char *eol = *end && end > line && end[-1] == '\r' ? end - 1 : end;
+            fprintf(out, "%s=%d", key, value);
+            fwrite(eol, 1, next - eol, out);
+            wrote_value = 1;
+        } else {
+            fwrite(line, 1, next - line, out);
+        }
+        line = next;
+    }
+    if (!wrote_value) {
+        if (line != contents && line[-1] != '\n') fputs(newline, out);
+        if (!saw_launcher) fprintf(out, "[launcher]%s", newline);
+        fprintf(out, "%s=%d%s", key, value, newline);
+    }
+}
+
+static void persist_launcher_value(const char *key, int value) {
+    int saved = 0;
+    HANDLE lock = *config_path ? ff9_lock_launcher_config() : NULL;
+    if (lock) {
+        char *contents = read_launcher_config();
+        char temp[MAX_PATH];
+        if (contents && GetTempFileNameA(config_dir, "cfg", 0, temp)) {
+            FILE *out = fopen(temp, "wb");
+            if (out) {
+                write_launcher_value(out, contents, key, value);
+                const int ok = !ferror(out);
+                if (fclose(out) == 0 && ok)
+                    saved = MoveFileExA(temp, config_path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+            }
+            if (!saved) DeleteFileA(temp);
+        }
+        free(contents);
+        ff9_unlock_launcher_config(lock);
+    }
+    if (!saved) port_log("Could not save %s to ff9_config.ini\n", key);
+}
+
 static void toggle_ps1_authentic_preset(void) {
     if (!ps1_authentic.active) {
         ps1_authentic.scale = gl_backend_scale();
@@ -718,10 +825,7 @@ static void toggle_ps1_authentic_preset(void) {
         wide_toggle = 0;
         sync_world_wide_margin();
         gl_backend_set_shader_mode(0);
-        gl_world_interp_set_enabled(0);
-        gl_battle_interp_set_enabled(0);
-        gl_field_interp_set_enabled(0);
-        gl_model_set_interp(0);
+        set_interpolation(0, 0);
         gl_backend_set_bg_emissive(0);
         gl_backend_set_overrides_enabled(0);
         gl_model_set_enabled(0);
@@ -734,10 +838,7 @@ static void toggle_ps1_authentic_preset(void) {
         wide_toggle = ps1_authentic.legacy_wide;
         sync_world_wide_margin();
         gl_backend_set_shader_mode(ps1_authentic.shader_mode);
-        gl_world_interp_set_enabled(ps1_authentic.interp_60fps);
-        gl_battle_interp_set_enabled(ps1_authentic.interp_60fps);
-        gl_field_interp_set_enabled(ps1_authentic.interp_60fps);
-        gl_model_set_interp(ps1_authentic.model_interp);
+        set_interpolation(ps1_authentic.interp_60fps, ps1_authentic.model_interp);
         gl_backend_set_bg_emissive(ps1_authentic.bg_emissive);
         gl_backend_set_overrides_enabled(ps1_authentic.overrides);
         gl_model_set_enabled(ps1_authentic.models);
@@ -755,8 +856,149 @@ static void toggle_ps1_authentic_preset(void) {
     }
 }
 
-static void run_hotkey(enum FF9Hotkey action) {
+/* While Authentic is active, show and edit the Enhanced settings it will restore. */
+static int graphics_value(enum FF9Hotkey action) {
+    switch (action) {
+    case KEY_SCALE: return ps1_authentic.active ? ps1_authentic.scale : gl_backend_scale();
+    case KEY_ASPECT: return ps1_authentic.active ? ps1_authentic.widescreen : gl_backend_widescreen();
+    case KEY_AUTHENTIC: return ps1_authentic.active;
+    case KEY_INTERP: return ps1_authentic.active ? ps1_authentic.interp_60fps : gl_world_interp_enabled();
+    case KEY_LIGHTS: return ps1_authentic.active ? ps1_authentic.bg_emissive : gl_backend_bg_emissive();
+    case KEY_BACKEND: return gl_backend_on;
+    case KEY_SHADER: return ps1_authentic.active ? ps1_authentic.shader_mode : gl_backend_shader_mode();
+    case KEY_FPS: return gl_present_fps_overlay();
+    default: return 0;
+    }
+}
+
+static void draw_quick_menu(void) {
+    GlQuickMenuState state = {0};
+    for (int action = KEY_SCALE; action <= KEY_FPS; ++action)
+        state.graphics[action] = graphics_value((enum FF9Hotkey)action);
+    state.dumping_textures = gl_backend_dump_textures();
+    state.queued_audio_ms = audio ? SDL_GetQueuedAudioSize(audio) * 1000.0 / (RATE * FRAME_BYTES) : 0.0;
+    state.underruns = audio_underruns;
+    state.queue_resets = audio_queue_resets;
+    state.scene_mode = gl_scene_current_mode();
+    state.field_id = gl_scene_current_field_id();
+    quick_menu_command = gl_quickmenu_draw(&state, &input_bindings);
+}
+
+static void close_quick_menu(void) {
+    if (!quick_menu_open) return;
+    gl_present_set_overlay(NULL);
+    gl_quickmenu_close();
+    quick_menu_open = 0;
+    blocked = read_buttons(); /* Require release of gameplay inputs held when the menu closes. */
+}
+
+static void toggle_quick_menu(void) {
+    if (quick_menu_open) {
+        close_quick_menu();
+        gl_present_toast("Quick Menu Closed");
+    } else if (!gl_backend_on) {
+        gl_present_toast("Quick Menu Needs OpenGL");
+    } else if (gl_quickmenu_open(window)) {
+        quick_menu_open = 1;
+        ff_hold = ff_toggle = 0;
+        gl_present_set_overlay(draw_quick_menu);
+        gl_present_toast("Quick Menu Open");
+    } else {
+        port_log("Could not initialize the OpenGL Quick Menu\n");
+        gl_present_toast("Quick Menu Unavailable");
+    }
+}
+
+static void set_graphics_value(enum FF9Hotkey action, int value) {
     const char *gl_note = gl_backend_on ? "" : " [inactive in SoftGPU]";
+    switch (action) {
+    case KEY_SCALE: {
+        const int next = value;
+        if (ps1_authentic.active) ps1_authentic.scale = next;
+        else gl_backend_set_scale(next);
+        persist_launcher_value("scale", next);
+        char message[24];
+        snprintf(message, sizeof(message), "Resolution: %dx", next);
+        gl_present_toast(message);
+        port_log("GL internal scale: %dx (%dx%d)%s\n", next, 1024 * next, 512 * next, gl_note);
+        break;
+    }
+    case KEY_ASPECT: {
+        const int wide = value;
+        if (ps1_authentic.active) {
+            ps1_authentic.widescreen = wide;
+            ps1_authentic.legacy_wide = 0;
+        } else {
+            wide_toggle = 0;
+            gl_backend_set_widescreen(wide);
+            sync_world_wide_margin();
+        }
+        persist_launcher_value("widescreen", wide);
+        gl_present_toast(wide ? "Widescreen: 16:9" : "Widescreen: 4:3");
+        port_log("GL aspect: %s%s\n", wide ? "16:9 Hor+" : "4:3", gl_note);
+        break;
+    }
+    case KEY_AUTHENTIC:
+        if (value != ps1_authentic.active) toggle_ps1_authentic_preset();
+        persist_launcher_value("authentic", ps1_authentic.active);
+        gl_present_toast(ps1_authentic.active ? "PS1 Authentic: ON" : "PS1 Authentic: OFF");
+        break;
+    case KEY_INTERP: {
+        const int on = value;
+        if (ps1_authentic.active) {
+            ps1_authentic.interp_60fps = on;
+            ps1_authentic.model_interp = on;
+        } else {
+            set_interpolation(on, on);
+        }
+        persist_launcher_value("interpolation", on);
+        gl_present_toast(on ? "60 FPS Interpolation: ON" : "60 FPS Interpolation: OFF");
+        port_log("interp: 60fps %s%s\n", on ? "ON" : "OFF", gl_note);
+        break;
+    }
+    case KEY_LIGHTS: {
+        const int on = value;
+        if (ps1_authentic.active) ps1_authentic.bg_emissive = on;
+        else gl_backend_set_bg_emissive(on);
+        persist_launcher_value("lights", on);
+        gl_present_toast(on ? "Dynamic Lights: ON" : "Dynamic Lights: OFF");
+        port_log("gl_bg: emissive + dynamic lights %s%s\n", on ? "ON" : "OFF", gl_note);
+        break;
+    }
+    case KEY_BACKEND:
+        if (gl_backend_ready) {
+            if (!value) close_quick_menu();
+            set_gl_backend(value);
+            persist_launcher_value("opengl", gl_backend_on);
+        }
+        gl_present_toast(gl_backend_on ? "Renderer: OpenGL" : "Renderer: SoftGPU");
+        break;
+    case KEY_SHADER: {
+        static const char *const names[] = {"off (vanilla)", "warm bloom + vignette", "cool mist + contrast"};
+        const int next = value;
+        if (ps1_authentic.active) ps1_authentic.shader_mode = next;
+        else gl_backend_set_shader_mode(next);
+        persist_launcher_value("shader", next);
+        char message[32];
+        snprintf(message, sizeof(message), "Shader: %s", names[next]);
+        gl_present_toast(message);
+        port_log("GL post-shader mode: %d (%s)%s\n", next, names[next], gl_note);
+        break;
+    }
+    case KEY_FPS: {
+        const int on = value;
+        gl_present_set_fps_overlay(on);
+        persist_launcher_value("show_fps", on);
+        gl_present_toast(on ? "FPS Overlay: ON" : "FPS Overlay: OFF");
+        port_log("hud: fps overlay %s\n", on ? "ON" : "OFF");
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+static void run_hotkey(enum FF9Hotkey action) {
     switch (action) {
     case KEY_HELP:
         print_hotkeys();
@@ -765,72 +1007,29 @@ static void run_hotkey(enum FF9Hotkey action) {
         gl_backend_set_dump_textures(!gl_backend_dump_textures());
         const int on = gl_backend_dump_textures();
         gl_present_toast(on ? "Texture Dump: ON" : "Texture Dump: OFF");
-        port_log("Texture dump: %s%s\n", on ? "ON" : "OFF", gl_note);
+        port_log("Texture dump: %s%s\n", on ? "ON" : "OFF", gl_backend_on ? "" : " [inactive in SoftGPU]");
         break;
     }
     case KEY_SCALE: {
-        const int cur = gl_backend_scale();
-        const int next = cur == 1 ? 2 : cur == 2 ? 4 : 1;
-        gl_backend_set_scale(next);
-        char message[24];
-        snprintf(message, sizeof(message), "Resolution: %dx", gl_backend_scale());
-        gl_present_toast(message);
-        port_log("GL internal scale: %dx (%dx%d)%s\n", next, 1024 * next, 512 * next, gl_note);
+        const int cur = graphics_value(action);
+        set_graphics_value(action, cur == 1 ? 2 : cur == 2 ? 4 : 1);
         break;
     }
-    case KEY_ASPECT: {
-        const int wide = !gl_backend_widescreen();
-        wide_toggle = 0;
-        gl_backend_set_widescreen(wide);
-        sync_world_wide_margin();
-        gl_present_toast(wide ? "Widescreen: 16:9" : "Widescreen: 4:3");
-        port_log("GL aspect: %s%s\n", wide ? "16:9 Hor+" : "4:3", gl_note);
+    case KEY_SHADER:
+        set_graphics_value(action, (graphics_value(action) + 1) % 3);
         break;
-    }
+    case KEY_ASPECT:
     case KEY_AUTHENTIC:
-        toggle_ps1_authentic_preset();
-        gl_present_toast(ps1_authentic.active ? "PS1 Authentic: ON" : "PS1 Authentic: OFF");
-        break;
-    case KEY_INTERP: {
-        const int on = !gl_world_interp_enabled();
-        gl_world_interp_set_enabled(on);
-        gl_battle_interp_set_enabled(on);
-        gl_field_interp_set_enabled(on);
-        gl_model_set_interp(on);
-        gl_present_toast(on ? "60 FPS Interpolation: ON" : "60 FPS Interpolation: OFF");
-        port_log("interp: 60fps %s%s\n", on ? "ON" : "OFF", gl_note);
-        break;
-    }
-    case KEY_LIGHTS: {
-        const int on = !gl_backend_bg_emissive();
-        gl_backend_set_bg_emissive(on);
-        gl_present_toast(on ? "Dynamic Lights: ON" : "Dynamic Lights: OFF");
-        port_log("gl_bg: emissive + dynamic lights %s%s\n", on ? "ON" : "OFF", gl_note);
-        break;
-    }
+    case KEY_INTERP:
+    case KEY_LIGHTS:
     case KEY_BACKEND:
-        set_gl_backend(!gl_backend_on);
-        gl_present_toast(gl_backend_on ? "Renderer: OpenGL" : "Renderer: SoftGPU");
+    case KEY_FPS:
+        set_graphics_value(action, !graphics_value(action));
         break;
-    case KEY_SHADER: {
-        static const char *const names[] = {"off (vanilla)", "warm bloom + vignette", "cool mist + contrast"};
-        const int next = (gl_backend_shader_mode() + 1) % (int)SDL_arraysize(names);
-        gl_backend_set_shader_mode(next);
-        char message[32];
-        snprintf(message, sizeof(message), "Shader: %s", names[next]);
-        gl_present_toast(message);
-        port_log("GL post-shader mode: %d (%s)%s\n", next, names[next], gl_note);
+    case KEY_QUICK_MENU:
+        toggle_quick_menu();
         break;
-    }
-    case KEY_FPS: {
-        const int on = !gl_present_fps_overlay();
-        gl_present_set_fps_overlay(on);
-        gl_present_toast(on ? "FPS Overlay: ON" : "FPS Overlay: OFF");
-        port_log("hud: fps overlay %s\n", on ? "ON" : "OFF");
-        break;
-    }
     case FF9_HOTKEY_COUNT:
-    case KEY_RESERVED:
         break;
     case KEY_FULLSCREEN:
     case KEY_FULLSCREEN_ALT: {
@@ -862,8 +1061,9 @@ static void handle_hotkey(const SDL_Keysym *keysym) {
     const FF9Chord chord = {keysym->scancode, ff9_hotkey_modifiers(keysym->mod)};
     for (int i = 0; i < FF9_HOTKEY_COUNT; ++i) {
         if (ff9_same_hotkey(chord, input_bindings.hotkeys[i])) {
+            if (quick_menu_open && i == KEY_FAST_FORWARD) return; /* Tab navigates the menu. */
             /* A shortcut takes precedence over gameplay until its key is released. */
-            if (i != KEY_RESERVED) hotkey_consumed[chord.key] = 1;
+            hotkey_consumed[chord.key] = 1;
             run_hotkey((enum FF9Hotkey)i);
             return;
         }
@@ -874,12 +1074,20 @@ static void events(void) {
     SDL_Event e;
     while (SDL_PollEvent(&e)) {
         if (e.type == SDL_QUIT) exit(0);
+        if (e.type == SDL_KEYDOWN && !e.key.repeat && focused) {
+            if (quick_menu_open && e.key.keysym.scancode == SDL_SCANCODE_ESCAPE) {
+                hotkey_consumed[SDL_SCANCODE_ESCAPE] = 1;
+                toggle_quick_menu();
+            } else {
+                handle_hotkey(&e.key.keysym);
+            }
+        }
+        if (quick_menu_open && (e.type != SDL_KEYDOWN || !hotkey_consumed[e.key.keysym.scancode]))
+            gl_quickmenu_process_event(&e);
         if (e.type == SDL_KEYUP) {
             hotkey_consumed[e.key.keysym.scancode] = 0;
             if (e.key.keysym.scancode == input_bindings.hotkeys[KEY_FAST_FORWARD].key) ff_hold = 0;
         }
-        if (e.type == SDL_KEYDOWN && !e.key.repeat && focused)
-            handle_hotkey(&e.key.keysym);
         if (e.type == SDL_WINDOWEVENT) {
             if (e.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
                 focused = 0;
@@ -893,7 +1101,7 @@ static void events(void) {
             }
         }
         const int ff_button = input_bindings.gamepad[FF9_PAD_FAST_FORWARD];
-        if (e.type == SDL_CONTROLLERBUTTONDOWN && focused && controller &&
+        if (e.type == SDL_CONTROLLERBUTTONDOWN && !quick_menu_open && focused && controller &&
             e.cbutton.button == ff_button &&
             e.cbutton.which == SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(controller))) {
             ff_toggle = !ff_toggle;
@@ -903,7 +1111,7 @@ static void events(void) {
             const int trigger = ff9_trigger_binding((SDL_GameControllerAxis)e.caxis.axis);
             if (trigger != FF9_PAD_UNBOUND && trigger == ff_button) {
                 const int pressed = e.caxis.value > FF9_PAD_TRIGGER_THRESHOLD;
-                if (focused && pressed && !ff_trigger_held) ff_toggle = !ff_toggle;
+                if (!quick_menu_open && focused && pressed && !ff_trigger_held) ff_toggle = !ff_toggle;
                 ff_trigger_held = pressed;
             }
         }
@@ -1120,6 +1328,15 @@ void plat_wait_frame(void) {
         present();
         gl_battle_interp_post_present();
         gl_field_interp_post_present();
+        /* Apply UI changes after composition and any movie-frame lock have finished. */
+        if (quick_menu_open && quick_menu_command.action != FF9_HOTKEY_COUNT) {
+            const GlQuickMenuCommand command = quick_menu_command;
+            quick_menu_command.action = FF9_HOTKEY_COUNT;
+            if (command.action >= KEY_SCALE && command.action <= KEY_FPS)
+                set_graphics_value(command.action, command.value);
+            else
+                run_hotkey(command.action);
+        }
     }
     vsync_sub_frame++;
     const double hz = (double)SDL_GetPerformanceFrequency();
@@ -1155,22 +1372,38 @@ void plat_wait_frame(void) {
     }
 }
 
-static void load_input_bindings(void) {
-    char path[MAX_PATH];
-    const DWORD length = GetModuleFileNameA(NULL, path, sizeof(path));
-    char *name = length && length < sizeof(path) ? strrchr(path, '\\') : NULL;
+static int launcher_number(const char *key, int fallback, int min, int max) {
+    char value[32];
+    const DWORD size = GetPrivateProfileStringA("launcher", key, "", value, sizeof(value), config_path);
+    int parsed;
+    return size < sizeof(value) - 1 && parse_int_strict(value, min, max, &parsed) ? parsed : fallback;
+}
+
+static void load_launcher_config(void) {
+    const DWORD length = GetModuleFileNameA(NULL, config_dir, sizeof(config_dir));
+    char *name = length && length < sizeof(config_dir) ? strrchr(config_dir, '\\') : NULL;
     static const char ini[] = "ff9_config.ini";
-    if (name && (size_t)(name + 1 - path) + sizeof(ini) <= sizeof(path)) {
-        memcpy(name + 1, ini, sizeof(ini));
-        ff9_load_bindings(&input_bindings, path);
-    } else {
+    if (!name || (size_t)(name + 1 - config_dir) + sizeof(ini) > sizeof(config_path)) {
         ff9_load_bindings(&input_bindings, NULL);
+        return;
     }
+    name[1] = '\0';
+    snprintf(config_path, sizeof(config_path), "%s%s", config_dir, ini);
+    ff9_load_bindings(&input_bindings, config_path);
+    cli_scale = launcher_number("scale", 0, 1, 4);
+    if (cli_scale == 3) cli_scale = 2;
+    widescreen_cli = launcher_number("widescreen", -1, 0, 1);
+    cli_authentic = launcher_number("authentic", 0, 0, 1);
+    config_interp = launcher_number("interpolation", -1, 0, 1);
+    config_lights = launcher_number("lights", -1, 0, 1);
+    gl_backend_cli = launcher_number("opengl", 0, 0, 1);
+    config_shader = launcher_number("shader", -1, 0, 2);
+    cli_show_fps = launcher_number("show_fps", 0, 0, 1);
 }
 
 int main(int argc, char **argv) {
     win32_startup();
-    load_input_bindings();
+    load_launcher_config();
     const char *setup_src_dir = NULL;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
@@ -1302,10 +1535,7 @@ int main(int argc, char **argv) {
             }
             const char *asp = argv[++i];
             if (!strcmp(asp, "16:9")) widescreen_cli = 1;
-            else if (!strcmp(asp, "4:3")) {
-                widescreen_cli = 0;
-                wide_toggle = 0;
-            }
+            else if (!strcmp(asp, "4:3")) widescreen_cli = 0;
             else {
                 fprintf(stderr, "Unsupported --aspect '%s' (expected 16:9 or 4:3)\n", asp);
                 print_usage(argv[0]);
@@ -1320,6 +1550,7 @@ int main(int argc, char **argv) {
     if (setup_src_dir) {
         return disc_setup_run(setup_src_dir, data_dir) ? 0 : 1;
     }
+    if (widescreen_cli >= 0) wide_toggle = widescreen_cli;
     locate_pack();
     plat_mkdir(plat_save_dir());
     if (cli_scenario_kind != 0 && !arm_cli_scenario()) {

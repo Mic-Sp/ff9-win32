@@ -9,6 +9,7 @@
 
 int gl_present_init(SDL_Window *window);
 void gl_present_shutdown(void);
+void gl_present_set_overlay(void (*draw)(void));
 void gl_present_vram(SDL_Window *window, const uint16_t *src, int stride_hw,
                      int w, int h, int is_rgb24, int target_w, int target_h);
 void gl_present_rgba(SDL_Window *window, const void *rgba,
