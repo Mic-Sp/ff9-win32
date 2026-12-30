@@ -75,6 +75,7 @@ void gl_scene_log_summary(void);
 void gl_scene_dump_bones(void);
 int gl_scene_current_mode(void);
 int gl_scene_current_field_id(void);
+int gl_scene_peek_field_id(void);
 int gl_scene_current_field_offset(int *out_ofx, int *out_ofy);
 int gl_scene_field_offset_for_buffer(int draw_x, int draw_y, int *out_ofx, int *out_ofy);
 int gl_scene_current_bg_camera_id(void);

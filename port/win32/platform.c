@@ -49,6 +49,8 @@ static int pad_stick_dpad = 1;
 static SDL_AudioDeviceID audio;
 static int focused, playing;
 static unsigned audio_underruns, audio_queue_resets;
+static unsigned audio_ramp_done;
+static int audio_playing_gameplay;
 static FF9Bindings input_bindings;
 static Uint8 hotkey_consumed[SDL_NUM_SCANCODES];
 static int ff_trigger_held;
@@ -319,8 +321,9 @@ static void find_controller(void) {
 enum {
     RATE = 44100,
     FRAME_BYTES = 2 * sizeof(short),
-    BUFFER_BYTES = 3 * RATE / 60 * FRAME_BYTES,
-    MAX_QUEUE_BYTES = 4 * BUFFER_BYTES,
+    AUDIO_TARGET_BYTES = 80 * RATE / 1000 * FRAME_BYTES,
+    MAX_QUEUE_BYTES = 200 * RATE / 1000 * FRAME_BYTES,
+    AUDIO_RAMP_FRAMES = 8 * RATE / 1000,
     FF_SCALE = 3
 };
 
@@ -363,6 +366,8 @@ void plat_video_init(void) {
         set_gl_backend(1);
     if (gl_backend_ready && cli_authentic)
         toggle_ps1_authentic_preset();
+    if (gl_backend_ready && cli_scenario_kind == 1)
+        gl_backend_prewarm_field(cli_scenario_id);
     if (cli_show_fps) {
         gl_present_set_fps_overlay(1);
         port_log("hud: fps overlay ON (startup)\n");
@@ -376,21 +381,49 @@ void plat_video_init(void) {
         port_log("Controller unavailable: %s\n", SDL_GetError());
     }
 
-    SDL_AudioSpec spec = {.freq = RATE, .format = AUDIO_S16SYS, .channels = 2, .samples = 512};
+    SDL_AudioSpec spec = {.freq = RATE, .format = AUDIO_S16SYS, .channels = 2, .samples = 1024};
     if (SDL_InitSubSystem(SDL_INIT_AUDIO) == 0)
         audio = SDL_OpenAudioDevice(NULL, 0, &spec, NULL, 0);
     if (!audio) port_log("Audio unavailable: %s\n", SDL_GetError());
+}
+
+static int audio_in_gameplay(void) {
+    if (!g_gameState || gl_scene_current_mode() == 0)
+        return 0;
+
+    /* GameState.gameData at 0x1C points to a block beginning with GameData.flags. */
+    const unsigned char *game_data;
+    memcpy(&game_data, g_gameState + 0x1c, sizeof(game_data));
+    if (!game_data)
+        return 0;
+    Uint32 flags;
+    memcpy(&flags, game_data, sizeof(flags));
+    if (flags & 0x100u) /* GD_PAUSED */
+        return 0;
+
+    int hidden;
+    gl_scene_current_fade(NULL, NULL, NULL, NULL, &hidden);
+    return !hidden;
+}
+
+static void audio_rebuffer(void) {
+    SDL_PauseAudioDevice(audio, 1);
+    playing = 0;
+    audio_playing_gameplay = 0;
+    audio_ramp_done = 0;
 }
 
 void plat_audio_samples(const short *samples, unsigned frames) {
     if (!audio || !frames) return;
     if (fast_forward_active()) {
         if (!ff_audio_muted) {
+            audio_rebuffer();
             SDL_ClearQueuedAudio(audio);
             ff_audio_muted = 1;
         }
         return;
     }
+    ff_audio_muted = 0;
 
     const unsigned max_frames = MAX_QUEUE_BYTES / FRAME_BYTES;
     if (frames > max_frames) {
@@ -401,34 +434,32 @@ void plat_audio_samples(const short *samples, unsigned frames) {
     const Uint32 queued = SDL_GetQueuedAudioSize(audio);
     if (queued > MAX_QUEUE_BYTES - bytes) {
         /* SDL clears the whole queue. Refill the usual prebuffer before resuming. */
-        SDL_PauseAudioDevice(audio, 1);
+        audio_rebuffer();
         SDL_ClearQueuedAudio(audio);
-        playing = 0;
         audio_queue_resets++;
-    } else if (!queued && playing && !ff_audio_muted) {
-        /* Count an empty software queue at refill, excluding the intentional fast-forward drain. */
-        audio_underruns++;
+    } else if (!queued && playing) {
+        if (audio_playing_gameplay && audio_in_gameplay())
+            audio_underruns++;
+        audio_rebuffer();
     }
 
-    const void *src = samples;
-    if (ff_audio_muted) {
-        static short fade_in[512 * 2];
-        if (frames <= 512) {
-            memcpy(fade_in, samples, bytes);
-            const unsigned ramp = frames < 64 ? frames : 64;
-            for (unsigned i = 0; i < ramp; i++) {
-                fade_in[i * 2 + 0] = (short)((int)fade_in[i * 2 + 0] * (int)i / (int)ramp);
-                fade_in[i * 2 + 1] = (short)((int)fade_in[i * 2 + 1] * (int)i / (int)ramp);
-            }
-            src = fade_in;
-        }
-        ff_audio_muted = 0;
+    /* Fade the front of the prebuffer across SPU submissions. The queued PCM
+     * begins at silence even if the first submission is only a few frames. */
+    const unsigned fade_frames = SDL_min(frames, AUDIO_RAMP_FRAMES - audio_ramp_done);
+    short fade_in[AUDIO_RAMP_FRAMES * 2];
+    for (unsigned i = 0; i < fade_frames; i++) {
+        const int gain = (int)(audio_ramp_done + i);
+        fade_in[i * 2] = (short)((int)samples[i * 2] * gain / (AUDIO_RAMP_FRAMES - 1));
+        fade_in[i * 2 + 1] = (short)((int)samples[i * 2 + 1] * gain / (AUDIO_RAMP_FRAMES - 1));
     }
-    if (SDL_QueueAudio(audio, src, bytes) < 0) {
+    audio_ramp_done += fade_frames;
+    if ((fade_frames && SDL_QueueAudio(audio, fade_in, fade_frames * FRAME_BYTES) < 0) ||
+        (frames > fade_frames &&
+         SDL_QueueAudio(audio, samples + fade_frames * 2, (frames - fade_frames) * FRAME_BYTES) < 0)) {
         port_log("Audio queue failed: %s\n", SDL_GetError());
         SDL_CloseAudioDevice(audio);
         audio = 0;
-    } else if (!playing && SDL_GetQueuedAudioSize(audio) >= BUFFER_BYTES) {
+    } else if (!playing && SDL_GetQueuedAudioSize(audio) >= AUDIO_TARGET_BYTES) {
         SDL_PauseAudioDevice(audio, 0);
         playing = 1;
     }
@@ -1045,6 +1076,15 @@ void plat_wait_frame(void) {
     if (cli_no_movie)
         port_movie_request_skip();
     gl_scene_tick_dev_warp();
+    if (gl_backend_ready) {
+        static int last_prewarm_field = -1;
+        const int peek_fid = gl_scene_peek_field_id();
+        if (peek_fid >= 0 && peek_fid != last_prewarm_field) {
+            last_prewarm_field = peek_fid;
+            gl_backend_prewarm_field(peek_fid);
+        }
+        gl_backend_pump_async(4);
+    }
     const int ff = fast_forward_active();
     gl_backend_set_fast_forward(ff);
     gl_present_set_fast_forward(ff);
@@ -1069,13 +1109,18 @@ void plat_wait_frame(void) {
     const double hz = (double)SDL_GetPerformanceFrequency();
     double now = (double)SDL_GetPerformanceCounter();
     /* Tighten catch-up lag under fast-forward so a brief World Map chunk-load
-     * spike doesn't trigger a multi-frame zero-sleep burst/rubber-band. */
-    const double max_lag = ff ? (hz / 60.0) : (hz / 15.0);
-    if (!deadline || now - deadline > max_lag) deadline = now;
-    /* A 50 ms cushion absorbs device-buffer jitter. Correct clock skew by at most 2%. */
+     * spike doesn't trigger a multi-frame zero-sleep burst/rubber-band. In
+     * normal mode keep max_lag above the 80 ms audio cushion (and below the
+     * 200 ms overflow cap) and clamp rather than dropping all elapsed time so
+     * field-load stalls refill the audio queue instead of sleeping it dry. */
+    const double max_lag = ff ? (hz / 60.0) : (hz / 8.0);
+    if (!deadline) deadline = now;
+    else if (now - deadline > max_lag) deadline = ff ? now : (now - max_lag);
+    /* An 80 ms cushion absorbs short load stalls. Correct clock skew by at most 2%. */
     double scale = 1.0;
     if (!ff && audio && playing) {
-        double error = (double)SDL_GetQueuedAudioSize(audio) / BUFFER_BYTES - 1.0;
+        audio_playing_gameplay = audio_in_gameplay();
+        double error = (double)SDL_GetQueuedAudioSize(audio) / AUDIO_TARGET_BYTES - 1.0;
         scale += SDL_clamp(error * 0.04, -0.02, 0.02);
     }
     if (audio && gl_present_fps_overlay() && now >= next_audio_log) {

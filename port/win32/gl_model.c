@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "gl_model.h"
+#include "mod_worker.h"
 #include "psx_runtime.h"
 
 enum {
@@ -54,6 +55,9 @@ typedef struct {
     GLuint emissive_tex;
     float emissive_factor[3];
     float emissive_strength;
+    int tex_idx;
+    int normal_tex_idx;
+    int emissive_tex_idx;
     int skin_idx; /* -1 for unskinned static primitives */
 } GlModelPrim;
 
@@ -95,7 +99,7 @@ typedef struct {
 
 typedef struct {
     uint16_t model_id;
-    int8_t state; /* 0 = empty, 1 = loaded, -1 = miss/error */
+    int8_t state; /* 0 = empty, 1 = loaded, 2 = loading (worker), -1 = miss/error */
     GLuint vao;
     GLuint vbo;
     GLuint ebo;
@@ -448,17 +452,18 @@ static void shutdown_img_api(void) {
     img_api_state = 0;
 }
 
-static GLuint upload_embedded_image(const uint8_t *bytes, uint32_t len) {
+/* Mod worker thread: decode embedded PNG/JPEG bytes via ole32 + GDI+. No GL calls. */
+static uint8_t *decode_embedded_image(const uint8_t *bytes, uint32_t len, int *out_w, int *out_h) {
     if (!bytes || len == 0 || !ensure_img_api())
-        return 0;
+        return NULL;
 
     HGLOBAL hmem = GlobalAlloc(GMEM_MOVEABLE, (SIZE_T)len);
     if (!hmem)
-        return 0;
+        return NULL;
     void *locked = GlobalLock(hmem);
     if (!locked) {
         GlobalFree(hmem);
-        return 0;
+        return NULL;
     }
     memcpy(locked, bytes, (size_t)len);
     GlobalUnlock(hmem);
@@ -466,20 +471,20 @@ static GLuint upload_embedded_image(const uint8_t *bytes, uint32_t len) {
     void *stream = NULL;
     if (p_CreateStreamOnHGlobal(hmem, TRUE, &stream) != 0 || !stream) {
         GlobalFree(hmem);
-        return 0;
+        return NULL;
     }
 
     void *bmp = NULL;
     const int st = p_GdipCreateBitmapFromStream(stream, &bmp);
     ((ComObj *)stream)->vtbl->Release(stream);
     if (st != 0 || !bmp)
-        return 0;
+        return NULL;
 
     UINT w = 0, h = 0;
     if (p_GdipGetImageWidth(bmp, &w) != 0 || p_GdipGetImageHeight(bmp, &h) != 0 ||
         w == 0 || h == 0 || w > 4096 || h > 4096) {
         p_GdipDisposeImage(bmp);
-        return 0;
+        return NULL;
     }
 
     GpRectM rect = { 0, 0, (INT)w, (INT)h };
@@ -487,14 +492,14 @@ static GLuint upload_embedded_image(const uint8_t *bytes, uint32_t len) {
     memset(&bd, 0, sizeof(bd));
     if (p_GdipBitmapLockBits(bmp, &rect, 1u, 0x26200A, &bd) != 0 || !bd.Scan0) {
         p_GdipDisposeImage(bmp);
-        return 0;
+        return NULL;
     }
 
     uint8_t *rgba = (uint8_t *)malloc((size_t)w * (size_t)h * 4u);
     if (!rgba) {
         p_GdipBitmapUnlockBits(bmp, &bd);
         p_GdipDisposeImage(bmp);
-        return 0;
+        return NULL;
     }
 
     for (UINT y = 0; y < h; y++) {
@@ -510,7 +515,15 @@ static GLuint upload_embedded_image(const uint8_t *bytes, uint32_t len) {
 
     p_GdipBitmapUnlockBits(bmp, &bd);
     p_GdipDisposeImage(bmp);
+    if (out_w) *out_w = (int)w;
+    if (out_h) *out_h = (int)h;
+    return rgba;
+}
 
+/* Main thread: GL upload of a decoded embedded model texture. */
+static GLuint upload_model_rgba(const uint8_t *rgba, int w, int h) {
+    if (!rgba || w <= 0 || h <= 0)
+        return 0;
     GLuint tex = 0;
     p_glGenTextures(1, &tex);
     p_glActiveTexture(GL_TEXTURE0);
@@ -524,7 +537,6 @@ static GLuint upload_embedded_image(const uint8_t *bytes, uint32_t len) {
     p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)w, (GLsizei)h, 0,
                    GL_RGBA, GL_UNSIGNED_BYTE, rgba);
     p_glBindTexture(GL_TEXTURE_2D, 0);
-    free(rgba);
     return tex;
 }
 
@@ -1343,6 +1355,30 @@ static void normal_mat3_from_mat4(const float m[16], float n[9]) {
 /* ---- GLB accessors & geometry builder ---------------------------------- */
 
 typedef struct {
+    uint8_t *rgba;
+    int w, h;
+    uint8_t tried;
+} GlbCpuImage;
+
+typedef struct {
+    GlModelVtx *verts;
+    uint32_t vert_count;
+    uint32_t *indices;
+    uint32_t idx_count;
+    GlModelPrim *prims;
+    uint32_t prim_count;
+    GlbCpuImage *imgs;
+    uint32_t img_count;
+    GlModelNode *nodes;
+    int *node_order;
+    uint32_t node_count;
+    GlModelSkin *skins;
+    uint32_t skin_count;
+    GlAnimClip *anims;
+    uint32_t anim_count;
+} GlbCpuModel;
+
+typedef struct {
     const uint8_t *bin;
     uint32_t bin_len;
     const JVal *buffer_views;
@@ -1365,7 +1401,7 @@ typedef struct {
     uint32_t prim_count;
     uint32_t prim_cap;
 
-    GLuint *img_tex;
+    GlbCpuImage *img_cpu;
     uint32_t img_count;
 
     GlModelSkin *skins;
@@ -1493,30 +1529,31 @@ static uint32_t read_acc_index(const AccView *av, uint32_t i) {
     return read_acc_uint_comp(av, i, 0);
 }
 
-static GLuint load_gltf_tex_info(GlbBuild *b, const JVal *tex_info) {
-    if (!tex_info) return 0;
+static int load_gltf_tex_info(GlbBuild *b, const JVal *tex_info) {
+    if (!tex_info || !b->img_cpu) return -1;
     const int tex_idx = j_int(j_get(tex_info, "index"), -1);
     const JVal *tex_obj = (tex_idx >= 0) ? j_at(b->textures, (size_t)tex_idx) : NULL;
-    if (!tex_obj) return 0;
+    if (!tex_obj) return -1;
     const int img_idx = j_int(j_get(tex_obj, "source"), -1);
     if (img_idx < 0 || (uint32_t)img_idx >= b->img_count)
-        return 0;
+        return -1;
 
-    if (b->img_tex[img_idx] != 0)
-        return b->img_tex[img_idx];
-
-    const JVal *img = j_at(b->images, (size_t)img_idx);
-    const int bv_idx = j_int(j_get(img, "bufferView"), -1);
-    const JVal *bv = (bv_idx >= 0) ? j_at(b->buffer_views, (size_t)bv_idx) : NULL;
-    if (!bv) return 0;
-    const int off_i = j_int(j_get(bv, "byteOffset"), 0);
-    const int len_i = j_int(j_get(bv, "byteLength"), 0);
-    if (off_i < 0 || len_i <= 0 || (uint64_t)off_i + (uint64_t)len_i > (uint64_t)b->bin_len)
-        return 0;
-
-    GLuint gl_tex = upload_embedded_image(b->bin + (size_t)off_i, (uint32_t)len_i);
-    b->img_tex[img_idx] = gl_tex;
-    return gl_tex;
+    if (!b->img_cpu[img_idx].tried) {
+        b->img_cpu[img_idx].tried = 1;
+        const JVal *img = j_at(b->images, (size_t)img_idx);
+        const int bv_idx = j_int(j_get(img, "bufferView"), -1);
+        const JVal *bv = (bv_idx >= 0) ? j_at(b->buffer_views, (size_t)bv_idx) : NULL;
+        if (bv) {
+            const int off_i = j_int(j_get(bv, "byteOffset"), 0);
+            const int len_i = j_int(j_get(bv, "byteLength"), 0);
+            if (off_i >= 0 && len_i > 0 && (uint64_t)off_i + (uint64_t)len_i <= (uint64_t)b->bin_len) {
+                b->img_cpu[img_idx].rgba = decode_embedded_image(
+                    b->bin + (size_t)off_i, (uint32_t)len_i,
+                    &b->img_cpu[img_idx].w, &b->img_cpu[img_idx].h);
+            }
+        }
+    }
+    return b->img_cpu[img_idx].rgba ? img_idx : -1;
 }
 
 static void load_material_props(GlbBuild *b, int mat_idx, GlModelPrim *gp) {
@@ -1527,6 +1564,9 @@ static void load_material_props(GlbBuild *b, int mat_idx, GlModelPrim *gp) {
     gp->emissive_tex = 0;
     gp->emissive_factor[0] = gp->emissive_factor[1] = gp->emissive_factor[2] = 0.0f;
     gp->emissive_strength = 1.0f;
+    gp->tex_idx = -1;
+    gp->normal_tex_idx = -1;
+    gp->emissive_tex_idx = -1;
 
     if (mat_idx < 0) return;
     const JVal *mat = j_at(b->materials, (size_t)mat_idx);
@@ -1539,18 +1579,18 @@ static void load_material_props(GlbBuild *b, int mat_idx, GlModelPrim *gp) {
             for (int i = 0; i < 4; i++)
                 gp->base_color[i] = (float)j_num(bcf->u.arr.items[i], 1.0);
         }
-        gp->tex = load_gltf_tex_info(b, j_get(pbr, "baseColorTexture"));
+        gp->tex_idx = load_gltf_tex_info(b, j_get(pbr, "baseColorTexture"));
     }
 
     const JVal *nt = j_get(mat, "normalTexture");
     if (nt) {
-        gp->normal_tex = load_gltf_tex_info(b, nt);
+        gp->normal_tex_idx = load_gltf_tex_info(b, nt);
         gp->normal_scale = (float)j_num(j_get(nt, "scale"), 1.0);
     }
 
     const JVal *et = j_get(mat, "emissiveTexture");
     if (et) {
-        gp->emissive_tex = load_gltf_tex_info(b, et);
+        gp->emissive_tex_idx = load_gltf_tex_info(b, et);
     }
 
     const JVal *ef = j_get(mat, "emissiveFactor");
@@ -2243,29 +2283,47 @@ static void free_anim_clips(GlAnimClip *anims, uint32_t anim_count) {
     free(anims);
 }
 
-static int load_glb_file(const char *path, uint16_t model_id, GlModelSlot *slot) {
+static void glb_cpu_model_free(GlbCpuModel *m) {
+    if (!m) return;
+    if (m->imgs) {
+        for (uint32_t i = 0; i < m->img_count; i++)
+            free(m->imgs[i].rgba);
+        free(m->imgs);
+    }
+    free(m->verts);
+    free(m->indices);
+    free(m->prims);
+    free(m->nodes);
+    free(m->node_order);
+    free(m->skins);
+    free_anim_clips(m->anims, m->anim_count);
+    free(m);
+}
+
+/* Mod worker thread: read .glb, parse JSON/meshes/skins/anims and decode embedded images. No GL. */
+static GlbCpuModel *decode_glb_cpu(const char *path) {
     FILE *fp = fopen(path, "rb");
-    if (!fp) return 0;
+    if (!fp) return NULL;
 
     if (fseek(fp, 0, SEEK_END) != 0) {
         fclose(fp);
-        return 0;
+        return NULL;
     }
     const long fsize_l = ftell(fp);
     if (fsize_l < 20 || fsize_l > 64 * 1024 * 1024 || fseek(fp, 0, SEEK_SET) != 0) {
         fclose(fp);
-        return 0;
+        return NULL;
     }
     const size_t fsize = (size_t)fsize_l;
     uint8_t *file_buf = (uint8_t *)malloc(fsize);
     if (!file_buf) {
         fclose(fp);
-        return 0;
+        return NULL;
     }
     if (fread(file_buf, 1, fsize, fp) != fsize) {
         free(file_buf);
         fclose(fp);
-        return 0;
+        return NULL;
     }
     fclose(fp);
 
@@ -2273,9 +2331,8 @@ static int load_glb_file(const char *path, uint16_t model_id, GlModelSlot *slot)
     const uint32_t version = read_u32_le(file_buf + 4);
     const uint32_t total_len = read_u32_le(file_buf + 8);
     if (magic != GLB_MAGIC || version != 2u || total_len > (uint32_t)fsize || total_len < 20u) {
-        port_log("gl_model: invalid GLB header in %s\n", path);
         free(file_buf);
-        return 0;
+        return NULL;
     }
 
     const char *json_ptr = NULL;
@@ -2289,9 +2346,8 @@ static int load_glb_file(const char *path, uint16_t model_id, GlModelSlot *slot)
         const uint32_t ctype = read_u32_le(file_buf + off + 4u);
         off += 8u;
         if (clen > total_len - off) {
-            port_log("gl_model: truncated GLB chunk in %s\n", path);
             free(file_buf);
-            return 0;
+            return NULL;
         }
         if (ctype == GLB_CHUNK_JSON && !json_ptr) {
             json_ptr = (const char *)(file_buf + off);
@@ -2304,18 +2360,16 @@ static int load_glb_file(const char *path, uint16_t model_id, GlModelSlot *slot)
     }
 
     if (!json_ptr || json_len == 0 || !bin_ptr || bin_len == 0) {
-        port_log("gl_model: missing JSON or BIN chunk in %s\n", path);
         free(file_buf);
-        return 0;
+        return NULL;
     }
 
     JParser jp = { json_ptr, json_ptr + json_len, 0 };
     JVal *root = j_parse_value(&jp);
     if (!root || root->type != J_OBJ) {
-        port_log("gl_model: JSON parse failed in %s\n", path);
         jval_free(root);
         free(file_buf);
-        return 0;
+        return NULL;
     }
 
     GlbBuild b;
@@ -2332,7 +2386,7 @@ static int load_glb_file(const char *path, uint16_t model_id, GlModelSlot *slot)
 
     if (b.images && b.images->type == J_ARR && b.images->u.arr.count > 0) {
         b.img_count = (uint32_t)b.images->u.arr.count;
-        b.img_tex = (GLuint *)calloc(b.img_count, sizeof(GLuint));
+        b.img_cpu = (GlbCpuImage *)calloc(b.img_count, sizeof(GlbCpuImage));
     }
 
     GlModelNode *nodes = NULL;
@@ -2368,13 +2422,13 @@ static int load_glb_file(const char *path, uint16_t model_id, GlModelSlot *slot)
     jval_free(root);
     free(file_buf);
 
-    if (b.prim_count == 0 || b.vert_count == 0 || b.idx_count == 0) {
-        port_log("gl_model: no triangle primitives found in %s\n", path);
-        if (b.img_tex) {
-            for (uint32_t i = 0; i < b.img_count; i++) {
-                if (b.img_tex[i]) p_glDeleteTextures(1, &b.img_tex[i]);
-            }
-            free(b.img_tex);
+    GlbCpuModel *cpu = (GlbCpuModel *)calloc(1, sizeof(GlbCpuModel));
+    if (!cpu || b.prim_count == 0 || b.vert_count == 0 || b.idx_count == 0) {
+        free(cpu);
+        if (b.img_cpu) {
+            for (uint32_t i = 0; i < b.img_count; i++)
+                free(b.img_cpu[i].rgba);
+            free(b.img_cpu);
         }
         free(nodes);
         free(node_order);
@@ -2383,7 +2437,58 @@ static int load_glb_file(const char *path, uint16_t model_id, GlModelSlot *slot)
         free(b.verts);
         free(b.indices);
         free(b.prims);
-        return 0;
+        return NULL;
+    }
+
+    cpu->verts = b.verts;
+    cpu->vert_count = b.vert_count;
+    cpu->indices = b.indices;
+    cpu->idx_count = b.idx_count;
+    cpu->prims = b.prims;
+    cpu->prim_count = b.prim_count;
+    cpu->imgs = b.img_cpu;
+    cpu->img_count = b.img_count;
+    cpu->nodes = nodes;
+    cpu->node_order = node_order;
+    cpu->node_count = node_count;
+    cpu->skins = b.skins;
+    cpu->skin_count = b.skin_count;
+    cpu->anims = anims;
+    cpu->anim_count = anim_count;
+    return cpu;
+}
+
+/* Main thread: fast GL texture + VBO/EBO upload of a decoded GlbCpuModel. Consumes and frees `cpu`. */
+static int upload_glb_cpu(uint16_t model_id, const char *path, GlbCpuModel *cpu, GlModelSlot *slot) {
+    if (!cpu) return 0;
+
+    GLuint *owned_tex = NULL;
+    if (cpu->img_count > 0 && cpu->imgs) {
+        owned_tex = (GLuint *)calloc(cpu->img_count, sizeof(GLuint));
+        if (owned_tex) {
+            for (uint32_t i = 0; i < cpu->img_count; i++) {
+                if (cpu->imgs[i].rgba)
+                    owned_tex[i] = upload_model_rgba(cpu->imgs[i].rgba, cpu->imgs[i].w, cpu->imgs[i].h);
+                free(cpu->imgs[i].rgba);
+                cpu->imgs[i].rgba = NULL;
+            }
+        }
+    }
+    if (cpu->imgs) {
+        for (uint32_t i = 0; i < cpu->img_count; i++)
+            free(cpu->imgs[i].rgba);
+        free(cpu->imgs);
+        cpu->imgs = NULL;
+    }
+
+    for (uint32_t i = 0; i < cpu->prim_count; i++) {
+        GlModelPrim *gp = &cpu->prims[i];
+        gp->tex = (owned_tex && gp->tex_idx >= 0 && (uint32_t)gp->tex_idx < cpu->img_count)
+                  ? owned_tex[gp->tex_idx] : 0;
+        gp->normal_tex = (owned_tex && gp->normal_tex_idx >= 0 && (uint32_t)gp->normal_tex_idx < cpu->img_count)
+                         ? owned_tex[gp->normal_tex_idx] : 0;
+        gp->emissive_tex = (owned_tex && gp->emissive_tex_idx >= 0 && (uint32_t)gp->emissive_tex_idx < cpu->img_count)
+                           ? owned_tex[gp->emissive_tex_idx] : 0;
     }
 
     GLuint vao = 0, vbo = 0, ebo = 0;
@@ -2393,11 +2498,11 @@ static int load_glb_file(const char *path, uint16_t model_id, GlModelSlot *slot)
 
     p_glBindVertexArray(vao);
     p_glBindBuffer(GL_ARRAY_BUFFER, vbo);
-    p_glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)((size_t)b.vert_count * sizeof(GlModelVtx)),
-                   b.verts, GL_STATIC_DRAW);
+    p_glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)((size_t)cpu->vert_count * sizeof(GlModelVtx)),
+                   cpu->verts, GL_STATIC_DRAW);
     p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo);
-    p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)((size_t)b.idx_count * sizeof(uint32_t)),
-                   b.indices, GL_STATIC_DRAW);
+    p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)((size_t)cpu->idx_count * sizeof(uint32_t)),
+                   cpu->indices, GL_STATIC_DRAW);
 
     p_glEnableVertexAttribArray(0);
     p_glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, (GLsizei)sizeof(GlModelVtx),
@@ -2420,28 +2525,29 @@ static int load_glb_file(const char *path, uint16_t model_id, GlModelSlot *slot)
     p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
     p_glBindTexture(GL_TEXTURE_2D, 0);
 
-    free(b.verts);
-    free(b.indices);
+    free(cpu->verts);
+    free(cpu->indices);
 
     slot->model_id = model_id;
     slot->state = 1;
     slot->vao = vao;
     slot->vbo = vbo;
     slot->ebo = ebo;
-    slot->prims = b.prims;
-    slot->prim_count = b.prim_count;
-    slot->owned_tex = b.img_tex;
-    slot->owned_tex_count = b.img_count;
-    slot->vert_count = b.vert_count;
-    slot->tri_count = b.idx_count / 3u;
+    slot->prims = cpu->prims;
+    slot->prim_count = cpu->prim_count;
+    slot->owned_tex = owned_tex;
+    slot->owned_tex_count = owned_tex ? cpu->img_count : 0;
+    slot->vert_count = cpu->vert_count;
+    slot->tri_count = cpu->idx_count / 3u;
 
-    slot->nodes = nodes;
-    slot->node_order = node_order;
-    slot->node_count = node_count;
-    slot->skins = b.skins;
-    slot->skin_count = b.skin_count;
-    slot->anims = anims;
-    slot->anim_count = anim_count;
+    slot->nodes = cpu->nodes;
+    slot->node_order = cpu->node_order;
+    slot->node_count = cpu->node_count;
+    slot->skins = cpu->skins;
+    slot->skin_count = cpu->skin_count;
+    slot->anims = cpu->anims;
+    slot->anim_count = cpu->anim_count;
+    free(cpu);
 
     if (slot->skin_count > 0 && slot->node_count > 0) {
         slot->eval_t = (float *)malloc((size_t)slot->node_count * 3u * sizeof(float));
@@ -2679,11 +2785,106 @@ void gl_model_init(void) {
     if (loc_bg_light_count >= 0) p_glUniform1i(loc_bg_light_count, 0);
     p_glUseProgram(0);
 
+    /* Initialize ole32 + GDI+ on the main thread before any worker jobs decode embedded textures. */
+    if (models_dir_exists)
+        ensure_img_api();
+
     gl_ready = 1;
     port_log("gl_model: ready (models_dir=%s)\n", models_dir_exists ? "enabled" : "none");
 }
 
+static uint32_t model_cache_gen = 1;
+
+typedef struct {
+    ModJob base;
+    uint16_t model_id;
+    uint32_t gen;
+    char path[260];
+    GlbCpuModel *cpu;
+} ModelLoadJob;
+
+static void model_job_run(ModJob *base) {
+    ModelLoadJob *j = (ModelLoadJob *)base;
+    j->cpu = decode_glb_cpu(j->path);
+}
+
+static void model_job_discard(ModJob *base) {
+    ModelLoadJob *j = (ModelLoadJob *)base;
+    glb_cpu_model_free(j->cpu);
+    free(j);
+}
+
+static void model_job_complete(ModJob *base) {
+    ModelLoadJob *j = (ModelLoadJob *)base;
+    if (j->gen != model_cache_gen || !gl_ready) {
+        glb_cpu_model_free(j->cpu);
+        free(j);
+        return;
+    }
+    GlModelSlot *s = find_slot(j->model_id);
+    if (!s) s = alloc_slot(j->model_id);
+    if (!s || s->state == 1) {
+        glb_cpu_model_free(j->cpu);
+        free(j);
+        return;
+    }
+    if (!j->cpu || !upload_glb_cpu(j->model_id, j->path, j->cpu, s)) {
+        port_log("gl_model: failed to load %s\n", j->path);
+        s->state = -1;
+    }
+    free(j);
+}
+
+static void model_submit_async(uint16_t model_id, const char *path, int urgent) {
+    GlModelSlot *s = find_slot(model_id);
+    if (s) return;
+    s = alloc_slot(model_id);
+    if (!s) return;
+    ModelLoadJob *j = (ModelLoadJob *)calloc(1, sizeof(ModelLoadJob));
+    if (!j) {
+        s->state = -1;
+        return;
+    }
+    j->base.run = model_job_run;
+    j->base.complete = model_job_complete;
+    j->base.discard = model_job_discard;
+    j->model_id = model_id;
+    j->gen = model_cache_gen;
+    snprintf(j->path, sizeof(j->path), "%s", path);
+    s->state = 2; /* loading on worker; gl_model_has() returns 0 (vanilla fallback) until complete */
+    mod_worker_submit(&j->base, urgent);
+}
+
+void gl_model_start_prewarm(void) {
+    if (!models_dir_exists || !gl_ready || !models_enabled)
+        return;
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA("./mods/models/*.glb", &fd);
+    if (h == INVALID_HANDLE_VALUE)
+        return;
+    int queued = 0;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+            continue;
+        char *end = NULL;
+        unsigned long id = strtoul(fd.cFileName, &end, 10);
+        if (end && end != fd.cFileName && _stricmp(end, ".glb") == 0 && id < 0xFFFFul) {
+            char path[260];
+            int n = snprintf(path, sizeof(path), "./mods/models/%s", fd.cFileName);
+            if (n > 0 && (size_t)n < sizeof(path)) {
+                model_submit_async((uint16_t)id, path, 0);
+                if (++queued >= 16)
+                    break;
+            }
+        }
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+}
+
 void gl_model_shutdown(void) {
+    /* Stop worker before freeing cache or shutting down GDI+/ole32. */
+    mod_worker_stop();
+    model_cache_gen++;
     for (int i = 0; i < MODEL_CACHE_SLOTS; i++) {
         GlModelSlot *s = &cache[i];
         if (s->state == 1) {
@@ -2859,28 +3060,21 @@ int gl_model_has(uint16_t model_id) {
     if (s)
         return s->state == 1;
 
-    s = alloc_slot(model_id);
-    if (!s)
-        return 0;
-
     char path[260];
     int n = snprintf(path, sizeof(path), "./mods/models/%u.glb", (unsigned)model_id);
-    if (n <= 0 || (size_t)n >= sizeof(path)) {
-        s->state = -1;
+    if (n <= 0 || (size_t)n >= sizeof(path))
         return 0;
-    }
 
     DWORD attr = GetFileAttributesA(path);
     if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY)) {
-        s->state = -1;
+        s = alloc_slot(model_id);
+        if (s) s->state = -1;
         return 0;
     }
 
-    if (!load_glb_file(path, model_id, s)) {
-        s->state = -1;
-        return 0;
-    }
-    return 1;
+    /* Queue non-blocking GLB decode on the worker; fall back to vanilla PS1 model until ready. */
+    model_submit_async(model_id, path, 1);
+    return 0;
 }
 
 void gl_model_draw(uint16_t model_id, const GlSceneCamera *cam,

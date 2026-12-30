@@ -724,6 +724,13 @@ int gl_scene_current_field_id(void) {
     return (int)g_gameState->gameData->fieldId;
 }
 
+int gl_scene_peek_field_id(void) {
+    if (!g_gameState || !is_valid_psx_ptr(g_gameState->gameData, (uint32_t)sizeof(GameData)))
+        return -1;
+    const uint16_t fid = g_gameState->gameData->fieldId;
+    return (fid > 0 && fid < 32768u) ? (int)fid : -1;
+}
+
 int gl_scene_current_field_offset(int *out_ofx, int *out_ofy) {
     if (!g_gameState || !g_gameState->gameData || g_gameState->mode != GS_MODE_FIELD)
         return 0;

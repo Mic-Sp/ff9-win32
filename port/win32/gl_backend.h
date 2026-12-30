@@ -52,6 +52,11 @@ int gl_backend_present_wide(int dx, int dy, int dw, int dh,
 void gl_backend_draw_scene_models(int dx, int dy, int dw, int dh);
 void gl_backend_draw_scene_debug(int dx, int dy, int dw, int dh);
 
+/* Non-blocking mod-asset worker helpers: prewarm a field's background overrides
+ * ahead of its first rendered frame, and pump completed worker jobs on the GL thread. */
+void gl_backend_prewarm_field(int field_id);
+void gl_backend_pump_async(int max_jobs);
+
 /* Write top-down BGRA8 using the Win32 PNG encoder, independent of the GP0 backend. */
 int gl_backend_write_bgra_png(const char *path, int w, int h, uint32_t *bgra);
 
