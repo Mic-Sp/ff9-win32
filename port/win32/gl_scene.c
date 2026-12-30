@@ -16,6 +16,7 @@
 #include "gl_model.h"
 #include "gl_battle_interp.h"
 #include "gl_field_interp.h"
+#include "psx_runtime.h"
 
 extern int gl_backend_is_active(void);
 extern void *g_fieldBgData;
@@ -745,6 +746,40 @@ int gl_scene_current_field_id(void) {
     return (int)g_gameState->gameData->fieldId;
 }
 
+void gl_scene_inspect(int draw_x, int draw_y, GlSceneInspection *out) {
+    *out = (GlSceneInspection){.mode = gl_scene_current_mode(), .id = -1, .field_camera_id = -1};
+    if (!g_gameState || !is_valid_psx_ptr(g_gameState->gameData, sizeof(GameData)))
+        return;
+    const GameData *gd = g_gameState->gameData;
+    switch (out->mode) {
+    case GS_MODE_FIELD:
+        out->id = gd->fieldId;
+        out->field_camera_id = gl_scene_current_bg_camera_id();
+        break;
+    case GS_MODE_BATTLE:
+        out->id = gd->battleId;
+        break;
+    case GS_MODE_WORLD:
+        out->id = gd->worldId;
+        break;
+    default:
+        return;
+    }
+    if (draw_x < 0 || draw_y < 0)
+        return;
+    const GlSceneFrame *frame = gl_scene_find_frame(draw_x, draw_y);
+    if (frame && frame->cam.mode == out->mode && frame->cam.scene_id == out->id) {
+        out->frame = frame;
+        out->camera = frame->cam;
+    } else {
+        out->camera.proj_dist = gd->projDist;
+        out->camera.ofx = (int16_t)((int32_t)psx_gte.c[24] >> 16);
+        out->camera.ofy = (int16_t)((int32_t)psx_gte.c[25] >> 16);
+        matrix_to_float4x4(&gd->viewMatrix, out->camera.view_mat);
+    }
+    out->has_camera = out->camera.proj_dist > 0;
+}
+
 int gl_scene_peek_field_id(void) {
     if (!g_gameState || !is_valid_psx_ptr(g_gameState->gameData, (uint32_t)sizeof(GameData)))
         return -1;
@@ -975,26 +1010,160 @@ extern void o14_scene_set(int32_t scene);
 extern s32 chr_resetToLevel(s32, s32, u8);
 extern void port_movie_request_skip(void);
 
-static int dev_world_warp_pending;
+typedef struct {
+    int sector, sectors;
+} WarpExtent;
+
+typedef struct {
+    uint16_t id, area;
+    WarpExtent files[2];
+} WarpField;
+
+static struct {
+    int mode, id;
+    WarpField field;
+    WarpExtent battle[2];
+} dev_warp;
+
+/* Direct sector reads leave the game's CD command queue and scratch memory alone.
+ * Validate against the current FF9.IMG directories before requesting a reset. */
+static int warp_find_file(int directory, int id, FileIdEntry *file, WarpExtent *extent) {
+    const DirInfo *dirs = g_gameState->dirs;
+    const DirInfo *dir = &dirs[directory];
+    enum { ENTRIES_PER_SECTOR = 2048 / sizeof(FileIdEntry) };
+    if (dir->type != 2 || dir->count <= 0 || dir->tableSector <= 0 ||
+        dir->tableSector >= dirs[directory + 1].tableSector ||
+        dir->count / ENTRIES_PER_SECTOR >= dirs[directory + 1].tableSector - dir->tableSector ||
+        dirs[directory + 1].tableSector > dirs[0].firstSector)
+        return 0;
+    FileIdEntry entries[ENTRIES_PER_SECTOR];
+    /* Match opening_findSceneSectors, which searches from the end. */
+    int loaded_sector = -1;
+    for (int index = id >= 0 ? dir->count - 1 : 0; index >= 0; --index) {
+        const int sector = index / ENTRIES_PER_SECTOR;
+        if (sector != loaded_sector) {
+            psx_cd_read_data(g_gameState->imgSector + dir->tableSector + sector, entries, 1);
+            loaded_sector = sector;
+        }
+        const int slot = index % ENTRIES_PER_SECTOR;
+        const FileIdEntry match = entries[slot];
+        if (id >= 0 && match.id != id) continue;
+        if (slot + 1 == ENTRIES_PER_SECTOR)
+            psx_cd_read_data(g_gameState->imgSector + dir->tableSector + sector + 1, entries, 1);
+        const int end = entries[(slot + 1) % ENTRIES_PER_SECTOR].sector;
+        if (match.sector < dir->firstSector || end <= match.sector || end > dirs[directory + 1].firstSector)
+            return 0;
+        *file = match;
+        *extent = (WarpExtent){match.sector, end - match.sector};
+        return 1;
+    }
+    return 0;
+}
+
+static int warp_find_field(int id, WarpField *field) {
+    FileIdEntry area, map;
+    if (!warp_find_file(4, id, &map, &field->files[1]) ||
+        !warp_find_file(2, map.idHigh, &area, &field->files[0]))
+        return 0;
+    field->id = map.id;
+    field->area = map.idHigh;
+    return 1;
+}
+
+static uint32_t warp_read_le(const uint8_t *data, unsigned bytes) {
+    uint32_t value = 0;
+    for (unsigned i = 0; i < bytes; ++i) value |= (uint32_t)data[i] << (8u * i);
+    return value;
+}
+
+static int warp_find_battle(int id, WarpExtent files[2]) {
+    FileIdEntry battle;
+    if (!warp_find_file(5, id, &battle, &files[0]))
+        return 0;
+
+    /* Read only the battle bundle header, as the scenario bootstrap does.
+     * The 0x14 DB item holds the background dependency for this encounter. */
+    uint8_t data[5 * 2048];
+    const unsigned sectors = files[0].sectors < 5 ? (unsigned)files[0].sectors : 5u;
+    const unsigned size = sectors * 2048u;
+    psx_cd_read_data(g_gameState->imgSector + files[0].sector, data, sectors);
+    if (data[0] != 0xDBu) return 0;
+    for (unsigned i = 0; i < data[1]; ++i) {
+        const unsigned entry = 4u + 4u * i;
+        const uint32_t value = warp_read_le(data + entry, 4);
+        if (((value >> 24) & 0x7Fu) != 0x14u) continue;
+        const unsigned block = entry + (value & 0xFFFFFFu);
+        if (block > size - 4u) return 0;
+        const unsigned count = data[block + 1];
+        const unsigned offsets = (block + 4u + 2u * count + 3u) & ~3u;
+        if (offsets > size || count > (size - offsets) / 4u) return 0;
+        for (unsigned j = 0; j < count; ++j) {
+            if (warp_read_le(data + block + 4u + 2u * j, 2) != 0u) continue;
+            const unsigned offset = offsets + 4u * j;
+            const unsigned table = offset + (warp_read_le(data + offset, 4) & 0xFFFFFFu);
+            if (table > size - 4u) return 0;
+            const unsigned deps = warp_read_le(data + table + 2u, 2);
+            if (deps > (size - table - 4u) / 16u) return 0;
+            for (unsigned k = 0; k < deps; ++k) {
+                const uint8_t *dep = data + table + 4u + 16u * k;
+                if ((warp_read_le(dep, 4) & 0xFF0000u) != 0x0C0000u) continue;
+                const uint32_t start = warp_read_le(dep + 4, 4);
+                const uint32_t length = warp_read_le(dep + 8, 4);
+                if (!start || !length || start < (unsigned)g_gameState->dirs[6].firstSector ||
+                    start >= (unsigned)g_gameState->dirs[7].firstSector ||
+                    length > (unsigned)g_gameState->dirs[7].firstSector - start || files[1].sectors)
+                    return 0;
+                files[1] = (WarpExtent){start, length};
+            }
+            return files[1].sectors > 0;
+        }
+    }
+    return 0;
+}
+
+const char *gl_scene_request_inspector_warp(int mode, int id) {
+    if (dev_warp.mode) return "A warp is already queued.";
+    if (!g_gameState || !is_valid_psx_ptr(g_gameState->gameData, sizeof(GameData)) ||
+        g_gameState->imgSector < 0 || g_gameState->mode > GS_MODE_WORLD || (g_gameState->flags & GS_RESET))
+        return "Warping is unavailable during this scene transition.";
+    if (mode == GS_MODE_FIELD && id >= 0 && id <= 32767) {
+        if (!warp_find_field(id, &dev_warp.field))
+            return "That field is unavailable on the current disc.";
+    } else if (mode == GS_MODE_BATTLE && id >= 0 && id <= 65535) {
+        dev_warp.battle[1] = (WarpExtent){0};
+        if (!warp_find_battle(id, dev_warp.battle))
+            return "That battle or its background is unavailable on the current disc.";
+        if (!warp_find_field(g_gameState->gameData->fieldId, &dev_warp.field) &&
+            !warp_find_field(70, &dev_warp.field) && !warp_find_field(-1, &dev_warp.field))
+            return "No valid return field is available on the current disc.";
+    } else {
+        return "Enter a valid field or battle ID.";
+    }
+    dev_warp.id = id;
+    dev_warp.mode = mode;
+    if (g_gameState->mode != GS_MODE_OPENING)
+        g_gameState->flags |= GS_RESET;
+    return NULL;
+}
 
 int gl_scene_request_world_map_warp(void) {
-    if (!g_gameState)
+    if (!g_gameState || dev_warp.mode)
         return 0;
     const uint8_t m = g_gameState->mode;
     if (m == GS_MODE_FIELD || m == GS_MODE_BATTLE || m == GS_MODE_WORLD) {
-        dev_world_warp_pending = 1;
+        dev_warp.mode = GS_MODE_WORLD;
         g_gameState->flags |= GS_RESET;
         return 1;
     }
     if (m == GS_MODE_OPENING) {
-        dev_world_warp_pending = 1;
+        dev_warp.mode = GS_MODE_WORLD;
         return 1;
     }
     return 0;
 }
 
 void gl_scene_tick_dev_warp(void) {
-    if (!dev_world_warp_pending)
+    if (!dev_warp.mode)
         return;
     if (!g_gameState || !g_gameState->gameData ||
         g_gameState->mode != GS_MODE_OPENING ||
@@ -1010,7 +1179,8 @@ void gl_scene_tick_dev_warp(void) {
     if (o14_g_movieState != 4)
         return;
 
-    dev_world_warp_pending = 0;
+    const int mode = dev_warp.mode;
+    dev_warp.mode = 0;
 
     /* Match port_scenario_bootstrap() cleanly without calling
      * port_scenario_load() / psx_cd_select_disc():
@@ -1039,11 +1209,27 @@ void gl_scene_tick_dev_warp(void) {
         chr_resetToLevel(i, 10, 1);
     }
     rand_init(1);
-    g_gameState->mode = GS_MODE_WORLD;
+    g_gameState->mode = (uint8_t)mode;
     g_gameState->prevMode = GS_MODE_FIELD;
-    d->fieldId = 70;
-    d->worldId = 9009;    /* 0x2331: Disc 1 Mist Continent */
-    d->worldAreaId = 68;  /* 0x44 */
+    if (mode == GS_MODE_WORLD) {
+        d->fieldId = 70;
+        d->worldId = 9009;    /* 0x2331: Disc 1 Mist Continent */
+        d->worldAreaId = 68;  /* 0x44 */
+    } else {
+        d->fieldId = dev_warp.field.id;
+        d->fieldAreaId = dev_warp.field.area;
+        for (int i = 0; i < 2; ++i) {
+            const WarpExtent destination = mode == GS_MODE_FIELD ? dev_warp.field.files[i] : dev_warp.battle[i];
+            d->sceneSector[i] = destination.sector;
+            d->sceneSectors[i] = destination.sectors;
+            d->returnSector[i] = dev_warp.field.files[i].sector;
+            d->returnSectors[i] = dev_warp.field.files[i].sectors;
+        }
+        if (mode == GS_MODE_BATTLE)
+            d->battleId = (uint16_t)dev_warp.id;
+        port_log("dev_warp: entering %s %d (return field %u)\n",
+                 mode == GS_MODE_FIELD ? "field" : "battle", dev_warp.id, (unsigned)d->fieldId);
+    }
 
     /* SCENE_END (5): exits opening_movieThenTitle() with 1 (bypassing
      * opening_startLeave), so opening_main() runs file_loadDirTables() +

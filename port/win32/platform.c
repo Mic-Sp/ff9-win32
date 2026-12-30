@@ -60,8 +60,13 @@ static int ff_trigger_held;
 static int ff_toggle, ff_hold;
 static int wide_toggle = 1;
 static int gl_backend_ready, gl_backend_on, gl_backend_cli, dump_textures_cli, dump_bg_cli;
-static int quick_menu_open;
+static int quick_menu_open, quick_menu_pinned;
 static GlQuickMenuCommand quick_menu_command = {FF9_HOTKEY_COUNT, 0};
+static const char *quick_menu_warp_status;
+static uint32_t inspector_texture_since;
+static uint64_t inspector_textures[GL_QUICKMENU_TEXTURE_LIMIT];
+static unsigned inspector_texture_count;
+static int inspector_mode = -1, inspector_scene_id = -1;
 static int widescreen_cli = -1;
 static int cli_scenario_kind; /* 0=none, 1=field, 2=battle, 3=world */
 static int cli_scenario_id;
@@ -873,32 +878,84 @@ static int graphics_value(enum FF9Hotkey action) {
 
 static void draw_quick_menu(void) {
     GlQuickMenuState state = {0};
-    for (int action = KEY_SCALE; action <= KEY_FPS; ++action)
-        state.graphics[action] = graphics_value((enum FF9Hotkey)action);
-    state.dumping_textures = gl_backend_dump_textures();
-    state.queued_audio_ms = audio ? SDL_GetQueuedAudioSize(audio) * 1000.0 / (RATE * FRAME_BYTES) : 0.0;
-    state.underruns = audio_underruns;
-    state.queue_resets = audio_queue_resets;
-    state.scene_mode = gl_scene_current_mode();
-    state.field_id = gl_scene_current_field_id();
-    quick_menu_command = gl_quickmenu_draw(&state, &input_bindings);
+    GlQuickMenuInspection inspection = {0};
+    PsxDisplayInfo d;
+    psx_gpu_display_info(&d);
+    const int has_display = !movie_fv_active() && d.w > 0 && d.h > 0 && !d.rgb24;
+    const int dx = has_display ? d.x & 1023 : -1;
+    const int dy = has_display ? d.y & 511 : -1;
+    gl_scene_inspect(dx, dy, &inspection.scene);
+    if (quick_menu_open && inspection.scene.frame) {
+        const GlSceneFrame *frame = inspection.scene.frame;
+        for (uint32_t i = 0; i < frame->entity_count; ++i) {
+            const GlEntityPose *entity = &frame->entities[i];
+            inspection.model_overrides[i] = !(entity->flags & GL_ENTITY_WEAPON) &&
+                                           gl_model_override_loaded(entity->model_id);
+        }
+    }
+    const int field = inspection.scene.mode == GL_SCENE_WARP_FIELD ? inspection.scene.id : -1;
+    const GlBackgroundInspection bg = gl_backend_inspect_background(field, inspection.scene.field_camera_id, dx, dy);
+    inspection.overrides_enabled = bg.overrides_enabled;
+    inspection.background_layers = bg.layers;
+    inspection.emissives = bg.emissives;
+    inspection.point_lights = bg.point_lights;
+
+    const uint32_t clock = gl_backend_texture_clock();
+    const int scene_changed = inspector_mode != inspection.scene.mode || inspector_scene_id != inspection.scene.id;
+    if (scene_changed || clock < inspector_texture_since)
+        inspector_texture_count = 0;
+    else if (clock != inspector_texture_since && has_display)
+        inspector_texture_count = gl_backend_inspect_textures(inspector_texture_since, inspector_textures,
+                                                             GL_QUICKMENU_TEXTURE_LIMIT);
+    inspector_mode = inspection.scene.mode;
+    inspector_scene_id = inspection.scene.id;
+    inspector_texture_since = clock;
+    inspection.texture_hashes = inspector_textures;
+    inspection.texture_count = has_display ? inspector_texture_count : 0;
+    if (scene_changed) quick_menu_warp_status = NULL;
+    inspection.warp_status = quick_menu_warp_status;
+    state.inspection = &inspection;
+    state.pinned = quick_menu_pinned;
+    if (quick_menu_open) {
+        for (int action = KEY_SCALE; action <= KEY_FPS; ++action)
+            state.graphics[action] = graphics_value((enum FF9Hotkey)action);
+        state.dumping_textures = gl_backend_dump_textures();
+        state.queued_audio_ms = audio ? SDL_GetQueuedAudioSize(audio) * 1000.0 / (RATE * FRAME_BYTES) : 0.0;
+        state.underruns = audio_underruns;
+        state.queue_resets = audio_queue_resets;
+    }
+    quick_menu_command = gl_quickmenu_draw(&state, &input_bindings, !quick_menu_open);
 }
 
 static void close_quick_menu(void) {
-    if (!quick_menu_open) return;
+    if (!quick_menu_open && !quick_menu_pinned) return;
     gl_present_set_overlay(NULL);
     gl_quickmenu_close();
+    if (quick_menu_open)
+        blocked = read_buttons(); /* Require release of gameplay inputs held when the menu closes. */
     quick_menu_open = 0;
-    blocked = read_buttons(); /* Require release of gameplay inputs held when the menu closes. */
+    quick_menu_pinned = 0;
+}
+
+static void show_pinned_inspector(void) {
+    gl_quickmenu_release_input();
+    blocked = read_buttons();
+    quick_menu_open = 0;
 }
 
 static void toggle_quick_menu(void) {
     if (quick_menu_open) {
-        close_quick_menu();
-        gl_present_toast("Quick Menu Closed");
+        if (quick_menu_pinned) show_pinned_inspector();
+        else close_quick_menu();
+        gl_present_toast(quick_menu_pinned ? "Inspector HUD Pinned" : "Quick Menu Closed");
     } else if (!gl_backend_on) {
         gl_present_toast("Quick Menu Needs OpenGL");
-    } else if (gl_quickmenu_open(window)) {
+    } else if (quick_menu_pinned || gl_quickmenu_open(window)) {
+        if (!quick_menu_pinned) {
+            inspector_mode = -1;
+            inspector_texture_since = gl_backend_texture_clock();
+            quick_menu_warp_status = NULL;
+        }
         quick_menu_open = 1;
         ff_hold = ff_toggle = 0;
         gl_present_set_overlay(draw_quick_menu);
@@ -1046,10 +1103,13 @@ static void run_hotkey(enum FF9Hotkey action) {
         gl_world_interp_reset();
         gl_battle_interp_reset();
         gl_field_interp_reset();
-        if (gl_scene_request_world_map_warp())
+        if (gl_scene_request_world_map_warp()) {
+            quick_menu_warp_status = "World Map warp queued.";
             port_log("dev_warp: entering world map (mode=3, world=9009)\n");
-        else
+        } else {
+            quick_menu_warp_status = "World Map warp is unavailable right now.";
             port_log("dev_warp: unavailable in current mode\n");
+        }
         break;
     case KEY_FAST_FORWARD:
         ff_hold = 1;
@@ -1082,7 +1142,8 @@ static void events(void) {
                 handle_hotkey(&e.key.keysym);
             }
         }
-        if (quick_menu_open && (e.type != SDL_KEYDOWN || !hotkey_consumed[e.key.keysym.scancode]))
+        if ((quick_menu_open && (e.type != SDL_KEYDOWN || !hotkey_consumed[e.key.keysym.scancode])) ||
+            (quick_menu_pinned && e.type == SDL_WINDOWEVENT))
             gl_quickmenu_process_event(&e);
         if (e.type == SDL_KEYUP) {
             hotkey_consumed[e.key.keysym.scancode] = 0;
@@ -1332,10 +1393,26 @@ void plat_wait_frame(void) {
         if (quick_menu_open && quick_menu_command.action != FF9_HOTKEY_COUNT) {
             const GlQuickMenuCommand command = quick_menu_command;
             quick_menu_command.action = FF9_HOTKEY_COUNT;
-            if (command.action >= KEY_SCALE && command.action <= KEY_FPS)
-                set_graphics_value(command.action, command.value);
-            else
-                run_hotkey(command.action);
+            if (command.action == GL_QUICKMENU_PIN) {
+                quick_menu_pinned = command.value;
+                if (quick_menu_pinned) {
+                    show_pinned_inspector();
+                    gl_present_toast("Inspector HUD Pinned");
+                }
+            } else if (command.action == GL_QUICKMENU_WARP_FIELD || command.action == GL_QUICKMENU_WARP_BATTLE) {
+                const int target = command.action == GL_QUICKMENU_WARP_FIELD ? GL_SCENE_WARP_FIELD : GL_SCENE_WARP_BATTLE;
+                quick_menu_warp_status = gl_scene_request_inspector_warp(target, command.value);
+                if (!quick_menu_warp_status) {
+                    gl_world_interp_reset();
+                    gl_battle_interp_reset();
+                    gl_field_interp_reset();
+                    quick_menu_warp_status = "Warp queued.";
+                }
+            } else if (command.action >= KEY_SCALE && command.action <= KEY_FPS) {
+                set_graphics_value((enum FF9Hotkey)command.action, command.value);
+            } else {
+                run_hotkey((enum FF9Hotkey)command.action);
+            }
         }
     }
     vsync_sub_frame++;

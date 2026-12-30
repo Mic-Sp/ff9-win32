@@ -39,6 +39,12 @@ void gl_backend_set_widescreen(int on);
 int gl_backend_widescreen(void);
 void gl_backend_set_bg_emissive(int on);
 int gl_backend_bg_emissive(void);
+typedef struct {
+    int overrides_enabled, layers, emissives, point_lights;
+} GlBackgroundInspection;
+GlBackgroundInspection gl_backend_inspect_background(int field_id, int camera_id, int draw_x, int draw_y);
+uint32_t gl_backend_texture_clock(void);
+unsigned gl_backend_inspect_textures(uint32_t since, uint64_t *hashes, unsigned capacity);
 void gl_backend_set_overrides_enabled(int on);
 int gl_backend_overrides_enabled(void);
 void gl_backend_set_fast_forward(int on);

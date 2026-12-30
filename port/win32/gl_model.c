@@ -3052,6 +3052,11 @@ uint32_t gl_model_loaded_count(void) {
     return loaded_count;
 }
 
+int gl_model_override_loaded(uint16_t model_id) {
+    const GlModelSlot *slot = find_slot(model_id);
+    return slot && slot->state == 1;
+}
+
 int gl_model_has(uint16_t model_id) {
     if (!models_dir_exists || !gl_ready || model_id == 0xFFFFu)
         return 0;

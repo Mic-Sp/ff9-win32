@@ -54,6 +54,14 @@ typedef struct {
 } GlSceneFrame;
 
 typedef struct {
+    int mode, id, field_camera_id, has_camera;
+    GlSceneCamera camera;
+    const GlSceneFrame *frame;
+} GlSceneInspection;
+
+enum { GL_SCENE_WARP_FIELD = 1, GL_SCENE_WARP_BATTLE = 2 };
+
+typedef struct {
     int wx, wy;          /* scroll-invariant world-space top-left (px) */
     uint32_t ot_slot;    /* main OT slot (8..0xFF8) */
     int semi, abr, raw;
@@ -75,6 +83,7 @@ void gl_scene_log_summary(void);
 void gl_scene_dump_bones(void);
 int gl_scene_current_mode(void);
 int gl_scene_current_field_id(void);
+void gl_scene_inspect(int draw_x, int draw_y, GlSceneInspection *out);
 int gl_scene_peek_field_id(void);
 int gl_scene_current_field_offset(int *out_ofx, int *out_ofy);
 int gl_scene_field_offset_for_buffer(int draw_x, int draw_y, int *out_ofx, int *out_ofy);
@@ -83,6 +92,8 @@ int gl_scene_live_bg_offset(int *out_ofx, int *out_ofy);
 int gl_scene_iter_field_bg_tiles(GlBgTileCb cb, void *userdata, int cur_ofx, int cur_ofy, int *out_cam_id);
 int gl_scene_current_fade(int *out_subtract, uint8_t *out_r, uint8_t *out_g, uint8_t *out_b, int *out_hidden);
 int gl_scene_request_world_map_warp(void);
+/* Returns an error message, or NULL if the warp was queued. */
+const char *gl_scene_request_inspector_warp(int mode, int id);
 void gl_scene_tick_dev_warp(void);
 void gl_scene_set_battle_interp_cam(const float view_mat[16], int proj_dist);
 void gl_scene_clear_battle_interp_cam(void);

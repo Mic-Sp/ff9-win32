@@ -19,6 +19,7 @@ void gl_model_set_forced_alpha(int active, float alpha);
 float gl_model_begin_frame_interp(uint8_t mode, uint16_t scene_id, uint32_t capture_tick);
 int gl_model_dir_exists(void);
 int gl_model_has(uint16_t model_id);
+int gl_model_override_loaded(uint16_t model_id);
 uint32_t gl_model_loaded_count(void);
 enum { GL_MODEL_MAX_BG_LIGHTS = 8 };
 

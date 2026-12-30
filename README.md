@@ -4,7 +4,7 @@
 
 **Vivi's Dream** is a native Windows (`x86`, MinGW-w64) C/C++ port powered by the **Black Waltz** OpenGL 3.3 Core rendering layer and built directly on Michael Maurizi's matching NTSC-U PS1 decompilation (`maurizi/ff9-decomp`). It runs natively with direct OpenGL FBO rendering, internal resolution scaling (`1x`/`2x`/`4x`), true engine-level `16:9 Hor+` widescreen across Field, Battle, and World Map scenes, `60+ FPS` skeletal bone & camera interpolation, custom `.glb` 3D character model replacement (with normal & emissive maps), HD field background overrides, additive emissive background masks, and dynamic flickering candle/torch point lights.
 
-## How is ff9-win32 different from Memoria Engine and PSXRecomp?
+## How is Final Fantasy IX: Vivi's Dream different from Memoria Engine and PSXRecomp?
 
 There are three very different community projects running Final Fantasy IX on PC right now—they aren't competing so much as solving different problems:
 

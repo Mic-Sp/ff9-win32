@@ -4644,6 +4644,48 @@ void gl_backend_set_overrides_enabled(int on) {
     }
 }
 
+GlBackgroundInspection gl_backend_inspect_background(int field_id, int camera_id, int draw_x, int draw_y) {
+    GlBackgroundInspection info = {.overrides_enabled = overrides_enabled};
+    if (!overrides_enabled || field_id < 0 || field_id != bg_ov_field)
+        return info;
+    info.layers = bg_ov_layer_count;
+    if (!bg_emissive_on || (bg_ov_camera_id >= 0 && camera_id != bg_ov_camera_id))
+        return info;
+    for (int i = 0; i < 2; ++i) {
+        const BgPassSlot *pass = &bg_pass_done[i];
+        if (!pass->valid || pass->field_id != field_id || pass->dx != draw_x || pass->dy != draw_y ||
+            !pass->saw_bg || pass->bg_hidden)
+            continue;
+        for (int layer = 0; layer < bg_ov_layer_count; ++layer) {
+            const BgEmissiveMeta *em = &bg_ov_layers[layer].emissive;
+            if (!em->tex || em->strength <= 0.0f) continue;
+            ++info.emissives;
+            if (pass->has_ofs && em->light_radius > 0.0f && info.point_lights < GL_MODEL_MAX_BG_LIGHTS)
+                ++info.point_lights;
+        }
+        break;
+    }
+    return info;
+}
+
+uint32_t gl_backend_texture_clock(void) {
+    return tex_lru_clock;
+}
+
+unsigned gl_backend_inspect_textures(uint32_t since, uint64_t *hashes, unsigned capacity) {
+    unsigned count = 0;
+    const uint32_t elapsed = tex_lru_clock - since;
+    for (int i = 0; i < TEX_GL_SLOTS && count < capacity; ++i) {
+        const GlTexSlot *slot = &tex_cache[i];
+        if (!slot->used || tex_lru_clock - slot->last_used >= elapsed)
+            continue;
+        unsigned j = 0;
+        while (j < count && hashes[j] != slot->hash) ++j;
+        if (j == count) hashes[count++] = slot->hash;
+    }
+    return count;
+}
+
 int gl_backend_overrides_enabled(void) {
     return overrides_enabled;
 }
