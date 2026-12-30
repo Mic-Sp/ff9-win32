@@ -65,10 +65,12 @@ static GLuint vao;
 static GLuint tex_vram;
 static GLuint tex_rgba;
 static GLuint tex_hud;
+static GLuint tex_toast;
 static GLint loc_uv_rect = -1;
 static GLint loc_uv_shift = -1;
 static GLint loc_sharp = -1;
 static GLint loc_hud_uv_rect = -1;
+static GLint loc_hud_opacity = -1;
 static GLint loc_post_uv_rect = -1;
 static GLint loc_post_uv_shift = -1;
 static GLint loc_post_resolution = -1;
@@ -79,7 +81,7 @@ static uint32_t present_start_ms;
 static int high_dpi_ui_on = 1;
 static int screenshot_pending;
 
-enum { HUD_TEX_W = 128, HUD_TEX_H = 16 };
+enum { HUD_TEX_W = 192, HUD_TEX_H = 16, HUD_PILL_H = 15, TOAST_MS = 1800, TOAST_FADE_MS = 400 };
 static int fps_overlay_on;
 static int fps_fast_forward_on;
 static uint32_t fps_window_start_ms;
@@ -88,6 +90,9 @@ static int fps_display_val;
 static int hud_pill_w;
 static char hud_last_text[32];
 static uint32_t hud_rgba[HUD_TEX_W * HUD_TEX_H];
+static char toast_text[32];
+static uint32_t toast_start_ms;
+static int toast_pill_w;
 
 static int vram_tex_w, vram_tex_h, vram_tex_rgb24 = -1;
 static int rgba_tex_w, rgba_tex_h;
@@ -250,13 +255,15 @@ static GLuint create_hud_program(void) {
         "uniform sampler2D u_tex;\n"
         "in vec2 v_uv;\n"
         "out vec4 o_color;\n"
+        "uniform float u_opacity;\n"
         "void main() {\n"
-        "    o_color = texture(u_tex, v_uv);\n"
+        "    vec4 color = texture(u_tex, v_uv);\n"
+        "    o_color = vec4(color.rgb, color.a * u_opacity);\n"
         "}\n";
     return link_program(vs_src, fs_src);
 }
 
-/* Minimal 5x7 monochrome bitmap glyphs for the FPS HUD (zero external fonts). */
+/* 5x7 monochrome glyphs shared by the FPS overlay and notifications. */
 static const uint8_t *hud_glyph_5x7(char c) {
     static const uint8_t g_0[7] = { 0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E };
     static const uint8_t g_1[7] = { 0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E };
@@ -268,33 +275,60 @@ static const uint8_t *hud_glyph_5x7(char c) {
     static const uint8_t g_7[7] = { 0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08 };
     static const uint8_t g_8[7] = { 0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E };
     static const uint8_t g_9[7] = { 0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C };
-    static const uint8_t g_F[7] = { 0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10 };
-    static const uint8_t g_P[7] = { 0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10 };
-    static const uint8_t g_S[7] = { 0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E };
+    static const uint8_t letters[26][7] = {
+        { 14, 17, 17, 31, 17, 17, 17 }, /* A */
+        { 30, 17, 17, 30, 17, 17, 30 }, /* B */
+        { 14, 17, 16, 16, 16, 17, 14 }, /* C */
+        { 30, 17, 17, 17, 17, 17, 30 }, /* D */
+        { 31, 16, 16, 30, 16, 16, 31 }, /* E */
+        { 31, 16, 16, 30, 16, 16, 16 }, /* F */
+        { 14, 17, 16, 23, 17, 17, 15 }, /* G */
+        { 17, 17, 17, 31, 17, 17, 17 }, /* H */
+        { 14, 4, 4, 4, 4, 4, 14 },      /* I */
+        { 7, 2, 2, 2, 18, 18, 12 },     /* J */
+        { 17, 18, 20, 24, 20, 18, 17 }, /* K */
+        { 16, 16, 16, 16, 16, 16, 31 }, /* L */
+        { 17, 27, 21, 21, 17, 17, 17 }, /* M */
+        { 17, 25, 21, 19, 17, 17, 17 }, /* N */
+        { 14, 17, 17, 17, 17, 17, 14 }, /* O */
+        { 30, 17, 17, 30, 16, 16, 16 }, /* P */
+        { 14, 17, 17, 17, 21, 18, 13 }, /* Q */
+        { 30, 17, 17, 30, 20, 18, 17 }, /* R */
+        { 15, 16, 16, 14, 1, 1, 30 },   /* S */
+        { 31, 4, 4, 4, 4, 4, 4 },       /* T */
+        { 17, 17, 17, 17, 17, 17, 14 }, /* U */
+        { 17, 17, 17, 17, 17, 10, 4 },  /* V */
+        { 17, 17, 17, 21, 21, 21, 10 }, /* W */
+        { 17, 17, 10, 4, 10, 17, 17 },  /* X */
+        { 17, 17, 10, 4, 4, 4, 4 },     /* Y */
+        { 31, 1, 2, 4, 8, 16, 31 },     /* Z */
+    };
     static const uint8_t g_x[7] = { 0x00, 0x00, 0x11, 0x0A, 0x04, 0x0A, 0x11 };
+    static const uint8_t g_colon[7] = { 0, 0, 4, 0, 0, 4, 0 };
+    static const uint8_t g_plus[7] = { 0, 0, 4, 14, 4, 0, 0 };
     static const uint8_t g_lp[7] = { 0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02 };
     static const uint8_t g_rp[7] = { 0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08 };
     static const uint8_t g_sp[7] = { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+    if (c >= 'A' && c <= 'Z') return letters[c - 'A'];
+    if (c >= 'a' && c <= 'z' && c != 'x') return letters[c - 'a'];
     switch (c) {
     case '0': return g_0; case '1': return g_1; case '2': return g_2;
     case '3': return g_3; case '4': return g_4; case '5': return g_5;
     case '6': return g_6; case '7': return g_7; case '8': return g_8;
-    case '9': return g_9; case 'F': return g_F; case 'P': return g_P;
-    case 'S': return g_S; case 'x': return g_x; case '(': return g_lp;
+    case '9': return g_9; case ':': return g_colon; case '+': return g_plus;
+    case 'x': return g_x; case '(': return g_lp;
     case ')': return g_rp; default: return g_sp;
     }
 }
 
-static void hud_update_texture(const char *text, int fast_on) {
-    if (!tex_hud || !text)
-        return;
+static int hud_update_texture(GLuint texture, const char *text, int fast_on, int rounded) {
     const int len = (int)strlen(text);
     const int pad_x = 5;
     const int pad_y = 4;
     int pill_w = pad_x * 2 + (len > 0 ? (len * 6 - 1) : 0);
     if (pill_w > HUD_TEX_W) pill_w = HUD_TEX_W;
     if (pill_w < 16) pill_w = 16;
-    const int pill_h = pad_y * 2 + 7; /* 15 px */
+    const int pill_h = HUD_PILL_H;
 
     memset(hud_rgba, 0, sizeof(hud_rgba));
     const uint32_t bg_col = 0xCC100C0Au;     /* RGBA8: dark translucent pill */
@@ -304,7 +338,17 @@ static void hud_update_texture(const char *text, int fast_on) {
 
     for (int y = 0; y < pill_h; y++) {
         for (int x = 0; x < pill_w; x++) {
-            const int is_border = (x == 0 || y == 0 || x == pill_w - 1 || y == pill_h - 1);
+            const int edge_x = SDL_min(x, pill_w - 1 - x);
+            const int edge_y = SDL_min(y, pill_h - 1 - y);
+            int is_border = (edge_x == 0 || edge_y == 0);
+            if (rounded) {
+                /* Five-pixel corner radius, measured from each texel center. */
+                const int dx = SDL_max(0, 9 - 2 * edge_x);
+                const int dy = SDL_max(0, 9 - 2 * edge_y);
+                const int distance = dx * dx + dy * dy;
+                if (distance >= 100) continue;
+                is_border |= distance >= 64;
+            }
             hud_rgba[y * HUD_TEX_W + x] = is_border ? border_col : bg_col;
         }
     }
@@ -336,13 +380,40 @@ static void hud_update_texture(const char *text, int fast_on) {
         cx += 6;
     }
 
-    hud_pill_w = pill_w;
     p_glActiveTexture(GL_TEXTURE0);
-    p_glBindTexture(GL_TEXTURE_2D, tex_hud);
+    p_glBindTexture(GL_TEXTURE_2D, texture);
     p_glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
     p_glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
     p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, HUD_TEX_W, HUD_TEX_H,
                       GL_RGBA, GL_UNSIGNED_BYTE, hud_rgba);
+    return pill_w;
+}
+
+static void draw_hud_pill(GLuint texture, int width, int x, int y, int scale, float opacity) {
+    p_glDisable(GL_DEPTH_TEST);
+    p_glDisable(GL_STENCIL_TEST);
+    p_glDisable(GL_SCISSOR_TEST);
+    p_glDisable(GL_CULL_FACE);
+    p_glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    p_glViewport(x, y, width * scale, HUD_PILL_H * scale);
+    p_glEnable(GL_BLEND);
+    p_glBlendEquation(GL_FUNC_ADD);
+    p_glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    p_glUseProgram(hud_prog);
+    if (loc_hud_uv_rect >= 0) {
+        p_glUniform4f(loc_hud_uv_rect, 0.0f, 0.0f,
+                      (float)width / (float)HUD_TEX_W,
+                      (float)HUD_PILL_H / (float)HUD_TEX_H);
+    }
+    if (loc_hud_opacity >= 0) p_glUniform1f(loc_hud_opacity, opacity);
+    p_glBindVertexArray(vao);
+    p_glActiveTexture(GL_TEXTURE0);
+    p_glBindTexture(GL_TEXTURE_2D, texture);
+    p_glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    p_glDisable(GL_BLEND);
+    p_glBindTexture(GL_TEXTURE_2D, 0);
+    p_glBindVertexArray(0);
+    p_glUseProgram(0);
 }
 
 static void draw_fps_overlay(int vp_x, int vp_y, int vp_w, int vp_h) {
@@ -371,47 +442,43 @@ static void draw_fps_overlay(int vp_x, int vp_y, int vp_w, int vp_h) {
     if (strcmp(text, hud_last_text) != 0) {
         strncpy(hud_last_text, text, sizeof(hud_last_text) - 1);
         hud_last_text[sizeof(hud_last_text) - 1] = '\0';
-        hud_update_texture(hud_last_text, fps_fast_forward_on);
+        hud_pill_w = hud_update_texture(tex_hud, hud_last_text, fps_fast_forward_on, 0);
     }
 
     if (hud_pill_w <= 0)
         return;
 
-    int scale = vp_h / 240;
-    if (scale < 1) scale = 1;
-    if (scale > 4) scale = 4;
-    const int pill_h = 15;
-    const int draw_w = hud_pill_w * scale;
-    const int draw_h = pill_h * scale;
+    const int scale = SDL_clamp(vp_h / 240, 1, 4);
     const int margin = 6 * scale;
-    int hx = vp_x + vp_w - draw_w - margin;
-    int hy = vp_y + vp_h - draw_h - margin;
-    if (hx < vp_x) hx = vp_x;
-    if (hy < vp_y) hy = vp_y;
+    const int hx = vp_x + SDL_max(0, vp_w - hud_pill_w * scale - margin);
+    const int hy = vp_y + SDL_max(0, vp_h - HUD_PILL_H * scale - margin);
+    draw_hud_pill(tex_hud, hud_pill_w, hx, hy, scale, 1.0f);
+}
 
-    p_glDisable(GL_DEPTH_TEST);
-    p_glDisable(GL_STENCIL_TEST);
-    p_glDisable(GL_SCISSOR_TEST);
-    p_glDisable(GL_CULL_FACE);
-    p_glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-    p_glViewport(hx, hy, draw_w, draw_h);
-    p_glEnable(GL_BLEND);
-    p_glBlendEquation(GL_FUNC_ADD);
-    p_glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    p_glUseProgram(hud_prog);
-    if (loc_hud_uv_rect >= 0) {
-        p_glUniform4f(loc_hud_uv_rect, 0.0f, 0.0f,
-                      (float)hud_pill_w / (float)HUD_TEX_W,
-                      (float)pill_h / (float)HUD_TEX_H);
+void gl_present_toast(const char *text) {
+    snprintf(toast_text, sizeof(toast_text), "%s", text);
+    toast_pill_w = 0;
+    toast_start_ms = SDL_GetTicks();
+}
+
+static void draw_toast(int vp_x, int vp_y, int vp_w, int vp_h) {
+    if (!toast_text[0] || !tex_toast || !hud_prog || vp_w <= 0 || vp_h <= 0)
+        return;
+
+    const uint32_t elapsed = SDL_GetTicks() - toast_start_ms;
+    if (elapsed >= TOAST_MS) {
+        toast_text[0] = '\0';
+        return;
     }
-    p_glBindVertexArray(vao);
-    p_glActiveTexture(GL_TEXTURE0);
-    p_glBindTexture(GL_TEXTURE_2D, tex_hud);
-    p_glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-    p_glDisable(GL_BLEND);
-    p_glBindTexture(GL_TEXTURE_2D, 0);
-    p_glBindVertexArray(0);
-    p_glUseProgram(0);
+    if (!toast_pill_w)
+        toast_pill_w = hud_update_texture(tex_toast, toast_text, 0, 1);
+
+    const float fade = SDL_min(1.0f, (TOAST_MS - elapsed) / (float)TOAST_FADE_MS);
+    const float opacity = fade * fade * (3.0f - 2.0f * fade);
+    const int scale = SDL_clamp(SDL_min(vp_h / 240, vp_w / (toast_pill_w + 12)), 1, 4);
+    const int margin_x = SDL_clamp(vp_w - toast_pill_w * scale, 0, 6 * scale);
+    const int y = vp_y + SDL_max(0, vp_h - (HUD_PILL_H + 6) * scale);
+    draw_hud_pill(tex_toast, toast_pill_w, vp_x + margin_x, y, scale, opacity);
 }
 
 /* Self-contained post-processing / lighting pass (drop-in target for future
@@ -601,6 +668,7 @@ int gl_present_init(SDL_Window *window) {
         GLint hud_tex = p_glGetUniformLocation(hud_prog, "u_tex");
         if (hud_tex >= 0) p_glUniform1i(hud_tex, 0);
         loc_hud_uv_rect = p_glGetUniformLocation(hud_prog, "u_uv_rect");
+        loc_hud_opacity = p_glGetUniformLocation(hud_prog, "u_opacity");
         if (loc_hud_uv_rect >= 0) p_glUniform4f(loc_hud_uv_rect, 0.0f, 0.0f, 1.0f, 1.0f);
     }
     p_glUseProgram(prog);
@@ -609,14 +677,15 @@ int gl_present_init(SDL_Window *window) {
     p_glGenTextures(1, &tex_vram);
     p_glGenTextures(1, &tex_rgba);
     p_glGenTextures(1, &tex_hud);
+    p_glGenTextures(1, &tex_toast);
     init_texture_params(tex_vram);
     init_texture_params(tex_rgba);
     init_texture_params(tex_hud);
-    memset(hud_rgba, 0, sizeof(hud_rgba));
-    p_glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-    p_glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
     p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, HUD_TEX_W, HUD_TEX_H, 0,
-                   GL_RGBA, GL_UNSIGNED_BYTE, hud_rgba);
+                   GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    init_texture_params(tex_toast);
+    p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, HUD_TEX_W, HUD_TEX_H, 0,
+                   GL_RGBA, GL_UNSIGNED_BYTE, NULL);
     hud_last_text[0] = '\0';
     hud_pill_w = 0;
     fps_window_start_ms = 0;
@@ -639,6 +708,7 @@ void gl_present_shutdown(void) {
 
     if (gl_ctx) {
         if (tex_hud && p_glDeleteTextures) p_glDeleteTextures(1, &tex_hud);
+        if (tex_toast && p_glDeleteTextures) p_glDeleteTextures(1, &tex_toast);
         if (tex_vram && p_glDeleteTextures) p_glDeleteTextures(1, &tex_vram);
         if (tex_rgba && p_glDeleteTextures) p_glDeleteTextures(1, &tex_rgba);
         if (vao && p_glDeleteVertexArrays) p_glDeleteVertexArrays(1, &vao);
@@ -648,9 +718,10 @@ void gl_present_shutdown(void) {
         SDL_GL_DeleteContext(gl_ctx);
         gl_ctx = NULL;
     }
-    tex_hud = tex_vram = tex_rgba = vao = hud_prog = post_prog = prog = 0;
-    loc_uv_rect = loc_uv_shift = loc_sharp = loc_hud_uv_rect = -1;
+    tex_hud = tex_toast = tex_vram = tex_rgba = vao = hud_prog = post_prog = prog = 0;
+    loc_uv_rect = loc_uv_shift = loc_sharp = loc_hud_uv_rect = loc_hud_opacity = -1;
     hud_last_text[0] = '\0';
+    toast_text[0] = '\0';
     hud_pill_w = 0;
     fps_window_start_ms = 0;
     fps_window_frames = 0;
@@ -666,17 +737,17 @@ void gl_present_request_screenshot(void) {
     screenshot_pending = 1;
 }
 
-static void save_screenshot(int w, int h) {
+static int save_screenshot(int w, int h) {
     if (w > INT_MAX / 4 || (size_t)h > SIZE_MAX / (size_t)w / 4) {
         port_log("screenshot: drawable is too large\n");
-        return;
+        return 0;
     }
 
     const size_t count = (size_t)w * h;
     uint32_t *pixels = malloc(count * sizeof(*pixels));
     if (!pixels) {
         port_log("screenshot: could not allocate pixel buffer\n");
-        return;
+        return 0;
     }
 
     /* Both GP0 backends use this GL back buffer for the final presentation. */
@@ -695,7 +766,7 @@ static void save_screenshot(int w, int h) {
     if (error != GL_NO_ERROR) {
         port_log("screenshot: GL readback failed (0x%x)\n", (unsigned)error);
         free(pixels);
-        return;
+        return 0;
     }
 
     for (int y = 0; y < h / 2; y++) {
@@ -713,7 +784,7 @@ static void save_screenshot(int w, int h) {
         port_log("screenshot: could not create ./screenshots (Windows error %lu)\n",
                  (unsigned long)GetLastError());
         free(pixels);
-        return;
+        return 0;
     }
 
     SYSTEMTIME time;
@@ -724,12 +795,14 @@ static void save_screenshot(int w, int h) {
              (unsigned)time.wHour, (unsigned)time.wMinute, (unsigned)time.wSecond,
              (unsigned)time.wMilliseconds);
     HANDLE file = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    int saved = 0;
     if (file == INVALID_HANDLE_VALUE) {
         port_log("screenshot: could not create %s (Windows error %lu)\n", path,
                  (unsigned long)GetLastError());
     } else {
         CloseHandle(file);
-        if (gl_backend_write_bgra_png(path, w, h, pixels))
+        saved = gl_backend_write_bgra_png(path, w, h, pixels);
+        if (saved)
             port_log("screenshot: saved %s\n", path);
         else {
             DeleteFileA(path);
@@ -737,6 +810,7 @@ static void save_screenshot(int w, int h) {
         }
     }
     free(pixels);
+    return saved;
 }
 
 static void draw_quad(SDL_Window *window, GLuint tex, int target_w, int target_h,
@@ -790,8 +864,10 @@ static void draw_quad(SDL_Window *window, GLuint tex, int target_w, int target_h
 
     if (screenshot_pending) {
         screenshot_pending = 0;
-        save_screenshot(dw, dh);
+        gl_present_toast(save_screenshot(dw, dh) ? "Screenshot Saved" : "Screenshot Failed");
     }
+    /* Draw every toast after readback, including one already active when F12 was pressed. */
+    draw_toast(vp_x, vp_y, vp_w, vp_h);
     SDL_GL_SwapWindow(window);
 }
 

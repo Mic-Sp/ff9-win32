@@ -715,10 +715,20 @@ static void run_hotkey(enum FF9Hotkey action) {
     case KEY_HELP:
         print_hotkeys();
         break;
+    case KEY_DUMP_TEXTURES: {
+        gl_backend_set_dump_textures(!gl_backend_dump_textures());
+        const int on = gl_backend_dump_textures();
+        gl_present_toast(on ? "Texture Dump: ON" : "Texture Dump: OFF");
+        port_log("Texture dump: %s%s\n", on ? "ON" : "OFF", gl_note);
+        break;
+    }
     case KEY_SCALE: {
         const int cur = gl_backend_scale();
         const int next = cur == 1 ? 2 : cur == 2 ? 4 : 1;
         gl_backend_set_scale(next);
+        char message[24];
+        snprintf(message, sizeof(message), "Resolution: %dx", gl_backend_scale());
+        gl_present_toast(message);
         port_log("GL internal scale: %dx (%dx%d)%s\n", next, 1024 * next, 512 * next, gl_note);
         break;
     }
@@ -727,11 +737,13 @@ static void run_hotkey(enum FF9Hotkey action) {
         wide_toggle = 0;
         gl_backend_set_widescreen(wide);
         sync_world_wide_margin();
+        gl_present_toast(wide ? "Widescreen: 16:9" : "Widescreen: 4:3");
         port_log("GL aspect: %s%s\n", wide ? "16:9 Hor+" : "4:3", gl_note);
         break;
     }
     case KEY_AUTHENTIC:
         toggle_ps1_authentic_preset();
+        gl_present_toast(ps1_authentic.active ? "PS1 Authentic: ON" : "PS1 Authentic: OFF");
         break;
     case KEY_INTERP: {
         const int on = !gl_world_interp_enabled();
@@ -739,28 +751,35 @@ static void run_hotkey(enum FF9Hotkey action) {
         gl_battle_interp_set_enabled(on);
         gl_field_interp_set_enabled(on);
         gl_model_set_interp(on);
+        gl_present_toast(on ? "60 FPS Interpolation: ON" : "60 FPS Interpolation: OFF");
         port_log("interp: 60fps %s%s\n", on ? "ON" : "OFF", gl_note);
         break;
     }
     case KEY_LIGHTS: {
         const int on = !gl_backend_bg_emissive();
         gl_backend_set_bg_emissive(on);
+        gl_present_toast(on ? "Dynamic Lights: ON" : "Dynamic Lights: OFF");
         port_log("gl_bg: emissive + dynamic lights %s%s\n", on ? "ON" : "OFF", gl_note);
         break;
     }
     case KEY_BACKEND:
         set_gl_backend(!gl_backend_on);
+        gl_present_toast(gl_backend_on ? "Renderer: OpenGL" : "Renderer: SoftGPU");
         break;
     case KEY_SHADER: {
         static const char *const names[] = {"off (vanilla)", "warm bloom + vignette", "cool mist + contrast"};
         const int next = (gl_backend_shader_mode() + 1) % (int)SDL_arraysize(names);
         gl_backend_set_shader_mode(next);
+        char message[32];
+        snprintf(message, sizeof(message), "Shader: %s", names[next]);
+        gl_present_toast(message);
         port_log("GL post-shader mode: %d (%s)%s\n", next, names[next], gl_note);
         break;
     }
     case KEY_FPS: {
         const int on = !gl_present_fps_overlay();
         gl_present_set_fps_overlay(on);
+        gl_present_toast(on ? "FPS Overlay: ON" : "FPS Overlay: OFF");
         port_log("hud: fps overlay %s\n", on ? "ON" : "OFF");
         break;
     }

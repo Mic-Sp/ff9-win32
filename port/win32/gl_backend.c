@@ -4404,10 +4404,13 @@ void gl_backend_set_dump_textures(int on) {
         _mkdir("./mods");
         _mkdir("./mods/textures");
         _mkdir("./mods/textures/dump");
-        dump_textures_on = 1;
-    } else {
-        dump_textures_on = 0;
+        const DWORD attrs = GetFileAttributesA("./mods/textures/dump");
+        if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+            port_log("Texture dump: could not prepare ./mods/textures/dump\n");
+            on = 0;
+        }
     }
+    dump_textures_on = !!on;
 }
 
 int gl_backend_dump_textures(void) {

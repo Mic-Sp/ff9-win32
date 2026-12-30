@@ -35,7 +35,8 @@ const FF9HotkeyDefault ff9_hotkey_defaults[FF9_HOTKEY_COUNT] = {
     {"screenshot",     "Save PNG screenshot",              {SDL_SCANCODE_F12, 0}},
     {"warp",           "Warp to the World Map",            {SDL_SCANCODE_F12, KMOD_CTRL}},
     {"fullscreen_alt", "Toggle fullscreen (alternate)",    {SDL_SCANCODE_RETURN, KMOD_ALT}},
-    {"fast_forward",   "Hold to fast-forward",              {SDL_SCANCODE_TAB, 0}}
+    {"fast_forward",   "Hold to fast-forward",              {SDL_SCANCODE_TAB, 0}},
+    {"dump_textures",  "Toggle texture dumping",           {SDL_SCANCODE_F1, KMOD_CTRL}}
 };
 
 static const struct {

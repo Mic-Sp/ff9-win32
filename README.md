@@ -110,6 +110,7 @@ All function hotkeys require window focus and trigger on key-down (no repeat).
 | Hotkey | Action |
 | --- | --- |
 | **F1** | Print the hotkey reference in the console. |
+| **Ctrl+F1** | Toggle OpenGL texture dumping. |
 | **F2** | Cycle internal resolution through 1x, 2x, and 4x. |
 | **F3** | Toggle the OpenGL aspect ratio between 4:3 and 16:9 Hor+. |
 | **F4** | Toggle PS1 Authentic and restore the previous settings when disabled. |
@@ -124,7 +125,7 @@ All function hotkeys require window focus and trigger on key-down (no repeat).
 | **Ctrl+F12** | Warp to the Disc 1 World Map. |
 | **Tab** | Hold to fast-forward. |
 
-Background and texture dumping remain available through `--dump-bg` and `--dump-textures`.
+Background dumping uses `--dump-bg`. Texture dumping can also be enabled at startup with `--dump-textures`.
 
 ---
 
@@ -198,7 +199,7 @@ Example `bg.json` layer entry:
 ```
 
 ### HD Texture Overrides
-Launch with `--dump-textures` to dump PS1 VRAM textures to `./mods/textures/dump/<hash>.png`. Placing an upscaled PNG at `./mods/textures/<hash>.png` overrides it automatically on load.
+Launch with `--dump-textures` or press `Ctrl+F1` in-game to dump PS1 VRAM textures to `./mods/textures/dump/<hash>.png` as the OpenGL backend decodes them. Already-cached textures are dumped only if decoded again while dumping is enabled. Placing an upscaled PNG at `./mods/textures/<hash>.png` overrides it automatically on load.
 
 ### Disc Sector Patches (`FF9P`)
 Place `./mods/disc<N>/patch.bin` (`FF9P` magic + run table of 2048-byte Mode 2 Form 1 sectors) to patch non-code disc assets at runtime without modifying the original disc images. Runs touching relocated overlays (dir 0), ISO PVD, or `FF9.IMG` headers are rejected safely.
