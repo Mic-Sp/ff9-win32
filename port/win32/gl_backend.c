@@ -3433,6 +3433,67 @@ static int capture_fb_sample(int src_x, int src_y, int src_w, int src_h, int wmo
     return 1;
 }
 
+static int is_fullscreen_untextured_size(int w, int h) {
+    if (w <= 0 || h <= 0)
+        return 0;
+    const int aw = ot_bg_active ? ot_bg_aw : (gp0_state.area_x1 - gp0_state.area_x0 + 1);
+    const int ah = ot_bg_active ? ot_bg_ah : (gp0_state.area_y1 - gp0_state.area_y0 + 1);
+    return (w >= 320 && h >= 224) ||
+           (aw >= 280 && ah >= 200 && w >= aw && h >= ah);
+}
+
+static void record_fullscreen_flat_fade(const Gp0Mode *m, uint8_t r, uint8_t g, uint8_t b,
+                                        int w, int h, int is_poly) {
+    const int semi = m->semi ? 1 : 0;
+    const int abr = m->abr & 3;
+    if (!fade_prim_logged) {
+        port_log("gl_wide: large untextured %s (ot=%u side=%d semi=%d abr=%d rgb=%u,%u,%u size=%dx%d active=%d)\n",
+                 is_poly ? "poly" : "rect",
+                 (unsigned)psx_ot_slot, psx_ot_side, semi, abr,
+                 (unsigned)r, (unsigned)g, (unsigned)b, w, h, ot_bg_active);
+        fade_prim_logged = 1;
+    }
+    const int noop = (semi && (abr == 1 || abr == 2) && (r | g | b) == 0);
+    if (noop)
+        return;
+
+    BgFadeQuad *dst = NULL;
+    if (ot_bg_active) {
+        if ((psx_ot_side || psx_ot_slot < 4000u) && ot_bg_fade_count < 4) {
+            dst = &ot_bg_fades[ot_bg_fade_count++];
+        }
+    } else if (backend_active && widescreen_on) {
+        /* Standalone DrawOTag overlay (e.g. fld_togglePause / wm_togglePause dimmer)
+         * runs outside psx_main_ot, so attach it to the matching draw-buffer slot so
+         * gl_backend_present_wide() replays it across the 16:9 wings too. */
+        const int ax0 = gp0_state.area_x0;
+        const int ay0 = gp0_state.area_y0;
+        for (int i = 0; i < 2; i++) {
+            BgPassSlot *slot = &bg_pass_done[i];
+            if (!slot->valid || slot->dx != ax0 || slot->dy != ay0)
+                continue;
+            for (int k = 0; k < slot->fade_count; k++) {
+                const BgFadeQuad *ex = &slot->fades[k];
+                if (!ex->is_wipe && ex->semi == semi && ex->abr == abr &&
+                    ex->r == r && ex->g == g && ex->b == b) {
+                    return;
+                }
+            }
+            if (slot->fade_count < 4)
+                dst = &slot->fades[slot->fade_count++];
+            break;
+        }
+    }
+    if (!dst)
+        return;
+    memset(dst, 0, sizeof(*dst));
+    dst->semi = semi;
+    dst->abr = abr;
+    dst->r = r;
+    dst->g = g;
+    dst->b = b;
+}
+
 static void gl_poly(const Gp0Mode *m, const Gp0Vtx *v, int n) {
     if (!ot_skip_soft_fallback && fallback_ops && fallback_ops->poly)
         fallback_ops->poly(m, v, n);
@@ -3506,7 +3567,7 @@ static void gl_poly(const Gp0Mode *m, const Gp0Vtx *v, int n) {
     float wipe_mbot_x = 0.0f, wipe_mbot_y = 0.0f;
     float wipe_ux = 1.0f, wipe_uy = 0.0f;
     float wipe_vx = 0.0f, wipe_vy = 1.0f;
-    if (ot_bg_active && !m->textured && n == 4) {
+    if (!m->textured && n == 4) {
         int min_x = v[0].x, max_x = v[0].x;
         int min_y = v[0].y, max_y = v[0].y;
         for (int k = 1; k < 4; k++) {
@@ -3517,10 +3578,10 @@ static void gl_poly(const Gp0Mode *m, const Gp0Vtx *v, int n) {
         }
         qw = max_x - min_x;
         qh = max_y - min_y;
-        is_flat_fade = (qw >= 280 && qh >= 200);
+        is_flat_fade = is_fullscreen_untextured_size(qw, qh);
 
         const int abr = m->abr & 3;
-        if (m->gouraud && m->semi && (abr == 1 || abr == 2) &&
+        if (ot_bg_active && m->gouraud && m->semi && (abr == 1 || abr == 2) &&
             !psx_ot_side && psx_ot_slot < 4000u &&
             r0 == r1 && g0 == g1 && b0 == b1 &&
             r2 == r3 && g2 == g3 && b2 == b3) {
@@ -3633,23 +3694,7 @@ static void gl_poly(const Gp0Mode *m, const Gp0Vtx *v, int n) {
                 }
             }
         } else if (is_flat_fade) {
-            if (!fade_prim_logged) {
-                port_log("gl_wide: large untextured poly (ot=%u side=%d semi=%d abr=%d rgb=%u,%u,%u size=%dx%d)\n",
-                         (unsigned)psx_ot_slot, psx_ot_side, m->semi ? 1 : 0, m->abr & 3,
-                         (unsigned)r0, (unsigned)g0, (unsigned)b0, qw, qh);
-                fade_prim_logged = 1;
-            }
-            const int abr = m->abr & 3;
-            const int noop = (m->semi && (abr == 1 || abr == 2) && (r0 | g0 | b0) == 0);
-            if (!noop && ot_bg_fade_count < 4 && (psx_ot_side || psx_ot_slot < 4000u)) {
-                BgFadeQuad *fq = &ot_bg_fades[ot_bg_fade_count++];
-                memset(fq, 0, sizeof(*fq));
-                fq->semi = m->semi ? 1 : 0;
-                fq->abr = abr;
-                fq->r = r0;
-                fq->g = g0;
-                fq->b = b0;
-            }
+            record_fullscreen_flat_fade(m, r0, g0, b0, qw, qh, 1);
         }
     }
     fbo_draw_gen++;
@@ -3703,28 +3748,9 @@ static void gl_rect(const Gp0Mode *m, const Gp0Vtx *v, int w, int h) {
     }
 
     int is_large_fade = 0;
-    if (ot_bg_active && !m->textured && w >= 280 && h >= 200) {
+    if (!m->textured && is_fullscreen_untextured_size(w, h)) {
         is_large_fade = 1;
-        const uint8_t rr = clamp_u8(v->r);
-        const uint8_t gg = clamp_u8(v->g);
-        const uint8_t bb = clamp_u8(v->b);
-        const int abr = m->abr & 3;
-        if (!fade_prim_logged) {
-            port_log("gl_wide: large untextured rect (ot=%u side=%d semi=%d abr=%d rgb=%u,%u,%u size=%dx%d)\n",
-                     (unsigned)psx_ot_slot, psx_ot_side, m->semi ? 1 : 0, abr,
-                     (unsigned)rr, (unsigned)gg, (unsigned)bb, w, h);
-            fade_prim_logged = 1;
-        }
-        const int noop = (m->semi && (abr == 1 || abr == 2) && (rr | gg | bb) == 0);
-        if (!noop && ot_bg_fade_count < 4 && (psx_ot_side || psx_ot_slot < 4000u)) {
-            BgFadeQuad *fq = &ot_bg_fades[ot_bg_fade_count++];
-            memset(fq, 0, sizeof(*fq));
-            fq->semi = m->semi ? 1 : 0;
-            fq->abr = abr;
-            fq->r = rr;
-            fq->g = gg;
-            fq->b = bb;
-        }
+        record_fullscreen_flat_fade(m, clamp_u8(v->r), clamp_u8(v->g), clamp_u8(v->b), w, h, 0);
     }
 
     emit_rect_gl(m, v, w, h, is_ov, tex, is_large_fade, tex_layer);

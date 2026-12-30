@@ -543,11 +543,23 @@ void gl_scene_on_present(void) {
     present_tick++;
 }
 
+static int is_field_paused(void) {
+    if (!g_gameState || !is_valid_psx_ptr(g_gameState->gameData, (uint32_t)sizeof(GameData)))
+        return 0;
+    if (g_gameState->mode != GS_MODE_FIELD)
+        return 0;
+    if (g_gameState->flags & (GS_RESET | GS_FLD_LEAVE | GS_FLD_NEW_AREA | GS_FLD_NEW_FIELD | GS_RELOAD_FILE_TABLES))
+        return 0;
+    return (g_gameState->gameData->flags & GD_PAUSED) ? 1 : 0;
+}
+
 const GlSceneFrame *gl_scene_find_frame(int draw_x, int draw_y) {
     if (!g_gameState)
         return NULL;
 
     const uint8_t cur_mode = g_gameState->mode;
+    const int paused_field = is_field_paused();
+    const uint16_t cur_field_id = paused_field ? g_gameState->gameData->fieldId : 0u;
     if (fld_interp_frame_active && fld_interp_frame_copy.valid &&
         cur_mode == GS_MODE_FIELD &&
         fld_interp_frame_copy.cam.mode == GS_MODE_FIELD &&
@@ -567,8 +579,13 @@ const GlSceneFrame *gl_scene_find_frame(int draw_x, int draw_y) {
                 continue;
             if (fr->cam.draw_x != draw_x || fr->cam.draw_y != draw_y)
                 continue;
-            if ((present_tick - scene_drawn_present_tick[i]) > 12u)
+            if (paused_field) {
+                /* Retain the paused field's committed model list instead of expiring after 12 VBlanks. */
+                if (fr->cam.scene_id != cur_field_id)
+                    continue;
+            } else if ((present_tick - scene_drawn_present_tick[i]) > 12u) {
                 continue;
+            }
             if (!drawn_best || (int32_t)(scene_drawn_present_tick[i] - drawn_best_tick) > 0) {
                 drawn_best = fr;
                 drawn_best_tick = scene_drawn_present_tick[i];
@@ -587,8 +604,12 @@ const GlSceneFrame *gl_scene_find_frame(int draw_x, int draw_y) {
             continue;
         if (fr->cam.draw_x != draw_x || fr->cam.draw_y != draw_y)
             continue;
-        if ((present_tick - fr->capture_tick) > 12u)
+        if (paused_field) {
+            if (fr->cam.scene_id != cur_field_id)
+                continue;
+        } else if ((present_tick - fr->capture_tick) > 12u) {
             continue;
+        }
         if (!best || (int32_t)(fr->capture_tick - best->capture_tick) > 0)
             best = fr;
     }
