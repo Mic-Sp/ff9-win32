@@ -31,7 +31,7 @@ Final Fantasy IX Recompiled (alexbeavs-ps1-ports/final-fantasy-ix-recomp): A sta
 7. [Tools & Developer Utilities](#tools--developer-utilities)
 8. [Useful Build & Debugging Commands](#useful-build--debugging-commands)
 9. [Architecture Overview (`port/win32/`)](#architecture-overview-portwin32)
-10. [Roadmap & Status](#roadmap--status)
+10. [Roadmap & Known Issues](#roadmap--known-issues)
 
 ---
 
@@ -264,6 +264,7 @@ git status -s port/win32/
 | `gl_present.c` / `.h` | Final swapchain presentation, aspect-ratio letterboxing, half-texel UV clamping, and `F8` post-processing shaders. |
 | `gl_model.c` / `.h` | Self-contained glTF 2.0 (`.glb`) loader & renderer, `GlFrameClock` `60+ FPS` SLERP/LERP bone interpolation, cotangent TBN normal mapping, unlit emissive maps, and dynamic BG point-light shading. |
 | `gl_scene.c` / `.h` | Bridge into FF9 scene state (field/battle/world camera matrices, bone poses, live lighting, fade/wipe sync, bone dump support, and `Ctrl+F12` World Map handoff). |
+| `mod_worker.c` / `.h` | Background job queue for mod asset loading and decoding off the game thread. |
 | `tex_hash.c` / `.h` | Fast 64-bit hashing for PS1 VRAM texture pages & CLUTs backing `./mods/textures/` overrides and `--dump-textures` dumps. |
 | `vram_dirty.c` / `.h` | Dirty-rectangle tracking for CPU↔FBO VRAM synchronization. |
 | `cd_mods.c` | Runtime `./mods/disc<N>/patch.bin` (`FF9P`) sector override loader. |
@@ -272,32 +273,6 @@ git status -s port/win32/
 
 ---
 
-## Roadmap & Status
+## Roadmap & Known Issues
 
-### Completed
-- [x] **OpenGL 3.3 Core GP0 Backend:** Direct FBO rendering with `1x`/`2x`/`4x` internal resolution scaling (`F2`), PS1 blend modes/STP/mask bits, texture hashing & HD overrides (dump source textures with `--dump-textures`), and post-processing shaders (`F8`).
-- [x] **`60+ FPS` Interpolation & `±8px` Overscan (`F5`):** Decoupled `GlFrameClock` SLERP/LERP bone interpolation with shimmer-free sub-frame camera panning.
-- [x] **Custom `.glb` Character Pipeline:** Field and Battle `.glb` model replacement, `ff9_bones` skinning, live arena/field lighting, cotangent-TBN normal maps, and unlit `KHR_materials_emissive_strength` emissive maps.
-- [x] **True Engine-Level `16:9 Hor+` Widescreen (`F3`):**
-  - **Field (`mode == 1`):** `426×dh` `wide16_fbo`, room-bounds centering, `560×dh` extended `field_wp` wings (unclipped edge NPCs/characters), back-to-front OT sorting for wing candles/props, and synchronized fades/transitions.
-  - **Battle (`mode == 2`):** Full `426×dh` native 3D arena + `.glb` Hor+ frustum with unstretched center HUD.
-  - **World Map (`mode == 3`):** `port_world_wide_margin(53)` horizontal frustum expansion + double-buffered `426×dh` `wide_planes[2]` routing.
-- [x] **Field Background Emissive Masks & Dynamic Point Lights (`F6`):** `<layer>_emissive.png` unlit additive pass, `"emissive_offset": [dx, dy]` nudging, and flickering `BgEmissiveMeta` point lights illuminating both `.glb` and vanilla PS1 3D field characters.
-- [x] **World Map Dev Warp:** Boot-time (`--world-map`) and runtime (`Ctrl+F12`) warp directly onto the Disc 1 Mist Continent.
-- [x] **SPU Audio Accuracy & Queue Stability:** Synced `SpuGetReverbModeType()` with the port's reverb setter, capped the SDL2 audio queue at 200 ms (rebuilding the 50 ms prebuffer on overflow without stalling `psx_spu_advance()`), and added `F9` stderr audio telemetry (excluding intentional `Tab` fast-forward drains from the underrun count).
-
-### In Progress / Next Up
-- [ ] **In-game visual QA pass on World Map `16:9 Hor+` (`mode == 3`):** Verify skybox/horizon, fog, terrain pop-in margins, minimap/compass anchoring, and transitions using `--world-map` / `Ctrl+F12`.
-- [ ] **Custom `.glb` Battle Rig & Emissive/Normal Validation:** Finish verifying battle Vivi (`5415.glb` + `5415.json`) and field Vivi (`8.glb`) emissive eyes + normal maps across multi-camera fields.
-- [ ] **Fade Wipe Edge Polish:** Eliminate the faint luminance crossover outline at `x = 53` / `x = 373` during diagonal `FADE_WIPE` transitions in `16:9 Hor+`.
-- [ ] **Extended Modding Polish:** Hot-reload for `bg.json` / `.json` sidecars during live tweaking, optional shadow/specular enhancements for `.glb` models, and configurable keybindings.
-- [ ] **1x Fast-Forward Audio (Memoria-style):** Decouple `akao_tick()` / `psx_spu_advance()` from accelerated `Tab` fast-forward frames so music stays at 1x tempo/pitch and SFX still fire normally.
-- [ ] **Generic CD-DA / XA Audio Path:** Wire a bounded 44.1 kHz stereo PCM buffer from `port/psx/cd.c` into `finish_sample()` for non-AKAO CD audio compatibility.
-
-### 5-Phase Polish Roadmap
-
-1. **Legal Architecture & Automated Build Pipeline** — Document how users supply their own NTSC-U disc images and automate Win32 builds with checks that keep game data out of build artifacts.
-2. **Core Accuracy & Differential Testing** — Compare the Win32 port against captured PS1 reference behavior using repeatable inputs and checkpoints across Field, Battle, and World Map scenes.
-3. **Modern Rendering & High-Resolution Presentation** — Validate resolution scaling, widescreen framing, HD overrides, and lighting. Polish transitions and presentation across scenes.
-4. **High Frame Rate (60 FPS) Interpolation & Audio Polish** — Refine bone and camera interpolation and check frame pacing and audio synchronization during gameplay and scene transitions.
-5. **Launcher UI, Quick Menu & Quality of Life** — Refine disc setup and settings in the launcher, plan an in-game Quick Menu, and add configurable keybindings.
+See [ROADMAP.md](ROADMAP.md) for completed fixes, known issues, and planned work.
