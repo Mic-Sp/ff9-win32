@@ -22,6 +22,9 @@ akao_writeVoice
 akao_applyCdVolume
 akao_initState
 
+# Read the mode set by the port's libspu implementation.
+SpuGetReverbModeType
+
 # Movie stream: looking for a frame not there yet is a poll of the VBlank counter, as time passes on the PS1
 # (port/game/movie.c).
 o64_mbg_streamGetFrame

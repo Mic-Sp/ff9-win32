@@ -152,6 +152,10 @@ static void reverb_registers(const u16 regs[32], u32 selected) {
         if (selected & (1u << i)) psx_spu_write(0x1c0 + i * 2, regs[i]);
 }
 
+void SpuGetReverbModeType(s32 *mode) {
+    *mode = (s32)reverb_type;
+}
+
 long SpuSetReverbModeType(long mode) {
     SpuReverbAttr attr;
     __builtin_memset(&attr, 0, sizeof attr);

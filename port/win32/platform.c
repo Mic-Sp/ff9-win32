@@ -48,6 +48,7 @@ static int pad_deadzone = FF9_DEADZONE_DEFAULT;
 static int pad_stick_dpad = 1;
 static SDL_AudioDeviceID audio;
 static int focused, playing;
+static unsigned audio_underruns, audio_queue_resets;
 static FF9Bindings input_bindings;
 static Uint8 hotkey_consumed[SDL_NUM_SCANCODES];
 static int ff_trigger_held;
@@ -315,7 +316,13 @@ static void find_controller(void) {
         open_controller(i);
 }
 
-enum { RATE = 44100, FRAME_BYTES = 2 * sizeof(short), BUFFER_BYTES = 3 * RATE / 60 * FRAME_BYTES, FF_SCALE = 3 };
+enum {
+    RATE = 44100,
+    FRAME_BYTES = 2 * sizeof(short),
+    BUFFER_BYTES = 3 * RATE / 60 * FRAME_BYTES,
+    MAX_QUEUE_BYTES = 4 * BUFFER_BYTES,
+    FF_SCALE = 3
+};
 
 static int fast_forward_active(void) {
     return focused && (ff_toggle || ff_hold) && !port_movie_recent();
@@ -384,11 +391,30 @@ void plat_audio_samples(const short *samples, unsigned frames) {
         }
         return;
     }
+
+    const unsigned max_frames = MAX_QUEUE_BYTES / FRAME_BYTES;
+    if (frames > max_frames) {
+        samples += (size_t)(frames - max_frames) * 2;
+        frames = max_frames;
+    }
+    const Uint32 bytes = frames * FRAME_BYTES;
+    const Uint32 queued = SDL_GetQueuedAudioSize(audio);
+    if (queued > MAX_QUEUE_BYTES - bytes) {
+        /* SDL clears the whole queue. Refill the usual prebuffer before resuming. */
+        SDL_PauseAudioDevice(audio, 1);
+        SDL_ClearQueuedAudio(audio);
+        playing = 0;
+        audio_queue_resets++;
+    } else if (!queued && playing && !ff_audio_muted) {
+        /* Count an empty software queue at refill, excluding the intentional fast-forward drain. */
+        audio_underruns++;
+    }
+
     const void *src = samples;
     if (ff_audio_muted) {
         static short fade_in[512 * 2];
         if (frames <= 512) {
-            memcpy(fade_in, samples, frames * FRAME_BYTES);
+            memcpy(fade_in, samples, bytes);
             const unsigned ramp = frames < 64 ? frames : 64;
             for (unsigned i = 0; i < ramp; i++) {
                 fade_in[i * 2 + 0] = (short)((int)fade_in[i * 2 + 0] * (int)i / (int)ramp);
@@ -398,7 +424,7 @@ void plat_audio_samples(const short *samples, unsigned frames) {
         }
         ff_audio_muted = 0;
     }
-    if (SDL_QueueAudio(audio, src, frames * FRAME_BYTES) < 0) {
+    if (SDL_QueueAudio(audio, src, bytes) < 0) {
         port_log("Audio queue failed: %s\n", SDL_GetError());
         SDL_CloseAudioDevice(audio);
         audio = 0;
@@ -990,6 +1016,7 @@ void plat_vsync_begin(unsigned int frames) {
 
 void plat_wait_frame(void) {
     static double deadline;
+    static double next_audio_log;
     static int ff_skip;
     events();
     if (cli_no_movie)
@@ -1027,6 +1054,12 @@ void plat_wait_frame(void) {
     if (!ff && audio && playing) {
         double error = (double)SDL_GetQueuedAudioSize(audio) / BUFFER_BYTES - 1.0;
         scale += SDL_clamp(error * 0.04, -0.02, 0.02);
+    }
+    if (audio && gl_present_fps_overlay() && now >= next_audio_log) {
+        const double queued_ms = (double)SDL_GetQueuedAudioSize(audio) * 1000.0 / (RATE * FRAME_BYTES);
+        port_log("Audio: %.1f ms queued, %u underruns, %u queue resets%s\n",
+                 queued_ms, audio_underruns, audio_queue_resets, ff ? " (fast-forward)" : "");
+        next_audio_log = now + hz;
     }
     deadline += hz * scale / (ff ? 60.0 * FF_SCALE : 60.0);
     while (now < deadline) {

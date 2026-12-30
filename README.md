@@ -59,9 +59,9 @@ Outputs:
 ## Quick Start & Launch Examples
 
 Open `build/win32/ff9_launcher.exe` on Windows. Under **Disc Setup & Data**, select the folder
-with your four NTSC-U `.bin` or `.img` dumps and choose **Verify and install discs**. The default
-data folder is `data` beside the executables. For an existing installation, select the folder
-that contains `raw/FF9 CD1.img` through `raw/FF9 CD4.img` as **Game data**.
+with your four NTSC-U `.bin` or `.img` dumps and choose **Verify and install discs**. By default,
+the launcher creates `build\win32\data` and installs `raw/FF9 CD1.img` through `raw/FF9 CD4.img`
+there. For an existing installation, select the folder that contains `raw` as **Game data**.
 
 Choose **Enhanced** or **PS1 Authentic**, and use **Quick Launch / Dev** to start a specific
 field, battle, or world map scenario. **Save settings** and **Play** write `ff9_config.ini` beside
@@ -72,19 +72,19 @@ From Windows PowerShell (or CMD) in the repository root:
 
 ```powershell
 # Standard 4:3 launch with OpenGL 3.3 Core backend
-.\build\win32\ff9.exe --data .\disks\us --gl-backend
+.\build\win32\ff9.exe --data .\build\win32\data --gl-backend
 
 # Launch directly in 16:9 Hor+ widescreen (426px internal width)
-.\build\win32\ff9.exe --data .\disks\us --gl-backend --widescreen
+.\build\win32\ff9.exe --data .\build\win32\data --gl-backend --widescreen
 
 # Same using explicit --aspect
-.\build\win32\ff9.exe --data .\disks\us --gl-backend --aspect 16:9
+.\build\win32\ff9.exe --data .\build\win32\data --gl-backend --aspect 16:9
 
 # Boot directly onto the Disc 1 Mist Continent World Map (skips intro/title)
-.\build\win32\ff9.exe --data .\disks\us --gl-backend --widescreen --world-map
+.\build\win32\ff9.exe --data .\build\win32\data --gl-backend --widescreen --world-map
 
 # Launch with automatic field background layer dumping enabled
-.\build\win32\ff9.exe --data .\disks\us --gl-backend --dump-bg
+.\build\win32\ff9.exe --data .\build\win32\data --gl-backend --dump-bg
 ```
 
 ---
@@ -117,7 +117,7 @@ All function hotkeys require window focus and trigger on key-down (no repeat).
 | **F6** | Toggle dynamic point lights and background emissive masks. |
 | **F7** | Switch between OpenGL and SoftGPU. |
 | **F8** | Cycle post-processing through Off, Warm bloom, and Cool mist. |
-| **F9** | Toggle the FPS overlay. |
+| **F9** | Toggle the FPS overlay (also prints queued audio ms, underruns, and queue resets once per second to stderr). |
 | **F10** | Reserved. |
 | **F11 / Alt+Enter** | Toggle borderless fullscreen. |
 | **F12** | Save a PNG of the physical drawable to `./screenshots/`. |
@@ -283,12 +283,15 @@ git status -s port/win32/
   - **World Map (`mode == 3`):** `port_world_wide_margin(53)` horizontal frustum expansion + double-buffered `426×dh` `wide_planes[2]` routing.
 - [x] **Field Background Emissive Masks & Dynamic Point Lights (`F6`):** `<layer>_emissive.png` unlit additive pass, `"emissive_offset": [dx, dy]` nudging, and flickering `BgEmissiveMeta` point lights illuminating both `.glb` and vanilla PS1 3D field characters.
 - [x] **World Map Dev Warp:** Boot-time (`--world-map`) and runtime (`Ctrl+F12`) warp directly onto the Disc 1 Mist Continent.
+- [x] **SPU Audio Accuracy & Queue Stability:** Synced `SpuGetReverbModeType()` with the port's reverb setter, capped the SDL2 audio queue at 200 ms (rebuilding the 50 ms prebuffer on overflow without stalling `psx_spu_advance()`), and added `F9` stderr audio telemetry (excluding intentional `Tab` fast-forward drains from the underrun count).
 
 ### In Progress / Next Up
 - [ ] **In-game visual QA pass on World Map `16:9 Hor+` (`mode == 3`):** Verify skybox/horizon, fog, terrain pop-in margins, minimap/compass anchoring, and transitions using `--world-map` / `Ctrl+F12`.
 - [ ] **Custom `.glb` Battle Rig & Emissive/Normal Validation:** Finish verifying battle Vivi (`5415.glb` + `5415.json`) and field Vivi (`8.glb`) emissive eyes + normal maps across multi-camera fields.
 - [ ] **Fade Wipe Edge Polish:** Eliminate the faint luminance crossover outline at `x = 53` / `x = 373` during diagonal `FADE_WIPE` transitions in `16:9 Hor+`.
 - [ ] **Extended Modding Polish:** Hot-reload for `bg.json` / `.json` sidecars during live tweaking, optional shadow/specular enhancements for `.glb` models, and configurable keybindings.
+- [ ] **1x Fast-Forward Audio (Memoria-style):** Decouple `akao_tick()` / `psx_spu_advance()` from accelerated `Tab` fast-forward frames so music stays at 1x tempo/pitch and SFX still fire normally.
+- [ ] **Generic CD-DA / XA Audio Path:** Wire a bounded 44.1 kHz stereo PCM buffer from `port/psx/cd.c` into `finish_sample()` for non-AKAO CD audio compatibility.
 
 ### 5-Phase Polish Roadmap
 
