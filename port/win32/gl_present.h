@@ -17,7 +17,7 @@ void gl_present_vram_subrect(SDL_Window *window, unsigned int gl_tex,
                              int tex_w, int tex_h,
                              int src_x, int src_y, int src_w, int src_h,
                              int target_w, int target_h, int linear,
-                             int shader_mode);
+                             int shader_mode, float shift_x, float shift_y);
 void gl_present_request_screenshot(void);
 void gl_present_set_fps_overlay(int on);
 int gl_present_fps_overlay(void);

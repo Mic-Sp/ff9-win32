@@ -66,9 +66,11 @@ static GLuint tex_vram;
 static GLuint tex_rgba;
 static GLuint tex_hud;
 static GLint loc_uv_rect = -1;
+static GLint loc_uv_shift = -1;
 static GLint loc_sharp = -1;
 static GLint loc_hud_uv_rect = -1;
 static GLint loc_post_uv_rect = -1;
+static GLint loc_post_uv_shift = -1;
 static GLint loc_post_resolution = -1;
 static GLint loc_post_time = -1;
 static GLint loc_post_mode = -1;
@@ -200,11 +202,12 @@ static GLuint create_quad_program(void) {
     static const char *vs_src =
         "#version 330 core\n"
         "uniform vec4 u_uv_rect;\n"
+        "uniform vec2 u_uv_shift;\n"
         "out vec2 v_uv;\n"
         "void main() {\n"
         "    vec2 base_uv = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1));\n"
         "    vec2 pos = vec2(base_uv.x * 2.0 - 1.0, 1.0 - base_uv.y * 2.0);\n"
-        "    v_uv = u_uv_rect.xy + base_uv * u_uv_rect.zw;\n"
+        "    v_uv = u_uv_rect.xy + base_uv * u_uv_rect.zw - u_uv_shift;\n"
         "    gl_Position = vec4(pos, 0.0, 1.0);\n"
         "}\n";
     static const char *fs_src =
@@ -418,13 +421,14 @@ static GLuint create_post_program(void) {
     static const char *post_vs_src =
         "#version 330 core\n"
         "uniform vec4 u_uv_rect;\n"
+        "uniform vec2 u_uv_shift;\n"
         "out vec2 v_uv;\n"
         "out vec2 v_screen_uv;\n"
         "void main() {\n"
         "    vec2 base_uv = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1));\n"
         "    vec2 pos = vec2(base_uv.x * 2.0 - 1.0, 1.0 - base_uv.y * 2.0);\n"
         "    v_screen_uv = base_uv;\n"
-        "    v_uv = u_uv_rect.xy + base_uv * u_uv_rect.zw;\n"
+        "    v_uv = u_uv_rect.xy + base_uv * u_uv_rect.zw - u_uv_shift;\n"
         "    gl_Position = vec4(pos, 0.0, 1.0);\n"
         "}\n";
     static const char *post_fs_src =
@@ -568,6 +572,7 @@ int gl_present_init(SDL_Window *window) {
     GLint loc = p_glGetUniformLocation(prog, "u_tex");
     if (loc >= 0) p_glUniform1i(loc, 0);
     loc_uv_rect = p_glGetUniformLocation(prog, "u_uv_rect");
+    loc_uv_shift = p_glGetUniformLocation(prog, "u_uv_shift");
     loc_sharp = p_glGetUniformLocation(prog, "u_sharp");
     if (loc_uv_rect >= 0) p_glUniform4f(loc_uv_rect, 0.0f, 0.0f, 1.0f, 1.0f);
     if (loc_sharp >= 0) p_glUniform1i(loc_sharp, 0);
@@ -579,6 +584,7 @@ int gl_present_init(SDL_Window *window) {
         GLint post_tex = p_glGetUniformLocation(post_prog, "u_tex");
         if (post_tex >= 0) p_glUniform1i(post_tex, 0);
         loc_post_uv_rect = p_glGetUniformLocation(post_prog, "u_uv_rect");
+        loc_post_uv_shift = p_glGetUniformLocation(post_prog, "u_uv_shift");
         loc_post_resolution = p_glGetUniformLocation(post_prog, "u_resolution");
         loc_post_time = p_glGetUniformLocation(post_prog, "u_time");
         loc_post_mode = p_glGetUniformLocation(post_prog, "u_mode");
@@ -643,13 +649,13 @@ void gl_present_shutdown(void) {
         gl_ctx = NULL;
     }
     tex_hud = tex_vram = tex_rgba = vao = hud_prog = post_prog = prog = 0;
-    loc_uv_rect = loc_sharp = loc_hud_uv_rect = -1;
+    loc_uv_rect = loc_uv_shift = loc_sharp = loc_hud_uv_rect = -1;
     hud_last_text[0] = '\0';
     hud_pill_w = 0;
     fps_window_start_ms = 0;
     fps_window_frames = 0;
     fps_display_val = 0;
-    loc_post_uv_rect = loc_post_resolution = loc_post_time = loc_post_mode = loc_post_sharp = -1;
+    loc_post_uv_rect = loc_post_uv_shift = loc_post_resolution = loc_post_time = loc_post_mode = loc_post_sharp = -1;
     present_start_ms = 0;
     vram_tex_w = vram_tex_h = 0;
     vram_tex_rgb24 = -1;
@@ -734,7 +740,8 @@ static void save_screenshot(int w, int h) {
 }
 
 static void draw_quad(SDL_Window *window, GLuint tex, int target_w, int target_h,
-                      float u0, float v0, float uw, float vh, int shader_mode, int sharp) {
+                      float u0, float v0, float uw, float vh, int shader_mode, int sharp,
+                      float shift_u, float shift_v) {
     int dw = 0, dh = 0;
     SDL_GL_GetDrawableSize(window, &dw, &dh);
     if (dw <= 0 || dh <= 0) return;
@@ -759,6 +766,7 @@ static void draw_quad(SDL_Window *window, GLuint tex, int target_w, int target_h
         if (shader_mode > 0 && post_prog != 0) {
             p_glUseProgram(post_prog);
             if (loc_post_uv_rect >= 0) p_glUniform4f(loc_post_uv_rect, u0, v0, uw, vh);
+            if (loc_post_uv_shift >= 0) p_glUniform2f(loc_post_uv_shift, shift_u, shift_v);
             if (loc_post_resolution >= 0) p_glUniform2f(loc_post_resolution, (float)vp_w, (float)vp_h);
             if (loc_post_time >= 0) {
                 const float elapsed = (float)(SDL_GetTicks() - present_start_ms) * 0.001f;
@@ -769,6 +777,7 @@ static void draw_quad(SDL_Window *window, GLuint tex, int target_w, int target_h
         } else {
             p_glUseProgram(prog);
             if (loc_uv_rect >= 0) p_glUniform4f(loc_uv_rect, u0, v0, uw, vh);
+            if (loc_uv_shift >= 0) p_glUniform2f(loc_uv_shift, shift_u, shift_v);
             if (loc_sharp >= 0) p_glUniform1i(loc_sharp, sharp ? 1 : 0);
         }
         p_glBindVertexArray(vao);
@@ -815,7 +824,7 @@ void gl_present_vram(SDL_Window *window, const uint16_t *src, int stride_hw,
                      int w, int h, int is_rgb24, int target_w, int target_h) {
     if (!gl_ctx) return;
     if (!src || w <= 0 || h <= 0) {
-        draw_quad(window, 0, target_w, target_h, 0.0f, 0.0f, 1.0f, 1.0f, 0, 0);
+        draw_quad(window, 0, target_w, target_h, 0.0f, 0.0f, 1.0f, 1.0f, 0, 0, 0.0f, 0.0f);
         return;
     }
 
@@ -845,7 +854,7 @@ void gl_present_vram(SDL_Window *window, const uint16_t *src, int stride_hw,
         if (need > rgb24_cap) {
             uint8_t *nb = (uint8_t *)realloc(rgb24_stage, need);
             if (!nb) {
-                draw_quad(window, 0, target_w, target_h, 0.0f, 0.0f, 1.0f, 1.0f, 0, 0);
+                draw_quad(window, 0, target_w, target_h, 0.0f, 0.0f, 1.0f, 1.0f, 0, 0, 0.0f, 0.0f);
                 return;
             }
             rgb24_stage = nb;
@@ -870,14 +879,14 @@ void gl_present_vram(SDL_Window *window, const uint16_t *src, int stride_hw,
         p_glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
     }
 
-    draw_quad(window, tex_vram, target_w, target_h, 0.0f, 0.0f, 1.0f, 1.0f, 0, 0);
+    draw_quad(window, tex_vram, target_w, target_h, 0.0f, 0.0f, 1.0f, 1.0f, 0, 0, 0.0f, 0.0f);
 }
 
 void gl_present_rgba(SDL_Window *window, const void *rgba,
                      int w, int h, int target_w, int target_h) {
     if (!gl_ctx) return;
     if (w <= 0 || h <= 0) {
-        draw_quad(window, 0, target_w, target_h, 0.0f, 0.0f, 1.0f, 1.0f, 0, 0);
+        draw_quad(window, 0, target_w, target_h, 0.0f, 0.0f, 1.0f, 1.0f, 0, 0, 0.0f, 0.0f);
         return;
     }
 
@@ -899,24 +908,25 @@ void gl_present_rgba(SDL_Window *window, const void *rgba,
     }
 
     if (rgba_tex_w > 0 && rgba_tex_h > 0)
-        draw_quad(window, tex_rgba, target_w, target_h, 0.0f, 0.0f, 1.0f, 1.0f, 0, 0);
+        draw_quad(window, tex_rgba, target_w, target_h, 0.0f, 0.0f, 1.0f, 1.0f, 0, 0, 0.0f, 0.0f);
     else
-        draw_quad(window, 0, target_w, target_h, 0.0f, 0.0f, 1.0f, 1.0f, 0, 0);
+        draw_quad(window, 0, target_w, target_h, 0.0f, 0.0f, 1.0f, 1.0f, 0, 0, 0.0f, 0.0f);
 }
 
 void gl_present_vram_subrect(SDL_Window *window, unsigned int gl_tex,
                              int tex_w, int tex_h,
                              int src_x, int src_y, int src_w, int src_h,
                              int target_w, int target_h, int linear,
-                             int shader_mode) {
+                             int shader_mode, float shift_x, float shift_y) {
     if (!gl_ctx) return;
     if (!gl_tex || tex_w <= 0 || tex_h <= 0 || src_w <= 0 || src_h <= 0) {
-        draw_quad(window, 0, target_w, target_h, 0.0f, 0.0f, 1.0f, 1.0f, 0, 0);
+        draw_quad(window, 0, target_w, target_h, 0.0f, 0.0f, 1.0f, 1.0f, 0, 0, 0.0f, 0.0f);
         return;
     }
 
     const int use_sharp = high_dpi_ui_on ? 1 : 0;
-    const GLint filter = (use_sharp || linear) ? GL_LINEAR : GL_NEAREST;
+    const GLint filter = (use_sharp || linear || shift_x != 0.0f || shift_y != 0.0f)
+        ? GL_LINEAR : GL_NEAREST;
     p_glActiveTexture(GL_TEXTURE0);
     p_glBindTexture(GL_TEXTURE_2D, (GLuint)gl_tex);
     p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -928,5 +938,6 @@ void gl_present_vram_subrect(SDL_Window *window, unsigned int gl_tex,
     const float v0 = (float)src_y / (float)tex_h;
     const float uw = (float)src_w / (float)tex_w;
     const float vh = (float)src_h / (float)tex_h;
-    draw_quad(window, (GLuint)gl_tex, target_w, target_h, u0, v0, uw, vh, shader_mode, use_sharp);
+    draw_quad(window, (GLuint)gl_tex, target_w, target_h, u0, v0, uw, vh, shader_mode, use_sharp,
+              shift_x / (float)tex_w, shift_y / (float)tex_h);
 }

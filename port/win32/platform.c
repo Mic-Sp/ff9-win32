@@ -937,26 +937,30 @@ static void present(void) {
         gl_backend_draw_bg_overrides(sx, sy, d.w, d.h);
         unsigned int wide_tex = 0;
         int wide_tw = 0, wide_th = 0, target_w = 640, target_h = 480;
+        float present_shift_x = 0.0f, present_shift_y = 0.0f;
         if (gl_backend_widescreen() &&
             gl_backend_present_wide(sx, sy, d.w, d.h,
                                     &wide_tex, &wide_tw, &wide_th,
-                                    &target_w, &target_h)) {
+                                    &target_w, &target_h,
+                                    &present_shift_x, &present_shift_y)) {
             gl_present_vram_subrect(window, wide_tex,
                                     wide_tw, wide_th,
                                     0, 0, wide_tw, wide_th,
                                     target_w, target_h, s > 1 ? 1 : 0,
-                                    gl_backend_shader_mode());
+                                    gl_backend_shader_mode(), present_shift_x, present_shift_y);
             return;
         }
         if (gl_model_enabled())
             gl_backend_draw_scene_models(sx, sy, d.w, d.h);
         if (gl_scene_debug())
             gl_backend_draw_scene_debug(sx, sy, d.w, d.h);
+        if (s == 1)
+            gl_field_interp_subpixel_offset(&present_shift_x, &present_shift_y);
         gl_present_vram_subrect(window, gl_backend_fbo_tex(),
                                 1024 * s, 512 * s,
                                 sx * s, sy * s, d.w * s, d.h * s,
                                 640, 480, s > 1 ? 1 : 0,
-                                gl_backend_shader_mode());
+                                gl_backend_shader_mode(), present_shift_x, present_shift_y);
         return;
     }
     const int wide_k = psx_wide_shown(d.x, d.y, NULL);

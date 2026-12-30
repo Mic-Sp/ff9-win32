@@ -47,7 +47,8 @@ void gl_backend_set_interp_subframe_offset(float ox, float oy);
 void gl_backend_reset_cam_hist(void);
 int gl_backend_present_wide(int dx, int dy, int dw, int dh,
                             unsigned int *out_tex, int *out_tex_w, int *out_tex_h,
-                            int *out_target_w, int *out_target_h);
+                            int *out_target_w, int *out_target_h,
+                            float *out_shift_x, float *out_shift_y);
 void gl_backend_draw_scene_models(int dx, int dy, int dw, int dh);
 void gl_backend_draw_scene_debug(int dx, int dy, int dw, int dh);
 
