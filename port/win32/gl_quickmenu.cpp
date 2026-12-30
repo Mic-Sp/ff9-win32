@@ -4,8 +4,75 @@
 #include "backends/imgui_impl_opengl3.h"
 #include "backends/imgui_impl_sdl2.h"
 
+#include <climits>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
+
 namespace {
-float font_density;
+float applied_scale;
+float applied_font_size;
+float applied_font_density;
+
+#ifdef _WIN32
+bool load_system_font(ImFontAtlas &atlas, ImFontConfig config) {
+    constexpr wchar_t suffix[] = L"\\Fonts\\segoeui.ttf";
+    wchar_t path[MAX_PATH + SDL_arraysize(suffix)];
+    const UINT length = GetWindowsDirectoryW(path, MAX_PATH);
+    if (!length || length >= MAX_PATH) return false;
+    SDL_memcpy(path + length, suffix, sizeof(suffix));
+
+    char *utf8_path = SDL_iconv_wchar_utf8(path);
+    if (!utf8_path) return false;
+    size_t size = 0;
+    void *data = SDL_LoadFile(utf8_path, &size);
+    SDL_free(utf8_path);
+    if (!data) return false;
+
+    const bool usable = size > 100 && size <= INT_MAX;
+    if (usable) {
+        config.FontDataOwnedByAtlas = false;
+        atlas.AddFontFromMemoryTTF(data, static_cast<int>(size), config.SizePixels, &config);
+    }
+    SDL_free(data);
+    return usable && atlas.Build();
+}
+#endif
+
+void update_scale(ImGuiIO &io, float scale, float font_pixels) {
+    if (scale != applied_scale) {
+        ImGuiStyle style;
+        style.WindowPadding = ImVec2(16.0f, 12.0f);
+        style.FramePadding = ImVec2(8.0f, 5.0f);
+        style.ItemSpacing = ImVec2(8.0f, 7.0f);
+        style.ScaleAllSizes(scale);
+        ImGui::GetStyle() = style;
+        applied_scale = scale;
+    }
+
+    // ImGui measures layout in window units and renders to the physical drawable.
+    const float font_size = SDL_max(1.0f, SDL_roundf(font_pixels / io.DisplayFramebufferScale.y));
+    const float density = font_pixels / font_size;
+    if (font_size == applied_font_size && density == applied_font_density) return;
+
+    ImGui_ImplOpenGL3_DestroyFontsTexture();
+    io.Fonts->Clear();
+    ImFontConfig config;
+    config.SizePixels = font_size;
+    config.RasterizerDensity = density;
+#ifdef _WIN32
+    if (!load_system_font(*io.Fonts, config)) {
+        io.Fonts->Clear();
+        io.Fonts->AddFontDefault(&config);
+    }
+#else
+    io.Fonts->AddFontDefault(&config);
+#endif
+    applied_font_size = font_size;
+    applied_font_density = density;
+}
 
 void shortcut_tooltip(const FF9Bindings &bindings, FF9Hotkey action) {
     char name[32];
@@ -13,11 +80,24 @@ void shortcut_tooltip(const FF9Bindings &bindings, FF9Hotkey action) {
     ImGui::SetItemTooltip("Keyboard shortcut: %s", name);
 }
 
-void graphics_tab(const GlQuickMenuState &state, const FF9Bindings &bindings, GlQuickMenuCommand &change) {
+void graphics_tab(const GlQuickMenuState &state, const FF9Bindings &bindings, GlQuickMenuCommand &change,
+                  float ui_scale) {
     auto combo = [&](FF9Hotkey action, const char *label, const char *items, int selected, const int *values) {
-        ImGui::SetNextItemWidth(145.0f);
-        if (ImGui::Combo(label, &selected, items)) change = {action, values ? values[selected] : selected};
+        const float spacing = ImGui::GetStyle().ItemInnerSpacing.x;
+        const float label_width = ImGui::CalcTextSize(label).x + spacing;
+        const float available = ImGui::GetContentRegionAvail().x;
+        const bool stacked = available < label_width + 115.0f * ui_scale;
+
+        ImGui::PushID(action);
+        if (stacked) ImGui::TextUnformatted(label);
+        ImGui::SetNextItemWidth(SDL_min(stacked ? available : available - label_width, 175.0f * ui_scale));
+        if (ImGui::Combo("##value", &selected, items)) change = {action, values ? values[selected] : selected};
         shortcut_tooltip(bindings, action);
+        if (!stacked) {
+            ImGui::SameLine(0.0f, spacing);
+            ImGui::TextUnformatted(label);
+        }
+        ImGui::PopID();
     };
     auto toggle = [&](FF9Hotkey action, const char *label) {
         bool on = state.graphics[action] != 0;
@@ -47,17 +127,22 @@ void graphics_tab(const GlQuickMenuState &state, const FF9Bindings &bindings, Gl
     }
 }
 
-void actions_tab(const GlQuickMenuState &state, const FF9Bindings &bindings, GlQuickMenuCommand &change) {
+void actions_tab(const GlQuickMenuState &state, const FF9Bindings &bindings, GlQuickMenuCommand &change,
+                 float ui_scale) {
     auto button = [&](FF9Hotkey action, const char *label) {
-        if (ImGui::Button(label, ImVec2(180.0f, 0.0f))) change = {action, 0};
         char name[32];
         ff9_hotkey_name(bindings.hotkeys[action], name, sizeof(name));
-        ImGui::SameLine();
-        ImGui::TextDisabled("%s", name);
+        char details[48];
+        SDL_snprintf(details, sizeof(details), "%s%s", name,
+                     action == KEY_DUMP_TEXTURES ? (state.dumping_textures ? "  On" : "  Off") : "");
+        const float available = ImGui::GetContentRegionAvail().x;
+        const float width = SDL_min(195.0f * ui_scale, available);
+        if (ImGui::Button(label, ImVec2(width, 0.0f))) change = {action, 0};
+        if (width + ImGui::GetStyle().ItemSpacing.x + ImGui::CalcTextSize(details).x <= available)
+            ImGui::SameLine();
+        ImGui::TextDisabled("%s", details);
     };
     button(KEY_DUMP_TEXTURES, "Toggle Texture Dump");
-    ImGui::SameLine();
-    ImGui::TextUnformatted(state.dumping_textures ? "On" : "Off");
     button(KEY_SCREENSHOT, "Take Screenshot");
     button(KEY_FULLSCREEN, "Toggle Fullscreen");
     button(KEY_WARP, "Warp to World Map");
@@ -65,8 +150,17 @@ void actions_tab(const GlQuickMenuState &state, const FF9Bindings &bindings, GlQ
 
 void status_bar(const GlQuickMenuState &state, float fps) {
     ImGui::Separator();
-    ImGui::Text("%.0f FPS  |  Audio %.0f ms  |  %u underruns / %u resets",
-                fps, state.queued_audio_ms, state.underruns, state.queue_resets);
+    char timing[96], counters[64];
+    SDL_snprintf(timing, sizeof(timing), "%.0f FPS  |  Audio %.0f ms", fps, state.queued_audio_ms);
+    SDL_snprintf(counters, sizeof(counters), "%u underruns / %u resets", state.underruns, state.queue_resets);
+    const float status_width = ImGui::CalcTextSize(timing).x + ImGui::CalcTextSize("  |  ").x +
+                               ImGui::CalcTextSize(counters).x;
+    if (status_width <= ImGui::GetContentRegionAvail().x)
+        ImGui::Text("%s  |  %s", timing, counters);
+    else {
+        ImGui::TextWrapped("%s", timing);
+        ImGui::TextWrapped("%s", counters);
+    }
     if (state.field_id >= 0)
         ImGui::Text("Scene: Field (fieldId %d)", state.field_id);
     else {
@@ -88,11 +182,9 @@ int gl_quickmenu_open(SDL_Window *window) {
     io.IniFilename = nullptr;
     io.LogFilename = nullptr;
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NoMouseCursorChange;
-    ImGui::StyleColorsDark();
-
     if (ImGui_ImplSDL2_InitForOpenGL(window, SDL_GL_GetCurrentContext()) && ImGui_ImplOpenGL3_Init("#version 330 core")) {
         ImGui_ImplSDL2_SetGamepadMode(ImGui_ImplSDL2_GamepadMode_Manual);
-        font_density = 0.0f;
+        applied_scale = applied_font_size = applied_font_density = 0.0f;
         return 1;
     }
     gl_quickmenu_close();
@@ -118,39 +210,36 @@ GlQuickMenuCommand gl_quickmenu_draw(const GlQuickMenuState *state, const FF9Bin
     GlQuickMenuCommand change = {FF9_HOTKEY_COUNT, 0};
     ImGui_ImplSDL2_NewFrame();
     ImGuiIO &io = ImGui::GetIO();
-    if (io.DisplaySize.x <= 0.0f || io.DisplaySize.y <= 0.0f) return change;
+    const float framebuffer_scale = io.DisplayFramebufferScale.y;
+    if (io.DisplaySize.x <= 0.0f || io.DisplaySize.y <= 0.0f || framebuffer_scale <= 0.0f) return change;
 
-    const float density = SDL_max(1.0f, SDL_max(io.DisplayFramebufferScale.x, io.DisplayFramebufferScale.y));
-    if (density != font_density) {
-        ImGui_ImplOpenGL3_DestroyFontsTexture();
-        io.Fonts->Clear();
-        ImFontConfig font;
-        font.RasterizerDensity = density;
-        io.Fonts->AddFontDefault(&font);
-        font_density = density;
-    }
+    const float drawable_scale = SDL_clamp(io.DisplaySize.y * framebuffer_scale / 720.0f, 1.0f, 2.0f);
+    const float ui_scale = drawable_scale / framebuffer_scale;
+    update_scale(io, ui_scale, SDL_roundf(15.0f * drawable_scale));
     ImGui_ImplOpenGL3_NewFrame();
     ImGui::NewFrame();
 
     const ImGuiViewport *viewport = ImGui::GetMainViewport();
+    const float margin = SDL_min(12.0f * ui_scale, SDL_min(viewport->WorkSize.x, viewport->WorkSize.y) * 0.05f);
+    const float width = SDL_min(520.0f * ui_scale, viewport->WorkSize.x - 2.0f * margin);
+    const float max_height = viewport->WorkSize.y - 2.0f * margin;
+    // A stable wrapping width lets the height auto-fit independently on each tab.
     ImGui::SetNextWindowPos(viewport->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSize(ImVec2(SDL_min(460.0f, io.DisplaySize.x), SDL_min(350.0f, io.DisplaySize.y)));
+    ImGui::SetNextWindowSizeConstraints(ImVec2(width, 0.0f), ImVec2(width, max_height));
     bool open = true;
     if (ImGui::Begin("Quick Menu", &open, ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize |
-                                       ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoScrollbar)) {
-        const float footer_height = ImGui::GetTextLineHeightWithSpacing() * 2.0f + ImGui::GetStyle().ItemSpacing.y;
-        if (ImGui::BeginChild("Tabs", ImVec2(0.0f, -footer_height)) && ImGui::BeginTabBar("Quick Menu Tabs")) {
+                                       ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize)) {
+        if (ImGui::BeginTabBar("Quick Menu Tabs")) {
             if (ImGui::BeginTabItem("Graphics")) {
-                graphics_tab(*state, *bindings, change);
+                graphics_tab(*state, *bindings, change, ui_scale);
                 ImGui::EndTabItem();
             }
             if (ImGui::BeginTabItem("Actions")) {
-                actions_tab(*state, *bindings, change);
+                actions_tab(*state, *bindings, change, ui_scale);
                 ImGui::EndTabItem();
             }
             ImGui::EndTabBar();
         }
-        ImGui::EndChild();
         status_bar(*state, io.Framerate);
     }
     ImGui::End();
