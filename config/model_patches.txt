@@ -1,0 +1,19 @@
+# Battle enemy models simplified at build time (tools/simplify_battle_models.py; the user's choice of 2026-10-29:
+# simplify the few enemies that still put battles past the DS 3D engine's 6144 vertices, never the party). The patches
+# are game data (never committed): `make model-patches` regenerates build/patches/discN.bin from the disc images and
+# checks each against the SHA-256 recorded here; the CD layer (port/psx/cd.c) serves them from ff9ds/patches/.
+# Models (FF9.IMG dir 7 file ids): Ochu 95, Bandersnatch 145, Grand Dragon 355, Gigan Toad 137/663, Red Dragon 610,
+# Zuu 87, Axe Beak 97, Worm Hydra 340, Zaghnol 163; then (the battles still dropping on 2026-10-29) Python 60, Armstrong 334,
+# Serpion 88, Troll 326, Iron Man 343, Antlion 350, Fang 151, Cerberus 89, Hecteyes 166, Abadon 341, Adamantoise 324,
+# Plant Spider 345, Seeker Bat 153, Sand Scorpion 81, Clipper 150.
+models 95,145,355,137,663,610,87,97,340,163,60,334,88,326,343,350,151,89,166,341,324,345,153,81,150
+ratio 0.15
+sharp 60
+bake 1
+pose 1
+model 610 sharp 75
+model 610 ratio 0.2
+disc1 7118df46f199a6588292a746927ac79e89122a47e419cbd2761bb8d06bcff3a1
+disc2 1685650148bbdad51bf19fb0a7f63d7798dab0b24ec64f4a1a9ed3de444c0bf7
+disc3 6344e680f478d883b52d30729f11a60f330e6dd5b5eb383e51aba46895c77374
+disc4 b6beb85f91996b0d7dff293d24962b3d28e456508ac85016430de02ed3cdb621

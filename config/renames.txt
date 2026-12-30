@@ -1,0 +1,117 @@
+# Decomp functions the port wraps: renamed in the one object that defines them (names as linked, after the overlay
+# prefix), so the port defines the original name, every caller reaches the port's, and the port can still call the
+# game's version under the new name. Lines: object (as under nsobj/), old name, new name.
+# Only callers in other objects, and tables of function pointers, reach the port's: a call from the function's own
+# source file is bound inside the object and still runs the game's. For those, patch the call (config/patches.txt).
+# Battle model packets: port/game/mesh_native.c draws them natively when the hybrid renderer takes them.
+src_equiv/ovl_0b/mesh_packets o0b_btl_drawMesh o0b_btl_drawMesh_packets
+# Battle background records: the same, port/game/mesh_native.c.
+src_equiv/ovl_0b/background o0b_btlbg_drawRecord o0b_btlbg_drawRecord_packets
+# Field model groups: the renderer may draw them natively (port/game/field_mesh.c).
+src_equiv/ovl_0a/model_link o0a_fldmdl_drawMesh o0a_fldmdl_drawMesh_link
+# Field model groups cut at a height (fldmdl_drawMeshClipY): the same (port/game/field_mesh.c).
+src/ovl_0a/tu_800B61A4 o0a_fldmdl_drawMeshClipY o0a_fldmdl_drawMeshClipY_game
+# Field model reflections (fldmdl_drawMeshMirrored): the same, culled the other way (port/game/field_mesh.c).
+src/ovl_0a/tu_800B61A4 o0a_fldmdl_drawMeshMirrored o0a_fldmdl_drawMeshMirrored_game
+# @dual
+# Field background layers: their tiles' runs lifted into markers for the hybrid renderer (port/game/field_bg.c).
+src/ovl_0a/tu_800B61A4 o0a_fldbg_draw o0a_fldbg_draw_game
+# The window system: the packets it makes each frame are the UI the 3DS shows on its bottom screen (port/game/ui_split.c).
+src/main/window win_drawAll win_drawAll_game
+# @end
+# The disc-change screen: the disc it asks for is put in the drive at once (port/game/disc_change.c),
+# ... and it runs its own check at once: no prompt, no press (one ROM holds every disc).
+src/ovl_3e/ovl_3e o3e_discChange_init o3e_discChange_init_game
+src/ovl_3e/ovl_3e o3e_discChange_update o3e_discChange_update_game
+# @dual
+# Dialogue lines: each one shown is named for the voice pack (port/game/voice_hook.c).
+src/main/msg msg_open msg_open_game
+# ... and closed by the script (msg_close, msg_resetWindows): its voice plays on, as in Memoria (port/game/voice_hook.c).
+src/main/msg msg_close msg_close_game
+src/main/msg msg_resetWindows msg_resetWindows_game
+# A field script's menu opened while a message box is still going away: port/game/menu_defer.c.
+src/main/menu menu_open menu_open_game
+# The world map's navigation: its full map always drawn, for the bottom screen (port/game/world_navi.c).
+src/ovl_0c/tu_800BA528 o0c_wm_naviDraw o0c_wm_naviDraw_game
+src/ovl_0b/btlui o0b_btlui_cmdInput o0b_btlui_cmdInput_game
+src/ovl_0b/btlui o0b_btlui_listInput o0b_btlui_listInput_game
+src/ovl_0b/btlui o0b_btlui_targetInput o0b_btlui_targetInput_game
+# Select help while a menu is up: its text on the top screen (port/game/menu_top.c).
+src/main/help help_update help_update_game
+# The main menu by touch, directly (port/game/menu_touch.c): its input step, in the field's and the world map's copies.
+src/ovl_0a/menu_main o0a_menuMain_inputCommand o0a_menuMain_inputCommand_game
+src/ovl_0a/menu_main o0a_menuMain_inputMember o0a_menuMain_inputMember_game
+src/ovl_0a/menu_main o0a_menuMain_inputOrder o0a_menuMain_inputOrder_game
+src/ovl_0c/menu_main o0c_menuMain_inputCommand o0c_menuMain_inputCommand_game
+src/ovl_0c/menu_main o0c_menuMain_inputMember o0c_menuMain_inputMember_game
+src/ovl_0c/menu_main o0c_menuMain_inputOrder o0c_menuMain_inputOrder_game
+# The menus' lists by touch, directly (port/game/list_touch.c): where each list is drawn.
+src/main/window win_drawListBox win_drawListBox_game
+# A tapped choice the script polls Cross for (the Moogle's menus): Cross added before the objects run (field_hud.c).
+src/main/event evt_updateObjects evt_updateObjects_game
+# The title screen: its choices on the bottom screen, the top keeping the picture (port/game/title_ui.c).
+src/ovl_14/title_menu o14_opening_titleUpdate o14_opening_titleUpdate_game
+# The end of a disc's save prompt: its answers as bottom-screen buttons (port/game/disc_prompt.c).
+src/ovl_0a/fld_disc o0a_fld_runDiscChange o0a_fld_runDiscChange_game
+# The save screen: no memory card slots to pick (port/game/save_touch.c).
+src/ovl_39/ovl_39 o39_menuSave_inputSlot o39_menuSave_inputSlot_game
+src/ovl_39/ovl_39 o39_menuSave_init o39_menuSave_init_game
+src/ovl_39/ovl_39 o39_menuSave_inputFileList o39_menuSave_inputFileList_game
+src/ovl_39/ovl_39 o39_menuSave_drawSlotWindow o39_menuSave_drawSlotWindow_game
+# The Chocograph screen: its list full width, the hint on the top screen (port/game/chocograph_touch.c).
+src/ovl_32/ovl_32 o32_menuChocograph_init o32_menuChocograph_init_game
+# Blackjack (the ending's secret): its wager and moves as bottom-screen buttons (port/game/blackjack_ui.c).
+src/ovl_15/bj_wager o15_bj_wagerUpdate o15_bj_wagerUpdate_game
+src/ovl_15/bj_action o15_bj_actionUpdate o15_bj_actionUpdate_game
+src/ovl_15/the_end o15_ending_theEnd o15_ending_theEnd_game
+src/ovl_15/blackjack o15_ending_playMovie o15_ending_playMovie_game
+# The rewards screen run inside the battle's exit, under its looping victory pose (port/game/battle_ui.c,
+# port/game/rewards_top.c): the battle's update holds its exit, its party save runs once, and mode 8 then skips the
+# rewards it already showed. The game's fade stays off the battle's scene meanwhile (the rewards' own screen change).
+src/ovl_0b/btl_update o0b_btl_update o0b_btl_update_game
+src/ovl_0b/btl_status o0b_btl_saveParty o0b_btl_saveParty_game
+src/ovl_65/battle_end o65_rewards_init o65_rewards_init_game
+src/ovl_65/battle_end o65_rewards_update o65_rewards_update_game
+src/ovl_65/battle_end o65_rewards_exit o65_rewards_exit_game
+src/ovl_65/battle_end o65_battleEnd_loadDb o65_battleEnd_loadDb_game
+src/ovl_65/battle_end o65_battleEnd_loadPortraits o65_battleEnd_loadPortraits_game
+src/main/menu game_updateFade game_updateFade_game
+src/ovl_65/battle_end o65_battleEnd_unloadDb o65_battleEnd_unloadDb_game
+src/ovl_0b/btlcam_o1 o0b_btlcam_update o0b_btlcam_update_game
+src/ovl_0b/btlui o0b_btlui_isPauseRequested o0b_btlui_isPauseRequested_game
+# The event timer: drawn on the top screen, over the paused scene, while a menu is up (port/game/field_hud.c).
+src/main/tu_800236C4 game_updateTimer game_updateTimer_game
+# @end
+# RAM-to-RAM copies through VRAM: plain copies when they use the draw buffer as scratch (port/game/file_copy.c).
+src/main/file file_copyViaVram file_copyViaVram_game
+# @dual
+# The battle swirl: cut short in fast mode (port/game/boosters.c).
+src/main/tu_80053924 swirl_update swirl_update_game
+# Damage to a unit's HP: the 9999 booster (port/game/boosters.c; its callers are btl_cmd.c's).
+src/ovl_0b/btl_attr o0b_btl_damageHp o0b_btl_damageHp_game
+# The title's idle check (the attract loop's timer): not idle while the port's options are open (port/game/title_ui.c).
+src/ovl_14/scene o14_scene_isTitleIdle o14_scene_isTitleIdle_game
+# Fast mode: two of every three frames are steps without drawing (port/game/boosters.c).
+src/ovl_0a/fld_movie o0a_fld_endFrame o0a_fld_endFrame_game
+# Voice acting in battle (port/game/battle_voice.c): the command performed, a Steal's item, the banner's text.
+src/ovl_0b/btl_cmdfx o0b_btl_startCmdEffect o0b_btl_startCmdEffect_game
+src/ovl_0b/btlui o0b_btl_addItem o0b_btl_addItem_game
+src/ovl_0b/btlui_frame o0b_btl_setBanner o0b_btl_setBanner_game
+src/ovl_0b/btlui_frame o0b_btl_setBannerAt o0b_btl_setBannerAt_game
+# A voice pack's own scenes: the mod's field script and area text in place of the PS1's (port/game/voice_scenes.c).
+src/main/event evt_loadScripts evt_loadScripts_game
+src/main/event evt_init evt_init_game
+src/main/msg msg_init msg_init_game
+# The sword fight's diamonds spread for the larger icons (port/game/button_layout.c).
+src_equiv/main/script_text pen_drawSprite pen_drawSprite_game
+# Turn-based battles (port/game/ctb.c, docs/ctb.md): the option taken at the battle's start, the ATB gate (the
+# battle's own switch, and off for the unit-status update's timers, which count in turns), the status update.
+src/ovl_0b/btlui o0b_btlui_init o0b_btlui_init_game
+src/ovl_0b/btlui o0b_btl_isAtbRunning o0b_btl_isAtbRunning_game
+src/ovl_0b/btl_status o0b_btl_updateUnitStatus o0b_btl_updateUnitStatus_game
+# ... and the Config screen's Battle Style and Battle Speed rows dim while it is on (port/game/config_touch.c).
+src/ovl_34/ovl_34 o34_menuConfig_drawAtbRow o34_menuConfig_drawAtbRow_game
+src/ovl_34/ovl_34 o34_menuConfig_drawBattleSpeedRow o34_menuConfig_drawBattleSpeedRow_game
+# Battle effects' screen grids carried past the frame while wide (port/game/wide_grid.c).
+src/ovl_0b/btlfx_op o0b_btlfx_drawScreenGrid o0b_btlfx_drawScreenGrid_game
+# @end

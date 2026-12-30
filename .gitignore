@@ -1,26 +1,91 @@
-# Copyrighted game data — never commit
-disks/
+# Generated builds and extracted game data
+/build/
+/dist/
+/ff9ds/
+/disks
+/assets/
+/captures/
+*.o
+*.a
+*.nds
+*.elf
+
+# Disc images and extracted binary blobs, wherever they land
 *.img
+*.iso
 *.bin
 *.cue
 *.ccd
 *.sub
 *.exe
+*.blob
 
-# Generated
-build/
-asm/
-assets/
-config/undefined_*_auto*.txt
-*.ld
-.splat/
-.splache
+# Emulator saves, memory dumps, screenshots, and converted media
+*.mcr
+*.fv
+*.sav
+*.dsv
+*.state
+*.mln
+*.dump
+*.ppm
+*.png
+*.jpg
+*.jpeg
+*.bmp
+*.wav
+*.mp4
 
-# Tooling
+# Local editor, agent, environment, and Python files
+/.vscode/
+/.idea/
+/.claude/
+/.codex/
+/CLAUDE.local.md
+.env
+.env.*
+!.env.example
 .venv/
 __pycache__/
-tools/bin/
+*.py[cod]
+/fastvideo
 
-CLAUDE.local.md
-.claude/
-config/fxmod/undefined_*_auto.*.txt
+
+# Mod assets (keep local, don't bloat git or commit game-derived textures)
+mods/models/*
+mods/textures/*
+mods/backgrounds/*
+
+# Optional: keep folder structure in git
+!mods/models/.gitkeep
+!mods/textures/.gitkeep
+!mods/backgrounds/.gitkeep
+
+# Windows / editor junk
+*:Zone.Identifier
+*.bak
+
+# Screenshots and logs
+/screenshots/
+*.log
+
+# Runtime / local state
+saves/
+test_setup_out/
+ff9_config.ini
+settings.cfg
+
+# Binary / mod / media artifacts
+*.glb
+*.dll
+*.IMG
+*.BIN
+*.ISO
+*.CUE
+*.mkv
+*.webm
+*.mov
+*.ogg
+
+# Local symlinks to decomp assets
+/asm

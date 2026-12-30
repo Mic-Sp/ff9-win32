@@ -1,0 +1,1024 @@
+/* Read-only camera and entity pose bridge for the Win32 OpenGL backend.
+ * Provides strong overrides for port_native_field_mesh() and port_native_mesh()
+ * returning 0 so original PS1 drawing proceeds unchanged while recording
+ * per-buffer camera matrices, entity transforms, animation state, and bone
+ * origins for debug overlay rendering and future 3D model injection. */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wcomment"
+#pragma GCC diagnostic ignored "-Wsign-compare"
+#include "psyq_port.h"
+#include "ovl_0b.h"
+#pragma GCC diagnostic pop
+#include <stdint.h>
+#include "gte.h"
+#include "native_mesh.h"
+#include "gl_scene.h"
+#include "gl_model.h"
+#include "gl_battle_interp.h"
+#include "gl_field_interp.h"
+
+extern int gl_backend_is_active(void);
+extern void *g_fieldBgData;
+extern uint8_t g_fieldBgState[];
+extern uint8_t g_fieldBgCtx[];
+
+/* Guard shared field/battle model struct offsets (ovl_0a ModelObj / WmModel
+ * vs ovl_0b BtlModel / BtlModelHeader) without including both headers. */
+_Static_assert(__builtin_offsetof(BtlModel, header) == 0x08, "ModelObj.model offset");
+_Static_assert(__builtin_offsetof(BtlModel, parent) == 0x1C, "ModelObj.parent offset");
+_Static_assert(__builtin_offsetof(BtlModel, bones) == 0x20, "ModelObj.boneMatrices offset");
+_Static_assert(__builtin_offsetof(BtlModel, matrix) == 0x24, "ModelObj.worldMatrix offset");
+_Static_assert(__builtin_offsetof(BtlModel, sliceY) == 0x5A, "ModelObj.clipY offset");
+_Static_assert(__builtin_offsetof(BtlModel, unk60) == 0x60, "ModelObj.mirrorSrc offset");
+_Static_assert(__builtin_offsetof(BtlModelHeader, boneCount) == 0x02, "WmModel.boneCount offset");
+_Static_assert(__builtin_offsetof(BtlModelHeader, meshCount) == 0x03, "WmModel.groupCount offset");
+_Static_assert(sizeof(BtlBone) == sizeof(MATRIX), "BtlBone/MATRIX size");
+
+static int scene_debug_on;
+static uint32_t present_tick = 1;
+static GlSceneFrame scene_buf[2];
+static const void *scene_keys[2][GL_SCENE_MAX_ENTITIES];
+static uint8_t scene_suppressed[2][GL_SCENE_MAX_ENTITIES];
+static int last_captured_buf = -1;
+static int logged_battle_id = -1;
+static uint16_t logged_battle_models[16];
+static uint32_t logged_battle_model_count;
+static int btl_interp_cam_active;
+static float btl_interp_view_mat[16];
+static int btl_interp_proj_dist;
+static GlSceneFrame btl_interp_frame_copy;
+static GlSceneFrame scene_drawn[2];
+static uint32_t scene_drawn_present_tick[2];
+static uint8_t scene_buf_dirty[2];
+static uint32_t committed_frame_seq = 0x40000000u;
+static int fld_interp_frame_active;
+static const void *fld_interp_keys[GL_SCENE_MAX_ENTITIES];
+static uint8_t fld_interp_suppressed[GL_SCENE_MAX_ENTITIES];
+static GlSceneFrame fld_interp_frame_copy;
+
+static void matrix_to_float4x4(const MATRIX *src, float dst[16]) {
+    const float inv_one = 1.0f / 4096.0f;
+    dst[0]  = (float)src->m[0][0] * inv_one;
+    dst[1]  = (float)src->m[1][0] * inv_one;
+    dst[2]  = (float)src->m[2][0] * inv_one;
+    dst[3]  = 0.0f;
+    dst[4]  = (float)src->m[0][1] * inv_one;
+    dst[5]  = (float)src->m[1][1] * inv_one;
+    dst[6]  = (float)src->m[2][1] * inv_one;
+    dst[7]  = 0.0f;
+    dst[8]  = (float)src->m[0][2] * inv_one;
+    dst[9]  = (float)src->m[1][2] * inv_one;
+    dst[10] = (float)src->m[2][2] * inv_one;
+    dst[11] = 0.0f;
+    dst[12] = (float)src->t[0];
+    dst[13] = (float)src->t[1];
+    dst[14] = (float)src->t[2];
+    dst[15] = 1.0f;
+}
+
+static float clamp_f(float v, float lo, float hi) {
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+/* Read-only mirror of ovl_0a.h FieldLightSet / FieldLight / FieldModelLight.
+ * Offsets verified against decomp/include/ovl_0a.h without including both
+ * ovl_0a.h and ovl_0b.h in the same translation unit. */
+typedef struct {
+    int8_t type;        /* 0=floor, 1=default ambient, 2=directional */
+    uint8_t pad1;
+    int8_t shadow_shade;
+    int8_t shadow_size;
+    uint32_t color;     /* packed R | G<<8 | B<<16 (0..31 range before *8) */
+    int32_t floors;
+} FlLightRec;
+
+typedef struct {
+    uint16_t model_id;  /* 0xFFFF = default base color */
+    int8_t shadow_shade;
+    int8_t shadow_size;
+    uint32_t color;
+} FlModelLightRec;
+
+typedef struct {
+    uint8_t pad0[6];
+    uint8_t color_offset;
+    uint8_t light_count;
+    uint8_t pad8;
+    uint8_t color_count;
+    uint8_t padA[2];
+    FlLightRec lights[1];
+} FlLightSetRec;
+
+static int is_valid_psx_ptr(const void *p, uint32_t size) {
+    const uintptr_t addr = (uintptr_t)p;
+    const uintptr_t base = (uintptr_t)psx_ram;
+    const uintptr_t end = base + (uintptr_t)PSX_RAM_SIZE;
+    if (!p || (addr & 3u) != 0u)
+        return 0;
+    if (addr < base || addr >= end)
+        return 0;
+    if ((uintptr_t)size > end - addr)
+        return 0;
+    return 1;
+}
+
+static void capture_field_lighting(GlSceneCamera *cam, const GameData *gd) {
+    cam->ot_bias = 0;
+    cam->has_ambient = 0;
+    cam->has_dir_light = 0;
+    cam->ambient_color[0] = cam->ambient_color[1] = cam->ambient_color[2] = 0.0f;
+    cam->dir_light_color[0] = cam->dir_light_color[1] = cam->dir_light_color[2] = 0.0f;
+
+    if (!gd || !is_valid_psx_ptr(gd->ctx.field, 0x10u))
+        return;
+
+    const uint8_t *field_ptr = (const uint8_t *)gd->ctx.field;
+    const uint8_t *area_ptr = *(const uint8_t *const *)(field_ptr + 0x0C); /* FieldMap.area */
+    if (!is_valid_psx_ptr(area_ptr, 0x18u))
+        return;
+    const uint8_t *scene_ptr = *(const uint8_t *const *)(area_ptr + 0x14); /* FieldMapObj.scene */
+    if (!is_valid_psx_ptr(scene_ptr, 0x32u))
+        return;
+    cam->ot_bias = *(const int16_t *)(scene_ptr + 0x30); /* FieldScene.otBias */
+    const FlLightSetRec *lt = *(const FlLightSetRec *const *)(scene_ptr + 0x1C); /* FieldScene.lights */
+    if (!is_valid_psx_ptr(lt, 0x0Cu))
+        return;
+
+    if (lt->color_count == 0 || lt->color_count > 128u || lt->light_count > 64u)
+        return;
+
+    const uint32_t lights_bytes = 0x0Cu + (uint32_t)lt->light_count * (uint32_t)sizeof(FlLightRec);
+    if (!is_valid_psx_ptr(lt, lights_bytes))
+        return;
+
+    const FlModelLightRec *ml = (const FlModelLightRec *)&lt->lights[lt->color_offset];
+    const uint32_t colors_bytes = (uint32_t)lt->color_count * (uint32_t)sizeof(FlModelLightRec);
+    if (!is_valid_psx_ptr(ml, colors_bytes))
+        return;
+
+    /* Default base model color (modelId == 0xFFFF). */
+    uint32_t base_col = 0;
+    for (int i = (int)lt->color_count - 1; i >= 0; i--) {
+        if (ml[i].model_id == 0xFFFFu) {
+            base_col = ml[i].color;
+            break;
+        }
+    }
+
+    int found_amb = 0, found_dir = 0;
+    uint32_t amb_col = 0, dir_col = 0;
+    for (int i = (int)lt->light_count - 1; i >= 0; i--) {
+        const FlLightRec *l = &lt->lights[i];
+        if (l->type == 1) {
+            amb_col = l->color;
+            found_amb = 1;
+        } else if (l->type == 2) {
+            dir_col = l->color;
+            found_dir = 1;
+        }
+    }
+
+    if (found_amb || base_col != 0) {
+        int ri = (int)(((base_col & 0xFFu) + (amb_col & 0xFFu)) * 8u);
+        int gi = (int)((((base_col >> 8) & 0xFFu) + ((amb_col >> 8) & 0xFFu)) * 8u);
+        int bi = (int)((((base_col >> 16) & 0xFFu) + ((amb_col >> 16) & 0xFFu)) * 8u);
+        if (ri > 255) ri = 255;
+        if (gi > 255) gi = 255;
+        if (bi > 255) bi = 255;
+        /* PS1 modulates vertex color with 0x80 = 1.0 (up to ~2.0x overbright).
+         * Keep 78% as ambient so shadow faces stay faithful to vanilla PS1
+         * brightness and saturation instead of crushing dark fabrics. */
+        const float r = (float)ri / 128.0f;
+        const float g = (float)gi / 128.0f;
+        const float b = (float)bi / 128.0f;
+        cam->ambient_color[0] = clamp_f(r * 0.78f, 0.25f, 1.50f);
+        cam->ambient_color[1] = clamp_f(g * 0.78f, 0.25f, 1.50f);
+        cam->ambient_color[2] = clamp_f(b * 0.78f, 0.25f, 1.50f);
+        cam->has_ambient = 1;
+    }
+
+    if (found_dir) {
+        int ri = (int)(((base_col & 0xFFu) + (dir_col & 0xFFu)) * 8u);
+        int gi = (int)((((base_col >> 8) & 0xFFu) + ((dir_col >> 8) & 0xFFu)) * 8u);
+        int bi = (int)((((base_col >> 16) & 0xFFu) + ((dir_col >> 16) & 0xFFu)) * 8u);
+        if (ri > 255) ri = 255;
+        if (gi > 255) gi = 255;
+        if (bi > 255) bi = 255;
+        const float r = (float)ri / 128.0f;
+        const float g = (float)gi / 128.0f;
+        const float b = (float)bi / 128.0f;
+        cam->dir_light_color[0] = clamp_f(r * 0.45f, 0.15f, 1.00f);
+        cam->dir_light_color[1] = clamp_f(g * 0.45f, 0.15f, 1.00f);
+        cam->dir_light_color[2] = clamp_f(b * 0.45f, 0.15f, 1.00f);
+        cam->has_dir_light = 1;
+    }
+}
+
+static void capture_battle_lighting(GlSceneCamera *cam) {
+    cam->ot_bias = 8;
+    cam->has_ambient = 0;
+    cam->has_dir_light = 0;
+    cam->ambient_color[0] = cam->ambient_color[1] = cam->ambient_color[2] = 0.0f;
+    cam->dir_light_color[0] = cam->dir_light_color[1] = cam->dir_light_color[2] = 0.0f;
+
+    const BtlBgHeader *bg = g_btlbgHeader;
+    if (!is_valid_psx_ptr(bg, (uint32_t)sizeof(BtlBgHeader)))
+        return;
+
+    /* Battle arena light uses PS1 0x80 = 1.0 modulation (btl_applyBgLight). */
+    const float r = (float)bg->lightR / 128.0f;
+    const float g = (float)bg->lightG / 128.0f;
+    const float b = (float)bg->lightB / 128.0f;
+    cam->ambient_color[0] = clamp_f(r * 0.78f, 0.25f, 1.50f);
+    cam->ambient_color[1] = clamp_f(g * 0.78f, 0.25f, 1.50f);
+    cam->ambient_color[2] = clamp_f(b * 0.78f, 0.25f, 1.50f);
+    cam->has_ambient = 1;
+
+    cam->dir_light_color[0] = clamp_f(r * 0.45f, 0.15f, 1.00f);
+    cam->dir_light_color[1] = clamp_f(g * 0.45f, 0.15f, 1.00f);
+    cam->dir_light_color[2] = clamp_f(b * 0.45f, 0.15f, 1.00f);
+    cam->has_dir_light = 1;
+}
+
+static void capture_camera(GlSceneCamera *cam, uint8_t mode, uint16_t scene_id,
+                           int draw_x, int draw_y, const GameData *gd) {
+    cam->mode = mode;
+    cam->scene_id = scene_id;
+    cam->proj_dist = gd->projDist;
+    cam->ofx = (int16_t)((int32_t)psx_gte.c[24] >> 16);
+    cam->ofy = (int16_t)((int32_t)psx_gte.c[25] >> 16);
+    cam->draw_x = (int16_t)draw_x;
+    cam->draw_y = (int16_t)draw_y;
+    if (mode == GS_MODE_FIELD) {
+        capture_field_lighting(cam, gd);
+    } else if (mode == GS_MODE_BATTLE) {
+        capture_battle_lighting(cam);
+    } else {
+        cam->ot_bias = 0;
+        cam->has_ambient = 0;
+        cam->has_dir_light = 0;
+        cam->ambient_color[0] = cam->ambient_color[1] = cam->ambient_color[2] = 0.0f;
+        cam->dir_light_color[0] = cam->dir_light_color[1] = cam->dir_light_color[2] = 0.0f;
+    }
+    matrix_to_float4x4(&gd->viewMatrix, cam->view_mat);
+}
+
+static void snapshot_bones(GlEntityPose *pose, const BtlModel *mdl) {
+    const uint8_t bone_count = is_valid_psx_ptr(mdl->header, (uint32_t)sizeof(BtlModelHeader))
+        ? mdl->header->boneCount : 0;
+    pose->bone_count = bone_count;
+    pose->bones_raw = mdl->bones;
+    pose->bone_pos_count = 0;
+
+    if (bone_count == 0)
+        return;
+
+    const uint8_t n = (bone_count > GL_SCENE_MAX_BONES) ? GL_SCENE_MAX_BONES : bone_count;
+    if (!is_valid_psx_ptr(mdl->bones, (uint32_t)n * (uint32_t)sizeof(MATRIX)))
+        return;
+
+    const MATRIX *bones = (const MATRIX *)mdl->bones;
+    for (uint8_t k = 0; k < n; k++) {
+        matrix_to_float4x4(&bones[k], pose->bone_mats[k]);
+        pose->bone_pos[k][0] = pose->bone_mats[k][12];
+        pose->bone_pos[k][1] = pose->bone_mats[k][13];
+        pose->bone_pos[k][2] = pose->bone_mats[k][14];
+    }
+    pose->bone_pos_count = n;
+}
+
+static GlSceneFrame *begin_frame_capture(int buf, uint8_t mode, uint16_t scene_id,
+                                         int draw_x, int draw_y, const GameData *gd) {
+    GlSceneFrame *fr = &scene_buf[buf];
+    if (fr->capture_tick != present_tick) {
+        __builtin_memset(fr, 0, sizeof(*fr));
+        __builtin_memset(scene_keys[buf], 0, sizeof(scene_keys[buf]));
+        __builtin_memset(scene_suppressed[buf], 0, sizeof(scene_suppressed[buf]));
+        fr->capture_tick = present_tick;
+        fr->valid = 1;
+        last_captured_buf = buf;
+        capture_camera(&fr->cam, mode, scene_id, draw_x, draw_y, gd);
+    }
+    return fr;
+}
+
+static int find_key_index_in(const void *const *keys, const GlSceneFrame *fr, const void *key) {
+    for (uint32_t i = 0; i < fr->entity_count; i++) {
+        if (keys[i] == key)
+            return (int)i;
+    }
+    return -1;
+}
+
+static int find_key_index(int buf, const GlSceneFrame *fr, const void *key) {
+    return find_key_index_in(scene_keys[buf], fr, key);
+}
+
+static const ModelSlot *find_field_slot(const GameData *gd, const void *mdl_ptr) {
+    if (gd->chrModels) {
+        for (int i = 0; i < CHR_COUNT; i++) {
+            if ((const void *)gd->chrModels[i].model == mdl_ptr)
+                return &gd->chrModels[i];
+        }
+    }
+    if (gd->npcModels && gd->npcCount > 0) {
+        for (int i = 0; i < (int)gd->npcCount; i++) {
+            if ((const void *)gd->npcModels[i].model == mdl_ptr)
+                return &gd->npcModels[i];
+        }
+    }
+    return NULL;
+}
+
+static int record_field_mesh(GlSceneFrame *fr, const void **keys, uint8_t *suppressed,
+                             const NativeFieldMesh *m, const GameData *gd) {
+    const int existing = find_key_index_in(keys, fr, m->model);
+    if (existing >= 0)
+        return (int)suppressed[existing];
+    if (fr->entity_count >= GL_SCENE_MAX_ENTITIES)
+        return 0;
+
+    const BtlModel *mdl = (const BtlModel *)m->model;
+    const ModelSlot *slot = find_field_slot(gd, m->model);
+    if (!slot && m->mirror && mdl->unk60)
+        slot = find_field_slot(gd, mdl->unk60);
+
+    const uint32_t idx = fr->entity_count;
+    GlEntityPose *pose = &fr->entities[idx];
+    __builtin_memset(pose, 0, sizeof(*pose));
+
+    pose->model_id = slot ? (uint16_t)(slot->modelId & 0xFFFF) : 0xFFFFu;
+    if (slot && slot->actor) {
+        const EvtObject *actor = (const EvtObject *)slot->actor;
+        pose->anim_id = actor->anim;
+        pose->anim_frame = actor->animFrame;
+    } else {
+        pose->anim_id = 0xFFFFu;
+        pose->anim_frame = 0;
+    }
+
+    uint8_t flags = 0;
+    if (mdl->parent != NULL) flags |= GL_ENTITY_WEAPON;
+    if (m->mirror) flags |= GL_ENTITY_MIRROR;
+    if (m->clip_y) flags |= GL_ENTITY_CLIP_Y;
+    pose->flags = flags;
+    pose->clip_y = mdl->sliceY;
+
+    matrix_to_float4x4(&mdl->matrix, pose->world_mat);
+    snapshot_bones(pose, mdl);
+
+    keys[idx] = m->model;
+    const int suppress = gl_backend_is_active() && gl_model_enabled() &&
+                         !(pose->flags & GL_ENTITY_WEAPON) &&
+                         gl_model_has(pose->model_id);
+    suppressed[idx] = suppress ? 1u : 0u;
+    fr->entity_count = idx + 1;
+    return suppress ? 1 : 0;
+}
+
+int port_native_field_mesh(const NativeFieldMesh *m) {
+    if (!m || !m->model || !g_gameState || !g_gameState->gameData)
+        return 0;
+
+    const GameData *gd = g_gameState->gameData;
+    if (gl_field_interp_in_subframe()) {
+        if (!fld_interp_frame_copy.valid)
+            return 0;
+        return record_field_mesh(&fld_interp_frame_copy, fld_interp_keys,
+                                 fld_interp_suppressed, m, gd);
+    }
+
+    const int buf = (int)(gd->drawBuf & 1u);
+    GlSceneFrame *fr = begin_frame_capture(buf, g_gameState->mode, gd->fieldId,
+                                           m->draw_x, m->draw_y, gd);
+    scene_buf_dirty[buf] = 1;
+    return record_field_mesh(fr, scene_keys[buf], scene_suppressed[buf], m, gd);
+}
+
+static int model_matches_src(const BtlModel *bm, const unsigned char *src) {
+    if (!is_valid_psx_ptr(bm, (uint32_t)sizeof(BtlModel)))
+        return 0;
+    const BtlModelHeader *hdr = bm->header;
+    if (!is_valid_psx_ptr(hdr, (uint32_t)sizeof(BtlModelHeader)))
+        return 0;
+    const uint32_t count = hdr->meshCount;
+    if (count == 0 || count > 64u)
+        return 0;
+    if (!is_valid_psx_ptr(hdr->meshes, count * (uint32_t)sizeof(hdr->meshes[0])))
+        return 0;
+    for (uint32_t g = 0; g < count; g++) {
+        if ((const unsigned char *)hdr->meshes[g].prims == src)
+            return 1;
+    }
+    return 0;
+}
+
+int port_native_mesh(const NativeMesh *m) {
+    if (!m || !m->src || !g_gameState || !g_gameState->gameData)
+        return 0;
+    if (g_gameState->mode != GS_MODE_BATTLE)
+        return 0;
+
+    const GameData *gd = g_gameState->gameData;
+    const Battle *bt = gd->ctx.battle;
+    if (!is_valid_psx_ptr(bt, (uint32_t)sizeof(Battle)))
+        return 0;
+
+    if (gl_battle_interp_in_subframe()) {
+        for (int i = 0; i < 8; i++) {
+            const BtlUnit *u = &bt->units[i];
+            if (model_matches_src(u->model, m->src)) {
+                return (gl_model_enabled() && gl_model_has(u->modelId)) ? 1 : 0;
+            }
+            if (model_matches_src(u->weaponModel, m->src)) {
+                return 0;
+            }
+        }
+        return 0;
+    }
+
+    const int buf = (int)(gd->drawBuf & 1u);
+    GlSceneFrame *fr = begin_frame_capture(buf, g_gameState->mode, gd->battleId,
+                                           m->draw_x, m->draw_y, gd);
+
+    if (fr->entity_count >= GL_SCENE_MAX_ENTITIES)
+        return 0;
+
+    const BtlUnit *matched_unit = NULL;
+    const BtlModel *matched_mdl = NULL;
+    int is_weapon = 0;
+    for (int i = 0; i < 8; i++) {
+        const BtlUnit *u = &bt->units[i];
+        if (model_matches_src(u->model, m->src)) {
+            matched_unit = u;
+            matched_mdl = u->model;
+            is_weapon = 0;
+            break;
+        }
+        if (model_matches_src(u->weaponModel, m->src)) {
+            matched_unit = u;
+            matched_mdl = u->weaponModel;
+            is_weapon = 1;
+            break;
+        }
+    }
+
+    if (!matched_unit || !matched_mdl)
+        return 0;
+
+    const int existing = find_key_index(buf, fr, matched_mdl);
+    if (existing >= 0)
+        return (int)scene_suppressed[buf][existing];
+    if (fr->entity_count >= GL_SCENE_MAX_ENTITIES)
+        return 0;
+
+    const uint32_t idx = fr->entity_count;
+    GlEntityPose *pose = &fr->entities[idx];
+    __builtin_memset(pose, 0, sizeof(*pose));
+
+    pose->model_id = matched_unit->modelId;
+    pose->anim_id = 0xFFFFu;
+    if (!is_weapon && matched_unit->motions && matched_mdl->motion) {
+        const int max_m = (matched_unit->flags & BTL_UNIT_PARTY) ? 0x22 : 6;
+        if (is_valid_psx_ptr(matched_unit->motions, (uint32_t)max_m * (uint32_t)sizeof(s32))) {
+            const s32 cur_motion = (s32)matched_mdl->motion;
+            for (int mi = 0; mi < max_m; mi++) {
+                if (matched_unit->motions[mi] == cur_motion) {
+                    pose->anim_id = (uint16_t)mi;
+                    break;
+                }
+            }
+        }
+    }
+    pose->anim_frame = (!is_weapon && is_valid_psx_ptr(matched_unit->obj, (uint32_t)sizeof(BtlUnitA0)))
+        ? matched_unit->obj->frame : 0;
+    pose->flags = is_weapon ? GL_ENTITY_WEAPON : 0;
+    pose->clip_y = matched_mdl->sliceY;
+
+    matrix_to_float4x4(&matched_mdl->matrix, pose->world_mat);
+    snapshot_bones(pose, matched_mdl);
+
+    scene_keys[buf][idx] = matched_mdl;
+    const int has_custom = !(pose->flags & GL_ENTITY_WEAPON) && gl_model_has(pose->model_id);
+    const int suppress = gl_backend_is_active() && gl_model_enabled() && has_custom;
+    scene_suppressed[buf][idx] = suppress ? 1u : 0u;
+    fr->entity_count = idx + 1;
+
+    if (!is_weapon) {
+        if (logged_battle_id != (int)gd->battleId) {
+            logged_battle_id = (int)gd->battleId;
+            logged_battle_model_count = 0;
+        }
+        int seen = 0;
+        for (uint32_t li = 0; li < logged_battle_model_count; li++) {
+            if (logged_battle_models[li] == pose->model_id) {
+                seen = 1;
+                break;
+            }
+        }
+        if (!seen && logged_battle_model_count < 16u) {
+            logged_battle_models[logged_battle_model_count++] = pose->model_id;
+            port_log("gl_scene: battle=%u %s model_id=%u bones=%u custom=%s\n",
+                     (unsigned)gd->battleId,
+                     (matched_unit->flags & BTL_UNIT_PARTY) ? "party" : "enemy",
+                     (unsigned)pose->model_id,
+                     (unsigned)pose->bone_count,
+                     has_custom ? "yes" : "no");
+        }
+    }
+    return suppress ? 1 : 0;
+}
+
+void gl_scene_set_debug(int on) {
+    scene_debug_on = on ? 1 : 0;
+}
+
+int gl_scene_debug(void) {
+    return scene_debug_on;
+}
+
+void gl_scene_on_present(void) {
+    present_tick++;
+}
+
+const GlSceneFrame *gl_scene_find_frame(int draw_x, int draw_y) {
+    if (!g_gameState)
+        return NULL;
+
+    const uint8_t cur_mode = g_gameState->mode;
+    if (fld_interp_frame_active && fld_interp_frame_copy.valid &&
+        cur_mode == GS_MODE_FIELD &&
+        fld_interp_frame_copy.cam.mode == GS_MODE_FIELD &&
+        fld_interp_frame_copy.cam.draw_x == draw_x &&
+        fld_interp_frame_copy.cam.draw_y == draw_y) {
+        return &fld_interp_frame_copy;
+    }
+
+    if (gl_field_interp_enabled() && cur_mode == GS_MODE_FIELD) {
+        const GlSceneFrame *drawn_best = NULL;
+        uint32_t drawn_best_tick = 0;
+        for (int i = 0; i < 2; i++) {
+            const GlSceneFrame *fr = &scene_drawn[i];
+            if (!fr->valid)
+                continue;
+            if (fr->cam.mode != GS_MODE_FIELD)
+                continue;
+            if (fr->cam.draw_x != draw_x || fr->cam.draw_y != draw_y)
+                continue;
+            if ((present_tick - scene_drawn_present_tick[i]) > 12u)
+                continue;
+            if (!drawn_best || (int32_t)(scene_drawn_present_tick[i] - drawn_best_tick) > 0) {
+                drawn_best = fr;
+                drawn_best_tick = scene_drawn_present_tick[i];
+            }
+        }
+        if (drawn_best)
+            return drawn_best;
+    }
+
+    const GlSceneFrame *best = NULL;
+    for (int i = 0; i < 2; i++) {
+        const GlSceneFrame *fr = &scene_buf[i];
+        if (!fr->valid)
+            continue;
+        if (fr->cam.mode != cur_mode)
+            continue;
+        if (fr->cam.draw_x != draw_x || fr->cam.draw_y != draw_y)
+            continue;
+        if ((present_tick - fr->capture_tick) > 12u)
+            continue;
+        if (!best || (int32_t)(fr->capture_tick - best->capture_tick) > 0)
+            best = fr;
+    }
+    if (best && btl_interp_cam_active && best->cam.mode == GS_MODE_BATTLE) {
+        btl_interp_frame_copy = *best;
+        for (int i = 0; i < 16; i++)
+            btl_interp_frame_copy.cam.view_mat[i] = btl_interp_view_mat[i];
+        btl_interp_frame_copy.cam.proj_dist = (uint16_t)btl_interp_proj_dist;
+        return &btl_interp_frame_copy;
+    }
+    return best;
+}
+
+void gl_scene_set_battle_interp_cam(const float view_mat[16], int proj_dist) {
+    if (!view_mat) {
+        btl_interp_cam_active = 0;
+        return;
+    }
+    for (int i = 0; i < 16; i++)
+        btl_interp_view_mat[i] = view_mat[i];
+    btl_interp_proj_dist = proj_dist;
+    btl_interp_cam_active = 1;
+}
+
+void gl_scene_clear_battle_interp_cam(void) {
+    btl_interp_cam_active = 0;
+}
+
+void gl_scene_on_ot_commit(int draw_x, int draw_y) {
+    if (!g_gameState || g_gameState->mode != GS_MODE_FIELD)
+        return;
+    for (int i = 0; i < 2; i++) {
+        if (scene_buf[i].valid &&
+            scene_buf[i].cam.mode == GS_MODE_FIELD &&
+            scene_buf[i].cam.draw_x == draw_x &&
+            scene_buf[i].cam.draw_y == draw_y) {
+            if (scene_buf_dirty[i]) {
+                scene_drawn[i] = scene_buf[i];
+                scene_drawn[i].capture_tick = ++committed_frame_seq;
+                scene_drawn_present_tick[i] = present_tick;
+                scene_buf_dirty[i] = 0;
+            } else {
+                scene_drawn[i].valid = 0;
+            }
+            return;
+        }
+    }
+    for (int i = 0; i < 2; i++) {
+        if (scene_drawn[i].valid &&
+            scene_drawn[i].cam.mode == GS_MODE_FIELD &&
+            scene_drawn[i].cam.draw_x == draw_x &&
+            scene_drawn[i].cam.draw_y == draw_y) {
+            scene_drawn[i].valid = 0;
+        }
+    }
+}
+
+void gl_scene_begin_field_interp_frame(int draw_x, int draw_y) {
+    fld_interp_frame_active = 0;
+    __builtin_memset(&fld_interp_frame_copy, 0, sizeof(fld_interp_frame_copy));
+    __builtin_memset(fld_interp_keys, 0, sizeof(fld_interp_keys));
+    __builtin_memset(fld_interp_suppressed, 0, sizeof(fld_interp_suppressed));
+    if (!g_gameState || !g_gameState->gameData || g_gameState->mode != GS_MODE_FIELD)
+        return;
+    fld_interp_frame_copy.valid = 1;
+    fld_interp_frame_copy.capture_tick = ++committed_frame_seq;
+    capture_camera(&fld_interp_frame_copy.cam, GS_MODE_FIELD,
+                   g_gameState->gameData->fieldId, draw_x, draw_y,
+                   g_gameState->gameData);
+}
+
+void gl_scene_finish_field_interp_frame(void) {
+    fld_interp_frame_active = fld_interp_frame_copy.valid ? 1 : 0;
+}
+
+void gl_scene_clear_field_interp_frame(void) {
+    fld_interp_frame_active = 0;
+    fld_interp_frame_copy.valid = 0;
+}
+
+extern void plat_write_bone_dump(const GlSceneFrame *fr);
+
+const GlSceneFrame *gl_scene_last_frame(void) {
+    if (last_captured_buf < 0 || last_captured_buf >= 2)
+        return NULL;
+    const GlSceneFrame *fr = &scene_buf[last_captured_buf];
+    if (!fr->valid || (present_tick - fr->capture_tick) > 12u)
+        return NULL;
+    return fr;
+}
+
+void gl_scene_log_summary(void) {
+    const GlSceneFrame *fr = gl_scene_last_frame();
+    if (!fr) {
+        port_log("gl_scene: no active scene\n");
+        return;
+    }
+
+    port_log("gl_scene: mode=%u scene=%u H=%u ofx=%d ofy=%d otBias=%d entities=%u models=%u",
+             (unsigned)fr->cam.mode, (unsigned)fr->cam.scene_id,
+             (unsigned)fr->cam.proj_dist, (int)fr->cam.ofx, (int)fr->cam.ofy,
+             (int)fr->cam.ot_bias,
+             (unsigned)fr->entity_count, (unsigned)gl_model_loaded_count());
+
+    const uint32_t show = (fr->entity_count > 8u) ? 8u : fr->entity_count;
+    for (uint32_t i = 0; i < show; i++) {
+        const GlEntityPose *e = &fr->entities[i];
+        port_log(" [m=%u a=%u f=%u b=%u]",
+                 (unsigned)e->model_id, (unsigned)e->anim_id,
+                 (unsigned)e->anim_frame, (unsigned)e->bone_count);
+    }
+    port_log("\n");
+}
+
+void gl_scene_dump_bones(void) {
+    const GlSceneFrame *fr = gl_scene_last_frame();
+    if (!fr || fr->entity_count == 0) {
+        port_log("gl_scene: no active scene to dump\n");
+        return;
+    }
+    plat_write_bone_dump(fr);
+}
+
+int gl_scene_current_mode(void) {
+    return g_gameState ? (int)g_gameState->mode : 0;
+}
+
+int gl_scene_current_field_id(void) {
+    if (!g_gameState || !g_gameState->gameData)
+        return -1;
+    if (g_gameState->mode != GS_MODE_FIELD)
+        return -1;
+    return (int)g_gameState->gameData->fieldId;
+}
+
+int gl_scene_current_field_offset(int *out_ofx, int *out_ofy) {
+    if (!g_gameState || !g_gameState->gameData || g_gameState->mode != GS_MODE_FIELD)
+        return 0;
+    const GlSceneFrame *fr = gl_scene_last_frame();
+    if (fr && fr->cam.mode == GS_MODE_FIELD) {
+        if (out_ofx) *out_ofx = (int)fr->cam.ofx;
+        if (out_ofy) *out_ofy = (int)fr->cam.ofy;
+        return 1;
+    }
+    if (out_ofx) *out_ofx = (int)((int16_t)((int32_t)psx_gte.c[24] >> 16));
+    if (out_ofy) *out_ofy = (int)((int16_t)((int32_t)psx_gte.c[25] >> 16));
+    return 1;
+}
+
+int gl_scene_field_offset_for_buffer(int draw_x, int draw_y, int *out_ofx, int *out_ofy) {
+    if (!g_gameState || !g_gameState->gameData || g_gameState->mode != GS_MODE_FIELD)
+        return 0;
+    const GlSceneFrame *fr = gl_scene_find_frame(draw_x, draw_y);
+    if (fr && fr->cam.mode == GS_MODE_FIELD) {
+        if (out_ofx) *out_ofx = (int)fr->cam.ofx;
+        if (out_ofy) *out_ofy = (int)fr->cam.ofy;
+        return 1;
+    }
+    return gl_scene_current_field_offset(out_ofx, out_ofy);
+}
+
+int gl_scene_current_bg_camera_id(void) {
+    if (!g_gameState || !g_gameState->gameData || g_gameState->mode != GS_MODE_FIELD)
+        return -1;
+    return (int)g_fieldBgState[0x75]; /* FieldBgState.cameraId */
+}
+
+int gl_scene_live_bg_offset(int *out_ofx, int *out_ofy) {
+    if (!g_gameState || !g_gameState->gameData || g_gameState->mode != GS_MODE_FIELD)
+        return 0;
+
+    const uint8_t *bg = (const uint8_t *)g_fieldBgData;
+    if (is_valid_psx_ptr(bg, 0x34u)) {
+        const int32_t cam_ofs = *(const int32_t *)(bg + 0x18);
+        const uint8_t cam_id = g_fieldBgState[0x75]; /* FieldBgState.cameraId */
+        if (cam_ofs >= 0x34) {
+            const uint8_t *cam = bg + cam_ofs + (uint32_t)cam_id * 0x34u;
+            if (is_valid_psx_ptr(cam, 0x34u)) {
+                const int pos_x = (int)*(const int16_t *)(bg + 0x24);
+                const int pos_y = (int)*(const int16_t *)(bg + 0x26);
+                const int screen_x = (int)*(const int16_t *)(bg + 0x30);
+                const int screen_y = (int)*(const int16_t *)(bg + 0x32);
+                const int center_x = (int)*(const int16_t *)(cam + 0x20);
+                const int center_y = (int)*(const int16_t *)(cam + 0x22);
+                const int cam_w = (int)*(const int16_t *)(cam + 0x24);
+                const int cam_h = (int)*(const int16_t *)(cam + 0x26);
+                if (out_ofx) *out_ofx = center_x + (cam_w >> 1) - pos_x + screen_x;
+                if (out_ofy) *out_ofy = center_y + (cam_h >> 1) - pos_y + screen_y;
+                return 1;
+            }
+        }
+    }
+
+    return gl_scene_current_field_offset(out_ofx, out_ofy);
+}
+
+int gl_scene_iter_field_bg_tiles(GlBgTileCb cb, void *userdata, int cur_ofx, int cur_ofy, int *out_cam_id) {
+    if (!cb || !g_gameState || !g_gameState->gameData || g_gameState->mode != GS_MODE_FIELD)
+        return 0;
+
+    const uint8_t *bg = (const uint8_t *)g_fieldBgData;
+    if (!is_valid_psx_ptr(bg, 0x34u))
+        return 0;
+
+    const uint16_t ovl_count = *(const uint16_t *)(bg + 0x06);
+    const int32_t ovl_ofs = *(const int32_t *)(bg + 0x10);
+    const uint16_t base_depth = *(const uint16_t *)(bg + 0x1E);
+    const int screen_x = (int)*(const int16_t *)(bg + 0x30);
+    const int screen_y = (int)*(const int16_t *)(bg + 0x32);
+    if (ovl_count == 0 || ovl_count > 256)
+        return 0;
+
+    const uint8_t *ovls = bg + ovl_ofs;
+    if (!is_valid_psx_ptr(ovls, (uint32_t)ovl_count * 0x38u))
+        return 0;
+
+    const uint8_t cam_id = g_fieldBgState[0x75]; /* FieldBgState.cameraId */
+    if (out_cam_id) *out_cam_id = (int)cam_id;
+
+    const uint8_t *ovl_rgb = *(const uint8_t *const *)(g_fieldBgCtx + 0x1C); /* FieldBgCtx.overlayRgb */
+    if (!is_valid_psx_ptr(ovl_rgb, (uint32_t)ovl_count * 3u))
+        ovl_rgb = NULL;
+
+    int total_tiles = 0;
+    for (uint16_t j = 0; j < ovl_count; j++) {
+        const uint8_t *ovl = ovls + (uint32_t)j * 0x38u;
+        const uint32_t word0 = *(const uint32_t *)(ovl + 0x00);
+        const uint32_t flags = word0 & 0xFFu;
+        const uint32_t ovl_depth = (word0 >> 8) & 0xFFFu;
+        if (!(flags & 0x02u)) /* FLDBG_OVL_VISIBLE */
+            continue;
+        if (ovl[0x24] != cam_id)
+            continue;
+        /* Keep screen-space, looping, parallax, and skew-loop overlays on native SPRT_16. */
+        if (flags & (0x01u | 0x04u | 0x08u | 0x80u))
+            continue;
+
+        const int ovl_x = (int)*(const int16_t *)(ovl + 0x0C);
+        const int ovl_y = (int)*(const int16_t *)(ovl + 0x0E);
+        const uint16_t tile_count = *(const uint16_t *)(ovl + 0x26);
+        const int32_t pos_ofs = *(const int32_t *)(ovl + 0x28);
+        const int32_t tile_ofs = *(const int32_t *)(ovl + 0x2C);
+        if (tile_count == 0 || tile_count > 4096)
+            continue;
+
+        const uint8_t *pos_arr = bg + pos_ofs;
+        const uint8_t *tile_arr = bg + tile_ofs;
+        if (!is_valid_psx_ptr(pos_arr, (uint32_t)tile_count * 4u) ||
+            !is_valid_psx_ptr(tile_arr, (uint32_t)tile_count * 8u))
+            continue;
+
+        const int ox = ovl_x + screen_x;
+        const int oy = ovl_y + screen_y;
+        const int z_base = (int)base_depth + (int)ovl_depth;
+
+        for (uint16_t i = 0; i < tile_count; i++) {
+            const uint32_t pw = *(const uint32_t *)(pos_arr + (uint32_t)i * 4u);
+            const uint32_t pad = pw & 0xFFFu;
+            const int py = (int)((pw >> 12) & 0x3FFu);
+            const int px = (int)((pw >> 22) & 0x3FFu);
+            const int otz = z_base + (int)pad;
+            if (otz < 8 || otz >= 0xFF9)
+                continue;
+
+            const uint32_t w0 = *(const uint32_t *)(tile_arr + (uint32_t)i * 8u);
+            const uint32_t w1 = *(const uint32_t *)(tile_arr + (uint32_t)i * 8u + 4u);
+            GlBgTile t;
+            t.wx = (ox + px) - cur_ofx;
+            t.wy = (oy + py) - cur_ofy;
+            t.ot_slot = (uint32_t)otz;
+            t.clut_y = (int)(w0 & 0x1FFu);
+            t.clut_x = (int)(((w0 >> 9) & 0x3Fu) << 4);
+            t.ty = (int)(((w0 >> 15) & 1u) << 8);
+            t.tx = (int)(((w0 >> 16) & 0xFu) << 6);
+            t.depth = (((w0 >> 20) & 3u) == 0u) ? 0 : 1;
+            t.abr = (int)((w0 >> 22) & 3u);
+            t.v = (int)((w0 >> 24) & 0xFFu);
+            t.u = (int)(w1 & 0xFFu);
+            t.semi = (int)((w1 >> 28) & 1u);
+            t.raw = 0;
+            t.r = ovl_rgb ? (int)ovl_rgb[(uint32_t)j * 3u + 0u] : 128;
+            t.g = ovl_rgb ? (int)ovl_rgb[(uint32_t)j * 3u + 1u] : 128;
+            t.b = ovl_rgb ? (int)ovl_rgb[(uint32_t)j * 3u + 2u] : 128;
+            cb(&t, userdata);
+            total_tiles++;
+        }
+    }
+    return total_tiles;
+}
+
+int gl_scene_current_fade(int *out_subtract, uint8_t *out_r, uint8_t *out_g, uint8_t *out_b, int *out_hidden) {
+    if (out_subtract) *out_subtract = 0;
+    if (out_r) *out_r = 0;
+    if (out_g) *out_g = 0;
+    if (out_b) *out_b = 0;
+    if (out_hidden) *out_hidden = 0;
+
+    int hidden = 0;
+    if (g_gameState) {
+        if (g_gameState->flags & (GS_FLD_LEAVE | GS_FLD_NEW_AREA | GS_FLD_NEW_FIELD)) {
+            hidden = 1;
+        }
+        if (g_gameState->gameData) {
+            if (g_gameState->gameData->flags & GD_HIDE_BG) {
+                hidden = 1;
+            }
+            if (g_gameState->mode == GS_MODE_FIELD) {
+                const uint32_t *fmap = (const uint32_t *)g_gameState->gameData->ctx.field;
+                if (is_valid_psx_ptr(fmap, 4u) && (*fmap & (0x40u | 0x400u))) {
+                    hidden = 1;
+                }
+            }
+        }
+    }
+    if (out_hidden) *out_hidden = hidden;
+
+    if (!g_fade.active && !g_fade.covered)
+        return 0;
+
+    uint8_t r, g, b;
+    if (!g_fade.active && g_fade.covered) {
+        r = g_fade.endR;
+        g = g_fade.endG;
+        b = g_fade.endB;
+    } else if (g_fade.type == FADE_WIPE && g_fade.frames > 0) {
+        float t = (float)g_fade.frame / (float)g_fade.frames;
+        if (t < 0.0f) t = 0.0f;
+        if (t > 1.0f) t = 1.0f;
+        int ir = (int)((float)g_fade.startColor.b[0] + t * ((float)g_fade.endR - (float)g_fade.startColor.b[0]) + 0.5f);
+        int ig = (int)((float)g_fade.startColor.b[1] + t * ((float)g_fade.endG - (float)g_fade.startColor.b[1]) + 0.5f);
+        int ib = (int)((float)g_fade.startColor.b[2] + t * ((float)g_fade.endB - (float)g_fade.startColor.b[2]) + 0.5f);
+        if (ir < 0) ir = 0; else if (ir > 255) ir = 255;
+        if (ig < 0) ig = 0; else if (ig > 255) ig = 255;
+        if (ib < 0) ib = 0; else if (ib > 255) ib = 255;
+        r = (uint8_t)ir;
+        g = (uint8_t)ig;
+        b = (uint8_t)ib;
+    } else {
+        r = g_fade.color.b[0];
+        g = g_fade.color.b[1];
+        b = g_fade.color.b[2];
+    }
+
+    if (out_subtract) *out_subtract = g_fade.subtract ? 1 : 0;
+    if (out_r) *out_r = r;
+    if (out_g) *out_g = g;
+    if (out_b) *out_b = b;
+    return 1;
+}
+
+extern int32_t o14_g_movieState;
+extern uint8_t g_titleMenu[]; /* TitleMenu; cursor is u8 at offset 3 */
+extern void o14_opening_initNewGame(void);
+extern void o14_opening_resetMusicSlots(void);
+extern void o14_scene_set(int32_t scene);
+extern s32 chr_resetToLevel(s32, s32, u8);
+extern void port_movie_request_skip(void);
+
+static int dev_world_warp_pending;
+
+int gl_scene_request_world_map_warp(void) {
+    if (!g_gameState)
+        return 0;
+    const uint8_t m = g_gameState->mode;
+    if (m == GS_MODE_FIELD || m == GS_MODE_BATTLE || m == GS_MODE_WORLD) {
+        dev_world_warp_pending = 1;
+        g_gameState->flags |= GS_RESET;
+        return 1;
+    }
+    if (m == GS_MODE_OPENING) {
+        dev_world_warp_pending = 1;
+        return 1;
+    }
+    return 0;
+}
+
+void gl_scene_tick_dev_warp(void) {
+    if (!dev_world_warp_pending)
+        return;
+    if (!g_gameState || !g_gameState->gameData ||
+        g_gameState->mode != GS_MODE_OPENING ||
+        (g_gameState->flags & GS_RESET)) {
+        return;
+    }
+
+    /* Skip the opening movie cleanly into MOVIE_ST_TITLE (4). */
+    if (o14_g_movieState == 1 || o14_g_movieState == 2) {
+        port_movie_request_skip();
+        return;
+    }
+    if (o14_g_movieState != 4)
+        return;
+
+    dev_world_warp_pending = 0;
+
+    /* Match port_scenario_bootstrap() cleanly without calling
+     * port_scenario_load() / psx_cd_select_disc():
+     * - Stop title music & reset music slots so opening_exit() does not set
+     *   GD_MUSIC_LEFT_PLAYING (which otherwise stalls wm_musicPlay/wm_readChunks).
+     * - Clear opening_movieInit()'s full-black fade and any menu/hide flags.
+     * - Force g_titleMenu.cursor = 0 (TITLE_NEW_GAME) so opening_titleLeave()
+     *   does not call menu_open(MENU_SAVE, 1) (which sets GD_MENU_OPEN/GD_HIDE_ALL). */
+    akao_stopMusicNow();
+    akao_stopAllSe();
+    o14_opening_resetMusicSlots();
+    fade_clear();
+    g_titleMenu[3] = 0; /* TITLE_NEW_GAME */
+
+    o14_opening_initNewGame();
+    GameData *d = g_gameState->gameData;
+    d->flags &= ~(GD_MENU_OPEN | GD_HIDE_ALL | GD_PAUSED |
+                  GD_HIDE_BG | GD_HIDE_MODELS | GD_HIDE_SPRITES);
+    d->soundLoadState = SND_LOAD_IDLE;
+    g_evtSavedState.mode = 0;
+
+    for (int i = 0; i < 4; i++) {
+        party_setMember(i, i);
+        Character *c = &d->characters[i];
+        c->info.b.kind = chr_calcAppearance(c->info.b.id, (c->classFlags >> 4) & 1, c->equip);
+        chr_resetToLevel(i, 10, 1);
+    }
+    rand_init(1);
+    g_gameState->mode = GS_MODE_WORLD;
+    g_gameState->prevMode = GS_MODE_FIELD;
+    d->fieldId = 70;
+    d->worldId = 9009;    /* 0x2331: Disc 1 Mist Continent */
+    d->worldAreaId = 68;  /* 0x44 */
+
+    /* SCENE_END (5): exits opening_movieThenTitle() with 1 (bypassing
+     * opening_startLeave), so opening_main() runs file_loadDirTables() +
+     * opening_findSceneSectors() and hands off cleanly to wm_entry(). */
+    o14_scene_set(5);
+}

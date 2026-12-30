@@ -1,0 +1,274 @@
+# Build-time source patches tools/portify.py applies to the decomp's C in build/portified/ (the checkout is never
+# modified). Only for spots the prelude, PsyQ layer and link overrides can't reach.
+#
+# Format: <path under decomp/> | <exact old text> | <new text> | <expected count>   # why
+# The count must match, so a patch that no longer applies (the decomp changed there) fails the build.
+
+# Optional test scenario enters after normal engine initialization, before mode dispatch.
+src/main/main.c | game_initData(); | game_initData(); port_scenario_bootstrap(); | 1
+src/main/main.c | game_loadModeOverlay(GS_MODE_FIELD); | port_scenario_validate_return(); game_loadModeOverlay(GS_MODE_FIELD); | 1
+src/main/evt_main.c | rand_init(GetRCnt(2)); | rand_init(port_scenario_seed(GetRCnt(2))); | 1
+# Test-only field loader observations; ordinary play returns immediately from the hooks.
+# @dual
+src/ovl_0a/fld_main.c | fld_load(fieldId); | port_field_entering(fieldId); fld_load(fieldId); port_field_ready(fieldId); | 1
+# @end
+# @single src/ovl_0a/fld_main.c | fld_load(fieldId); | port_scenario_field_entering(fieldId); fld_load(fieldId); port_scenario_field_ready(fieldId); | 1
+# Blocking loader polls must service the virtual drive between sector events.
+src/main/cd.c | return g_cdLoad.state; | psx_cd_pump(); return g_cdLoad.state; | 1
+src/main/preload.c | while (preload_poll() > 0) { | while (preload_poll() > 0) { psx_cd_pump(); | 2
+# Apply optional enemy HP once units and entry animations are initialized, before combat.
+src/ovl_0b/btl_cmd.c | battle->cmdPhase = 4; | battle->cmdPhase = 4; port_scenario_battle_ready(); | 1
+
+# CD-loaded battle-effect modules retain raw PSX pointers and MIPS code.
+src/ovl_0b/btlfx_pool.c | modHdr = *(u8 **)dst; | modHdr = (u8 *)PSX_ADDR(*(u32 *)dst); | 1
+src/ovl_0b/btlfx_pool.c | fn(loader->modArg, g_btlfxEnv, g_btlfxEnv->exports); | port_effect_call((u32)fn, loader->modArg, (u32)g_btlfxEnv, g_btlfxEnv->exports, 0, 0); | 1
+src/ovl_0b/btlfx_script.c | task->handler(0, 0, 0, 0, &init) | port_effect_call((u32)task->handler, 0, 0, 0, 0, (u32)&init) | 1
+src/ovl_0b/btlfx_script.c | task->handler(1, task->work, g_btlfxEnv, task, args) | port_effect_call((u32)task->handler, 1, (u32)task->work, (u32)g_btlfxEnv, (u32)task, (u32)args) | 1
+src/ovl_0b/btlfx_script.c | task->handler(2, task->work, g_btlfxEnv, task, NULL) | port_effect_call((u32)task->handler, 2, (u32)task->work, (u32)g_btlfxEnv, (u32)task, 0) | 1
+# Effect descriptors are reused. Native pointers do not have KSEG0's sign bit;
+# only a remaining offset can be relocated, never a previously native pointer.
+# Position fields can also be rewritten by the module after pool registration.
+# Decode the local read without changing the module's stored pointer bits.
+src/ovl_0b/btlfx_heap.c | base = emitter->origin; | base = (SVECTOR *)port_effect_data((u32)emitter->origin); | 6
+src/ovl_0b/btlfx_heap.c | btlfx_aimAngles((s16 *)emitter->origin, (s16 *)emitter->target, &ang.vx); | btlfx_aimAngles((s16 *)port_effect_data((u32)emitter->origin), (s16 *)port_effect_data((u32)emitter->target), &ang.vx); | 1
+src/ovl_0b/btlfx_heap.c | btlfx_lerpVec((s16 *)emitter->origin, (s16 *)emitter->target, acc, &off.vx); | btlfx_lerpVec((s16 *)port_effect_data((u32)emitter->origin), (s16 *)port_effect_data((u32)emitter->target), acc, &off.vx); | 1
+# Effect output buffers may be supplied directly from a module-owned pool slot.
+src/ovl_0b/btlfx.c | pointCount = ((Unk800D1494 *)cursor)->length; | cursor = (u8 *)port_effect_data((u32)cursor); out = (u8 *)port_effect_data((u32)out); pointCount = ((Unk800D1494 *)cursor)->length; | 1
+# Particle motion and element hooks are also callbacks into loaded modules.
+src/ovl_0b/btlfx_heap.c | emit->m.module.update(part, owner, &pos, btlfx_getParticleTrail(part, owner), frame, frames) | port_effect_call_words((u32)emit->m.module.update, (u32[]){(u32)part, (u32)owner, (u32)&pos, (u32)btlfx_getParticleTrail(part, owner), frame, frames}, 6) | 1
+src/ovl_0b/btlfx_heap.c | el->draw(part, owner, &pos, vp, &scale, &alpha, &cnt, frame, frames); | port_effect_call_words((u32)el->draw, (u32[]){(u32)part, (u32)owner, (u32)&pos, (u32)vp, (u32)&scale, (u32)&alpha, (u32)&cnt, frame, frames}, 9); | 1
+# Custom work-pool setup/update functions also reside in loaded MIPS modules.
+src/ovl_0b/btlfx_pool.c | pool->elemFn(1, data, g_btlfxEnv, pool->task, 0, pool, pool->task->work); | port_effect_call_words((u32)pool->elemFn, (u32[]){1, (u32)data, (u32)g_btlfxEnv, (u32)pool->task, 0, (u32)pool, pool->task->work}, 7); | 1
+src/ovl_0b/btlfx_pool.c | fn(2, p + 2, g_btlfxEnv, pool->task, p[1], pool, pool->task->work) | port_effect_call_words((u32)fn, (u32[]){2, (u32)(p + 2), (u32)g_btlfxEnv, (u32)pool->task, (u32)(s32)p[1], (u32)pool, pool->task->work}, 7) | 1
+src/ovl_0b/btlfx_heap.c | emitter->tail->s.module.spawnFn(&off, &rot, frame, dur) | port_effect_call_words((u32)emitter->tail->s.module.spawnFn, (u32[]){(u32)&off, (u32)&rot, (u32)frame, (u32)dur}, 4) | 1
+# Framebuffer-warp grids invoke the raw callback supplied at export +0x248,
+# argument 13. Silver/Nova Dragon effects pass loaded MIPS code here.
+src/ovl_0b/btlfx_op.c | vertexFn(&vert[1]); | port_effect_call_words((u32)vertexFn, (u32[]){(u32)&vert[1]}, 1); | 1
+# Loaded effects consume DF738's forwarded primitive count in v0. Its void
+# C declaration lets native inlining discard the count calculation entirely.
+src/ovl_0b/hi_vertex.c | void Hi_GetMdlVertexPtr(s32 modelId, u16 meshIndex, s32 prims, s32 *out, s32 primType) | u32 Hi_GetMdlVertexPtr(s32 modelId, u16 meshIndex, s32 prims, s32 *out, s32 primType) | 1
+src/ovl_0b/hi_vertex.c | btlfx_getMeshPrims(btlfx_getEffModel(modelId, s_hiGetMdlVertexPtrErr)->model, meshIndex, prims, out, primType); | return btlfx_getMeshPrims(btlfx_getEffModel(modelId, s_hiGetMdlVertexPtrErr)->model, meshIndex, prims, out, primType); | 1
+# Mesh-count wrappers likewise forward DD10C's v0; promote narrow values to
+# the effect bridge's full 32-bit result on both host and ARM ABIs.
+src/ovl_0b/hi_model.c | btl_getMeshCount(btl_getUnit(unitId)->model); | return btl_getMeshCount(btl_getUnit(unitId)->model); | 1
+src/ovl_0b/hi_model.c | btl_getMeshCount(btlfx_getEffModel(modelId, s_hiSplitMdlVertexErr)->model); | return btl_getMeshCount(btlfx_getEffModel(modelId, s_hiSplitMdlVertexErr)->model); | 1
+
+# Battle sound panning accepts unit IDs 0..17 or an SVECTOR pointer. The PS1
+# address-bit test misses native ARM stack pointers (DS crash SystemError S/310).
+# All native pointers are above the 2 MiB PS1 address image; -1 is handled first.
+
+# Full-screen TIM display follows OT[8]'s 24-bit link on the CPU (MIPS
+# 0x800B4DC4 / 0x800B4E40). Restore its native arena address before addPrim.
+# The raw link points into ITCM on DS and caused the post-briefing data abort.
+src/ovl_0a/tu_800B0124.c | (u32 *)g_gameState->gameData->ot[g_gameState->gameData->drawBuf][8] | PSX_OT_PTR(g_gameState->gameData->ot[g_gameState->gameData->drawBuf][8]) | 2
+
+# Script values are 26 bits; on the PS1 a RAM pointer popped back (0x00xxxxxx, the RAM mirror) works as is. DS
+# pointers (0x02xxxxxx) set bit 25, which the 26-bit sign extension turns into 0xFExxxxxx: mask it back.
+# (func_80037ACC opcodes 0x70/0x71; reported by the decomp, 2026-10-11)
+src/main/evt_object.c | obj = (EvtObject *)evt_popResult(); | obj = (EvtObject *)PORT_SCRIPT_PTR(evt_popResult()); | 2
+
+# "This header field is already a RAM pointer (relocated from a file offset)": on the PS1 that's > 0x80000000,
+# in the port it's an address inside psx_ram.
+
+
+# Reads through a NULL pointer: on the PS1 they read low kernel RAM instead of faulting. PSX_NZ maps NULL to the
+# start of psx_ram (zeros), as the closest stand-in.
+# Particle attraction/plane modes accept absent position/direction vectors.
+# Original E0B7C/E0C88 read +2 unconditionally; preserve all nine modes' low-RAM
+# inputs at the access boundary, retaining the stored NULL and native pointers.
+src/ovl_0b/btlfx_heap.c | owner->fieldPos | PSX_NZ(owner->fieldPos) | 16
+src/ovl_0b/btlfx_heap.c | owner->fieldRot | PSX_NZ(owner->fieldRot) | 5
+# Found by wandering the fields on the host (20,000 frames of walking and confirm from each field, 2026-10-27):
+# script opcodes 0x95/0x96 and the 0x2F store take an object id that names no object (evt_getObjectArg NULL);
+# btl_rollAmbush reads a party slot that is empty after a party change (gd->party[i] NULL).
+src/main/event.c | WinLayout *evt_getMsgLayout(EvtObject *obj, s32 id, s32 flags) { | WinLayout *evt_getMsgLayout(EvtObject *obj, s32 id, s32 flags) { obj = PSX_NZ(obj); | 1
+# btl_clearCmdQueue from a battle script (btl_setBattleVar 32) while no command is current (curCmd NULL, d1_f0761
+# wandered with the drive at its own rate)
+# fx_0fb_1's rocks test their target (unk20) before one is set (NULL at the task's start): low RAM on the PS1
+# Bone matrices can be absent while an enemy is entering. Preserve the NULL
+# field, mapping the array base before indexing (C585C reads bone*32+0x18).
+# Ifrit's final bone queries outlive its model buffer. The original also reads
+# the sound-bank-overwritten bone base 0x3c30 as KUSEG, not only a NULL base.
+src/ovl_0b/hi_model.c | model->bones[bone] | ((BtlBone *)PSX_PTR(model->bones))[bone] | 4
+# akao_tick -> func_800589F0 with g_akaoSubSeq == NULL (the AKAO init leaves it NULL) and flag 0x100 set
+
+# Battle Item command confirmed on an empty item list: btlui_getItemListEntry returns NULL, and btlui_selectItem
+# reads p->unk0 for its item-table entry before its own NULL check (world map 9011, disc 4, walking input)
+
+# field object tables: db_lookupRegistered(8, id, 0x120000) can be NULL (the field has no type-8 table) and the code
+# reads t->unk1 / t->unk4 regardless (ovl_0a func_800AAF5C and its two siblings)
+
+# $v0 still holds func_80062E3C's return value). Without it the field heap pointer g_modeHeap becomes 0.
+
+
+# Objects without a sprite set have unk50 == NULL. BIOS low RAM starts with
+# count 3, so the original field path can enter the branch and writes the
+# inline third animation entry at +0x2c/+0x34/+0x3a (AB988/994/9A0).
+# Map all accesses while retaining NULL for the guarded animation routines.
+# Event texture-animation opcodes C0/C1/C2 also address this nullable table.
+# Original 8003E7A0..7E0 and 8003E8A4..8E4 write +4/+C/+12 without a table guard.
+# Missing animation metadata still supplies its halfword at physical address 2
+# on PSX (800216F8); do not dereference the native NULL returned by the lookup.
+# Angle/distance opcodes restore the PSX KSEG0 base even for an absent object.
+# 80052640..54 reads its position at physical +14/+1C without a NULL guard.
+
+# Field movement collision query can return NULL. The PS1 still reads byte 0x0F (assembly 0x800478D8)
+# before checking the pointer at 0x800478FC. Preserve that low-RAM read without faulting on ARM/PC.
+
+# Cached mode overlays can arrive through StoreImage or a RAM copy, bypassing CD_getsector's relocation.
+# Patch only the restored prefix; trailing disc sectors still use psx_overlay_patch in the CD layer.
+src/main/main.c | loaded = preload->loaded >> 11; | psx_overlay_patch(files[mode], (unsigned int)((u8 *)addrs.addr[mode] - psx_ram), preload->loaded); loaded = preload->loaded >> 11; | 1
+
+# Battle effect setup queries target-selection before allocating g_btlUi. Verified on PSX:
+# g_btlUi == NULL at func_800EA004 entry; byte 0x12B4 is zero in readable kernel RAM.
+# Baku, Marcus and Blank can have no texture-animation set. Animation/status
+# controls still dereference unk50: PSX 800BD600/614/628 write low RAM on KO.
+# DS low addresses alias ITCM, so restore the PSX low-RAM semantics at every
+# such dereference (including cast/index forms). Pointer assignment and NULL
+# tests in the loader remain unchanged.
+# A model's default motion may be 0xFFFF (Steiner model 0x028F). Original
+# 800AB8F8 reads its NULL motion header before the party selects a real clip.
+# Map the temporary dereference; keep the stored optional motion pointer NULL.
+# Idle battle animation checks curCmd before a command exists (PSX 0x80109888 == 0).
+# Status processing also reads the command's owner while curCmd is NULL.
+# Original 800BFE94 loads Battle+0x1088, then 800BFE9C reads word +4.
+# KO motion selection also reads curCmd+4 while no command is active.
+# MIPS B915C/B9514/B986C perform the read without a NULL branch. Preserve
+# the low-RAM value and stored NULL; do not skip the motion transition.
+# The party's reload after a summon's effect (btl_reloadPartyStep, stepped while the disc reads: BTLFX_CTL_RELOAD_PARTY)
+# picks each unit's motion by curCmd's caster, and the summon's command may be over by then (curCmd NULL: a data
+# abort at its +4 on a 3DS, crash_dump_00000007)
+src/ovl_0b/btl_main.c | g_gameState->gameData->ctx.battle->curCmd->caster | PSX_NZ(g_gameState->gameData->ctx.battle->curCmd)->caster | 2
+# The definition takes a 12-byte struct by value to reproduce the MIPS stack homes (ovl_0b.h); its callers pass two
+# pointers. Natively the struct's third word lies past the callers' arguments, in the caller's frame, and the
+# definition stores to it: define it as the callers see it, with the struct a local.
+src/ovl_0b/btlfx_op.c | Pool6CEntry *btlfx_startCastEmitter_def(s32 unitId, s32 kind, Unk800E4A3CArgs pos) { | Pool6CEntry *btlfx_startCastEmitter(s32 unitId, s32 kind, s16 *pos_a, s16 *pos_b) { Unk800E4A3CArgs pos = {pos_a, pos_b, NULL}; | 1
+# Effect setup can submit a native local packet/OT buffer; preserve its exact bounds.
+src/ovl_0b/btlfx.c | DrawOTag(ot); | port_draw_ot_buffer(ot, pkt, sizeof(*pkt)); | 1
+# Game Over owns both display buffers and their packet lists on the native stack.
+src/ovl_65/gameover.c | DrawOTagEnv(cur->ot, &cur->draw); | PutDrawEnv(&cur->draw); port_draw_ot_buffer(cur->ot, bufs, sizeof bufs); | 1
+
+# AKAO pitch: an unprototyped s32 function cast bypasses AAPCS u8 argument
+# extension. Signed fine=-1 reaches the ARM callee as ffffffff instead of ff.
+# Use the real u16-return/u8-argument prototype at all three call sites.
+src/main/akao.c | ((s32 (*)())akao_calcPitch) | akao_calcPitch | 3
+
+# The world map's CD image table: disc 1 has no image 0x3F3 (nor disc 4 0x3F6) in directory 12, so file_find returns
+# NULL and the PS1 reads its sector from kernel RAM at 4. Slot 0 is then unused on that disc.
+# World map 9001 (and battles returning there): a block node with no unk8 reads its +0x21 through NULL, low RAM on the
+# PS1 (the BIOS image's byte here).
+
+src/ovl_0b/hi_model.c | void btlfx_getUnitMeshCount(s32 unitId) | u32 btlfx_getUnitMeshCount(s32 unitId) | 1
+src/ovl_0b/hi_model.c | void btlfx_getEffModelMeshCount(s32 modelId) | u32 btlfx_getEffModelMeshCount(s32 modelId) | 1
+src_equiv/ovl_0a/model_link.c | slot = &ot[z]; | slot = &ot[z]; if (PSX_OT_OUTSIDE(slot)) continue; | 1   # d2_f1750: a depth past the OT (psx_mem.h)
+src/main/akao.c | g_akaoOpsFE[vel](chan, chBit); | if (vel < 0x20) g_akaoOpsFE[vel](chan, chBit); else { extern void akao_opInvalid(AkaoChannel *, s32); akao_opInvalid(chan, (s32)chBit); } | 1   # d1_f0310: a sequence read from replaced memory; past the 0x20 handlers the PS1 jumps to data (an odd address), the unused slots' handler ends the track
+src_equiv/ovl_0c/model_link.c | slot = &ot[z]; | slot = &ot[z]; if (PSX_OT_OUTSIDE(slot)) continue; | 1   # wm_drawMesh: the same unclamped OT index as the field's (F35)
+src/ovl_0c/wm_main.c | file = file_find(DIR_COMMON, id); | file = file_find(DIR_COMMON, id); if (!file) port_fatal("scenario: world map data file %d not in this disc's archive (story state)", (int)id); | 1   # a fixture's story state the disc doesn't hold: a clear stop, not a NULL read
+src/ovl_0b/btl_cmd.c | btlbg_init(work->bgHeader, work->bgTexAnims); | if (!work->bgHeader) port_fatal("scenario: the encounter's battle background is not in this disc's archive (story state)"); btlbg_init(work->bgHeader, work->bgTexAnims); | 1   # (walking a fixture's world map into another disc's encounter: d3 world, encounter 247)
+
+# Loading a save from the title: menu_finish sees the save's mode (1, field) before any field context exists and
+# clears a flag through the NULL ctx.ovl65, which on the PS1 writes BIOS RAM at address 0 (and menu_doOpen sets it).
+src/main/menu.c | g_gameState->gameData->ctx.ovl65->flags | PSX_NZ(g_gameState->gameData->ctx.ovl65)->flags | 1
+src/main/menu.c | st->gameData->ctx.ovl65->flags | PSX_NZ(st->gameData->ctx.ovl65)->flags | 1
+
+# @dual
+# Tetra Master on the 3DS (port/game/tm_ui.c): the card game's state and the frame's touch, right after its pad read.
+src/ovl_0d/tm_game.c | tm_updatePad(&tm); | tm_updatePad(&tm); port_tm_frame(&tm); | 1
+src/ovl_15/blackjack.c | ui_drawSmallDigits(BJ_PANEL_X - (text_measureSmall(text) >> 1), | if (0) ui_drawSmallDigits(BJ_PANEL_X - (text_measureSmall(text) >> 1), | 8   # Blackjack's side panel (bankroll, wager, moves): on the bottom screen as buttons (port/game/blackjack_ui.c)
+src/ovl_15/bj_action.c | help_drawCursor(&g_menuHelp, &g_bjAction); | ; | 1   # (its hand: the bottom screen marks the move)
+src/ovl_15/bj_wager.c | help_drawCursor(&g_menuHelp, &g_bjWagerMenu); | ; | 1
+# @end
+
+# btl_loadEnemyModelsStep's duplicate check starts at ids[-1] when the list is empty: the high half of task->dst.
+# On the PS1 that is 0x801F (KSEG0), never a model id; a native pointer's high half can be one (0x009B = the Bomb's
+# model 155 skipped: NULL model header in battle 334 on hardware). Compare only inside the list.
+src/ovl_0b/btl_main.c | if (*dup == w) { | if (dup >= ids && *dup == w) { | 1
+# btl_checkSideDefeated keeps a DEFEAT already in subPhase when the last enemy falls, but subPhase is only the end
+# kind once the phase is END: in combat it can hold a camera cue (btlcam flag 0x4000 with arg != 1: subPhase++,
+# decomp-requests F37) from a scene a battle script played just before BTL_SETVAR_RESUME zeroed it. Battle 21
+# (Black Waltz 1 + Sealion) on hardware: subPhase 1 in combat, the win taken for a defeat, BTL_PHASE_END waiting
+# for a KO pose from a living Zidane forever. Keep a DEFEAT only once the phase is END.
+src/ovl_0b/btl_status.c | if (battle->subPhase != BTL_END_DEFEAT) { | if (battle->phase != BTL_PHASE_END || battle->subPhase != BTL_END_DEFEAT) { | 1
+# btlfx_drawBgOffscreen copies its saved DRAWENV from the pointer's own bytes (decomp F41): PS1 addresses there
+src/ovl_0b/btlfx_op.c | envs->prev = *(DRAWENV *)&g_btlfxEnv->drawEnv; | port_btlfx_prev_env(&envs->prev, &g_btlfxEnv->drawEnv); | 1
+
+# @dual
+# World map characters' models (the party, a chocobo, a vehicle): each mesh group's packets (the model's own buffer, a
+# half per frame buffer: wm_drawMesh) registered as a model's (port/game/wm_mesh.c), so in stereo they are not grown
+# with the scenery (the ground's 1.5 px each way drew Zidane fat) and take one depth (each corner's found by its screen
+# position: as the model animated, its outline flickered).
+src/ovl_0c/w_movement.c | wm_drawMeshClipY(obj, i); | wm_drawMeshClipY(obj, i); port_wm_mesh_packets(obj, i); | 1
+src/ovl_0c/w_movement.c | wm_drawMesh(obj, i); | wm_drawMesh(obj, i); port_wm_mesh_packets(obj, i); | 1
+# @end
+
+# Test scenarios (port/game/scenario.c, cast=): a party member's Attack queued as another command and ability. Nothing
+# read without a cast= key (a command set without a caster, as Flee's escape, has cmd->caster NULL: read, it crashed
+# a 3DS, where address 0 isn't mapped).
+src/ovl_0b/btl_cmd.c | void btl_setCmd(BtlCmd *cmd, u32 cmdNo, s32 subNo, s32 targets, s32 targeting) { | void btl_setCmd(BtlCmd *cmd, u32 cmdNo, s32 subNo, s32 targets, s32 targeting) { extern int port_scenario_cast_on; if (port_scenario_cast_on && cmdNo == 1 && cmd->caster && (cmd->caster->flags & 1)) { int port_scenario_cast(int, int *, int *); int port_c = port_scenario_cast((cmd->caster->flags >> 1) & 15, (int *)&subNo, (int *)&targets); if (port_c) cmdNo = port_c; } | 1
+# Test scenarios (port/game/scenario.c, enemy_cast=): an enemy's turn plays a given attack of its own. Nothing read
+# without the key. An attack for one target given the script's several keeps the first of them (btl_findCover looks the
+# mask up as one unit and reads the NULL it gets: a crash off the PS1).
+src/ovl_0b/btl_cmd.c |     cmd->ability = &g_gameState->gameData->ctx.battle->enemyAbilities[abilityId]; |     { extern int port_scenario_enemy_cast_on; if (port_scenario_enemy_cast_on && cmdNo == BTL_CMD_ENEMY_TURN) { int port_scenario_enemy_cast(int, const unsigned char *, const int *); u32 port_a = (u32)port_scenario_enemy_cast((int)abilityId, g_gameState->gameData->ctx.battle->seq.seqFlags, (const int *)g_gameState->gameData->ctx.battle->seq.seqs); if (port_a != abilityId && (u32)(g_gameState->gameData->ctx.battle->enemyAbilities[port_a].targetType - BTL_TGT_ALL_ANY) >= 7) targets = (s16)(targets & -targets); abilityId = port_a; } } cmd->ability = &g_gameState->gameData->ctx.battle->enemyAbilities[abilityId]; | 1
+# @dual
+# The field screen asks whether the script taking control gives it back (port/game/field_map.c port_control_taken):
+# noted as the instruction runs, the object and its place known then.
+src/main/event.c | case EVT_OP_DISABLE_CONTROL: | case EVT_OP_DISABLE_CONTROL: port_control_taken(); | 1
+# A voiced line Memoria's VoicePlayer.HoldDialogUntilSoundEnds names: the script's close waits for its voice, the
+# script on the window as EVT_OP_MSG_WAIT_WIN has it; the port closes the window when the voice ends (voice_hook.c).
+src/main/event.c | msg_close(operand0); | if (port_voice_hold_close(operand0)) { g_evtActor->windowId = operand0; g_evtActor->wait = EVT_WAIT_WINDOW; return 1; } msg_close(operand0); | 1
+# The sword fight's diamonds: the face buttons in the 3DS's places (A right, B bottom, from a copy of the text with
+# cross and circle swapped), spread for the larger icons, while the window is drawn (port/game/button_layout.c).
+src/main/msg.c | msg_renderText(w, msgText); | msg_renderText(w, port_msg_text_layout(w, msgText)); port_msg_text_layout_end(); | 1
+# Menu text's icons with room for the renderer's larger ones: a d-pad left-right pair as one d-pad, a gap between
+# icons side by side (port/game/button_layout.c port_text_code).
+src/main/text.c | pkt = text_buildCode(x, y, ot, *str, &w, pkt); | pkt = port_text_code(x, y, ot, str, &w, pkt); | 1
+# A script reading the pad (a held window it closes on Cross): noted for auto advance, as Memoria's B_KEYON
+# (VoicePlayer.scriptRequestedButtonPress; voice_hook.c).
+src_equiv/main/script_text.c | t = msg_getPadPressed(); | t = port_script_pad_pressed(); | 1
+# The credit card after the Masked Man drawn alone, the bottom screen dark meanwhile (port/game/field_hud.c port_splash_running).
+src/ovl_0a/fld_main.c | fld_showSplashImage(); | port_splash_running(1); fld_showSplashImage(); port_splash_running(0); | 1
+# Fast forward's steps in battles and on the world map (port/game/boosters_battle.c, fast_world.c): their end of frame
+# is called from its own file, where a rename of the function (config/renames.txt) is not seen, so the call is the hook.
+src/ovl_0b/btl_main.c |         btl_endFrame(); |         port_fast_btl_endFrame(); | 1
+src/ovl_0c/wm_main.c |         wm_endFrame(); |         port_fast_wm_endFrame(); | 1
+# Voice acting in battle (port/game/battle_voice.c): the battle cries of a hit, after each result is applied (called
+# from btl_applyCalcResult's own file, where a rename isn't seen).
+src/ovl_0b/btl_cmd.c | btl_applyCalcResult(&calc); | btl_applyCalcResult(&calc); port_bv_calc(&calc); | 3
+# Turn-based battles (port/game/ctb.c): the turn scheduler in place of the ATB's fill, and no L1 + R1 escape poll
+# (Run is a command there). With the option off, the game's own.
+src/ovl_0b/btlui.c | btlui_pollEscape(); | { extern int port_ctb_on; if (!port_ctb_on) btlui_pollEscape(); } | 1
+src/ovl_0b/btlui.c | btl_updateAtb(); | { extern int port_ctb_on; void port_ctb_update(void), port_ctb_calib(void); if (port_ctb_on) port_ctb_update(); else { port_ctb_calib(); btl_updateAtb(); } } | 1
+src/ovl_34/ovl_34.c | menuConfig_setOption(dir); | { int port_config_row_locked(void); if (!port_config_row_locked()) menuConfig_setOption(dir); } | 1
+# Widescreen fields (port/game/field_wide.c): the plain layers' tile cull widened to the 400x240 view while wide.
+src/ovl_0a/tu_800B61A4.c | if (tx < -15 || tx >= SCREEN_W) { | if (tx < -15 - port_fldwide_x || tx >= SCREEN_W + port_fldwide_x) { | 1
+src/ovl_0a/tu_800B61A4.c | if (ty < -15 || ty >= SCREEN_H) { | if (ty < -15 - port_fldwide_y || ty >= SCREEN_H + port_fldwide_y) { | 1
+# Widescreen fields: Memoria's scene fixes, applied while wide (port/game/field_wide.c): start positions, walk
+# targets, field 103's NPCs left shown.
+src/main/event.c |         operand2 = g_evtMode == EVT_MODE_FIELD && po->modelId != EVT_MODEL_NONE; |         port_wide_pos(po, &operand0, &operand1); operand2 = g_evtMode == EVT_MODE_FIELD && po->modelId != EVT_MODEL_NONE; | 1
+src/main/event.c |         if (evt_moveObjectTo(operand0, 0, evt_getArg16_inline(), 0)) { |         operand1 = evt_getArg16_inline(); port_wide_walk(g_evtActor, &operand0, &operand1); if (evt_moveObjectTo(operand0, 0, operand1, 0)) { | 1
+# A script's camera pan (field 54's Ruby scene at x 256 of 160..272): fldbg_scrollTo takes no scroll limits, so wide
+# it showed 24 columns past the background's art, masked black. Its target held within the wide view's limits.
+src/main/event.c |         fldbg_scrollTo(operand0, operand1, operand2, evt_getArg8_inline()); |         port_wide_scroll_to(&operand0, &operand1); fldbg_scrollTo(operand0, operand1, operand2, evt_getArg8_inline()); | 1
+src/main/event.c |         if (evt_moveObjectTo(operand0, operand1, operand2, EVT_MOVETO_3D)) { |         port_wide_walk3(g_evtActor, &operand0); if (evt_moveObjectTo(operand0, operand1, operand2, EVT_MOVETO_3D)) { | 1
+src/main/event.c |         g_evtActor->flags &= ~EVT_OBJ_SCRIPT_BITS; |         port_wide_flags_saved = g_evtActor->flags & EVT_OBJ_SCRIPT_BITS; g_evtActor->flags &= ~EVT_OBJ_SCRIPT_BITS; | 1
+src/main/event.c |         g_evtActor->flags |= evt_getArg8_inline() & EVT_OBJ_SCRIPT_BITS; |         g_evtActor->flags |= port_wide_cflag(g_evtActor, evt_getArg8_inline()) & EVT_OBJ_SCRIPT_BITS; | 1
+# Widescreen: the screen wipe (two turned halves over a circle round the frame's centre) reaching the wide view's corners.
+src/main/fade.c |     radius = SquareRoot0(hw * hw + hh * hh); |     radius = SquareRoot0(hw * hw + hh * hh); { extern int psx_wide_on; if (psx_wide_on) radius = SquareRoot0((hw + 40) * (hw + 40) + (hh + 11) * (hh + 11)); } | 1
+# Widescreen battles: Phoenix's glow (a fan copying the screen onto itself round its centre, 4 rings of 0x29: past the
+# PS1's edges by 4) reaching the wide view's edges the same way while wide, so the margins glow with the rest.
+# While wide its quads are drawn from the wide plane instead (port/game/wide_grid.c port_wide_radial_grid): texels in
+# the margins, not the frame's edge column stretched there or the rows below the battle's 218.
+src/fxmod/fx_0d3/fx_0d3.c | fxm_drawRadialScreenGrid(2, 0xA0, 0x78, 0x10, 4, 0x29, | ({ extern int psx_wide_on; void port_wide_radial_grid(u32, s32, s32, s32, s32, s32, s32, s32, RECT *, void (*)(s32, s32, s32, s32, DVECTOR *)); psx_wide_on ? port_wide_radial_grid : fxm_drawRadialScreenGrid; })(2, 0xA0, 0x78, 0x10, 4, ({ extern int psx_wide_on; psx_wide_on ? 0x33 : 0x29; }), | 1
+# Widescreen battles: the ripple grid (rows of gradient quads across the screen, waved: Phoenix's glow bands) laid out
+# across the wide view, x -40 to 360, while wide.
+src/ovl_0b/btlfx.c | poly->x0 = poly->x2 = (col * 0x140) / cols; | { extern int psx_wide_on; poly->x0 = poly->x2 = psx_wide_on ? -40 + col * 400 / cols : (col * 0x140) / cols; } | 1
+src/ovl_0b/btlfx.c | poly->x1 = poly->x3 = ((col + 1) * 0x140) / cols; | { extern int psx_wide_on; poly->x1 = poly->x3 = psx_wide_on ? -40 + (col + 1) * 400 / cols : ((col + 1) * 0x140) / cols; } | 1
+# Widescreen battles: Ark's Earth (a 4 x 4 grid of quads 384 wide, panning right 40 over the shot) zoomed to cover
+# the wide view while wide (port/game/wide_grid.c port_wide_ark_earth).
+src/fxmod/fx_17d_1/fx_17d_1.c |             fx_17d_1_drawTexGrid(0xFFE, frame / 2 + 0x96, |             { void port_wide_ark_earth(s32, s32, s32, s32, s32, s32, s32, s32, s32, s32, s32); port_wide_ark_earth(0xFFE, frame / 2 + 0x96, | 1
+src/fxmod/fx_17d_1/fx_17d_1.c | FX_ARK_GRID_CLUT, 0, 0, BTLFX_ABR_ADD); | FX_ARK_GRID_CLUT, 0, 0, BTLFX_ABR_ADD); } | 1
+# Widescreen battles: Phoenix's flame swirl (two turning cones of flame round the summon, seen down their axis) reaching
+# past the wide view's corners while wide (their rims ended inside them: straight-edged dark wedges turning there).
+src/fxmod/fx_0d3/fx_0d3.c | scale.vz = scale.vx = scale.vy = 0x800; | scale.vz = scale.vx = scale.vy = 0x800; { extern int psx_wide_on; if (psx_wide_on) scale.vx = scale.vy = 0x800 * 5 / 4; } | 1
+src/fxmod/fx_0d3/fx_0d3.c | scale.vz = scale.vx = scale.vy = 0x738; | scale.vz = scale.vx = scale.vy = 0x738; { extern int psx_wide_on; if (psx_wide_on) scale.vx = scale.vy = 0x738 * 5 / 4; } | 1
+# @end

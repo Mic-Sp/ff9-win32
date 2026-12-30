@@ -1,0 +1,55 @@
+# Decomp functions the port replaces (port/game/): weakened in the decomp objects after overlay namespacing, so the
+# port's definition wins. Names as linked (overlay functions carry their oXX_ prefix).
+
+# AKAO hardware writes: port/game/spu_regs.c preserves repeated register events.
+akao_keyOn
+akao_keyOff
+akao_setReverbVoices
+akao_setNoiseVoices
+akao_setPitchModVoices
+akao_setVoiceVolume
+akao_setVoicePitch
+akao_setVoiceStartAddr
+akao_setVoiceLoopAddr
+akao_setVoiceAdsr1
+akao_setVoiceAdsr2
+akao_setVoiceAttack
+akao_setVoiceDecay
+akao_setVoiceSustainLevel
+akao_setVoiceSustain
+akao_setVoiceRelease
+akao_writeVoice
+akao_applyCdVolume
+akao_initState
+
+# Movie stream: looking for a frame not there yet is a poll of the VBlank counter, as time passes on the PS1
+# (port/game/movie.c).
+o64_mbg_streamGetFrame
+
+# Rotation matrices from angles: GPF products in port code, the GTE left as the game leaves it (port/game/rot_native.c).
+math_buildRotMatrixZYX
+
+# Model vertex projection: the per-vertex loop in port code (port/game/mesh_native.c, field_mesh.c, wm_mesh.c).
+o0b_btl_projectMesh
+o0a_fldmdl_projectMesh
+o0a_fldmdl_projectMeshClipY
+
+# Field 3D sprites: each corner projected in port code (port/game/field_mesh.c).
+o0a_fld_emitSprite3D
+o0c_wm_projectMesh
+
+# World map blocks and backdrop: the renderer may take their faces after the game's vertex pass (port/game/world_native.c).
+o0c_wm_drawBlock
+o0c_wm_drawBackdrop
+
+# World map vertex pass: the first RTPT of each group for its depths alone (port/game/world_verts.c).
+o0c_wm_blockVertsFog
+o0c_wm_modelVerts
+o0c_wm_modelVertsFlat
+o0c_wm_blockVertsFar
+o0c_wm_blockVertsNear
+
+# @dual
+# The field's ! and ? bubbles over the player: not asked for when the option hides them (port/game/boosters.c).
+msg_showPlayerBubble
+# @end

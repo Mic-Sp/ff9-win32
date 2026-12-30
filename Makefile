@@ -1,188 +1,148 @@
-# FF9 PS1 decompilation (NTSC-U). Build targets need the toolchain container:
-#   tools/docker.sh make verify
-# `make extract` / `make extract-img` are stdlib-only Python and also run on the host.
+BUILD ?= build
+DECOMP ?= .
+PYTHON ?= python3
+# ff9-3ds: FF9 (PS1, NTSC-U) on the Nintendo 3DS, built from the ff9-decomp C source in decomp/.
+# Build targets run in the container: tools/docker.sh make [3ds|pc]
+#
+#   make / make 3ds   build/ff9.3dsx      3DS homebrew executable (devkitARM, libctru, citro3d); with any option
+#                                         below, build/ff9-test.3dsx instead
+#   make 3ds-full     build/ff9-full.3dsx the same with your discs packed inside (one file to copy; never share it)
+#   make cia          build/ff9.cia       installable title (cia-full: with your discs; never share it)
+#   make pc           build/pc/ff9ds      32-bit Linux host build of the same game code and port layer: fast
+#                                         iteration, gdb, frame dumps, lockstep comparison with PCSX-Redux
+#   AUTOPRESS="..."   3DS: scripted presses, as the PC's --press ("CROSS@2500,UP@2900+3")
+#   AUTOTOUCH="..."  3DS: scripted taps on the bottom screen ("X,Y@FRAME ...")
+#   TEST_NAME="..."  a test build's name in the Homebrew Launcher ("FF9 TEST: ...")
+#   DUAL=1           3DS: the scene drawn by the software rasteriser too, each dump with both pictures (tools/sweep.py)
+#   PXWATCH=x,y,f0,f1  with DUAL=1: the primitives that change the reference's pixel (x, y) in VBlanks f0..f1, logged
+#   HAZARD=1         3DS: log CPU writes to what the frame the GPU may still be drawing uses ("hazard: ..."):
+#                    on hardware they change that frame; an emulator draws at once, so this is how to see them there
+#   SCENARIO=path     3DS: boot straight into a scenario (docs/scenario-testing.md)
+#   PROFILE=1         3DS: frame-time and per-category timers on the bottom screen
+#   PROFILE=3         3DS: PROFILE=1 and the sound voices' timers (steady, event): ~2 ms more on an Old 3DS's sound thread
+#   DUMP_AT=N         3DS: at frame N write the VRAM mirror, shadow and textures to sdmc:/3ds/ff9/dump/
+#   AZAHAR=1          3DS: a build for the emulator, where its arithmetic is not the console's (the dither's stage:
+#                     render.c ctr_render_init); tools/sweep.py emu builds with it
+#   SOFT=1            3DS: the software renderer, copied to the top screen by the CPU (reference)
+#   VOICELOG=1        3DS: log each dialogue line shown (its voice-pack id) and each recording played
+#   CLEARCHECK=1      3DS: each drawing-area clear the CPU's VRAM copy takes over (render.c clear_cpu) compared with the
+#                     GPU's pixels, differences logged
+#   AGENT=ip[:port]   3DS: the hardware test agent: takes jobs (scenario, presses, captures) from tools/hwrun.py on
+#                     that PC, sends back the log and frames, starts itself again (docs/hardware-harness.md)
 
+DECOMP   := .
+# The game version (decomp docs/versions.md): us (NTSC-U 1.0 and 1.1), or PAL es / it / de / fr / en, or jp (Japanese). Another version than us
+# builds into build/<VERSION>/.
 VERSION  ?= us
-# Raw 2352-byte disc images ("FF9 CD1.img" .. "FF9 CD4.img").
-DISC_DIR ?= disks/$(VERSION)/raw
-
-DISKS    := disks/$(VERSION)
-# Versions (docs/versions.md): us = NTSC-U 1.0 and 1.1 (the same code), es/it/de/fr/en = PAL Spanish/Italian/German/French/English, jp = Japanese.
-# The configs of a version other than us come from tools/vermap.py + tools/gen_version.py; the C is shared, with
-# `#if VERSION_PAL` where all PAL builds differ and `#if VERSION_ES` (_IT, _DE) where one language does.
-MAIN_us  := SLUS_012.51
-MAIN_es  := SLES_029.69
-MAIN_it  := SLES_029.68
-MAIN_de  := SLES_029.67
-MAIN_fr  := SLES_029.66
-MAIN_en  := SLES_029.65
-MAIN_jp  := SLPS_020.00
 PAL_VERSIONS := es it de fr en
-MAIN     := $(MAIN_$(VERSION))
-MAIN_LC  := $(shell echo $(MAIN) | tr A-Z a-z)
-SPLAT_YAML := config/$(MAIN_LC).yaml
-OVL_YAML_SUFFIX := $(if $(filter us,$(VERSION)),,.$(VERSION))
-BUILD_DIR := build/$(VERSION)
-LD_SCRIPT := $(BUILD_DIR)/$(MAIN_LC).ld
-ELF      := $(BUILD_DIR)/$(MAIN_LC).elf
-EXE      := $(BUILD_DIR)/$(MAIN)
-
-### Toolchain (paths are inside the docker image) ###
-CC_DIR   ?= /opt/cc
-# gcc 2.8.1: everything matches under 2.8.0 too, except func_80039C38 (2.8.1 only) -- see CLAUDE.md
-CC_VER   ?= gcc-2.8.1-psx
-CC1      := $(CC_DIR)/$(CC_VER)/cc1
-CPP      := cpp
-AS       := mipsel-linux-gnu-as
-LD       := mipsel-linux-gnu-ld
-OBJCOPY  := mipsel-linux-gnu-objcopy
+BUILD    := $(if $(filter us,$(VERSION)),build,build/$(VERSION))
+export FF9_VERSION := $(VERSION)
+GEN      := $(BUILD)/gen
 PYTHON   := python3
-SPLAT    := $(PYTHON) -m splat split
-MASPSX   := $(PYTHON) tools/maspsx_ff9.py
+,        := ,
 
-CC_FLAGS      ?= -O2 -G0
-ASPSX_VERSION ?= 2.77
-# Checks that never change code: every call needs a declaration in scope (a port compiles src/ with a
-# modern compiler, which rejects implicit declarations; tools/decl_check.py compares them with the definitions).
-CC_CHECKS := -Werror-implicit-function-declaration
-CPP_FLAGS := -nostdinc -Iinclude -undef -D__GNUC__=2 -Dmips -D__mips__ -D_LANGUAGE_C -DLANGUAGE_C \
-             -DVERSION_$(shell echo $(VERSION) | tr a-z A-Z)=1 $(if $(filter $(PAL_VERSIONS),$(VERSION)),-DVERSION_PAL=1)
-ASFLAGS   := -march=r3000 -mabi=32 -EL -no-pad-sections -O0 -Iinclude
-LDFLAGS   := -T $(LD_SCRIPT) \
-             -T config/undefined_funcs_auto.$(VERSION).txt \
-             -T config/undefined_syms_auto.$(VERSION).txt \
-             -T config/xrefs.$(VERSION).txt \
-             $(if $(filter-out us,$(VERSION)),-T config/aliases.$(VERSION).txt -T $(BUILD_DIR)/provide.ld) \
-             --no-check-sections -nostdlib \
-             -Map $(ELF:.elf=.map)
+# The decomp's binaries: main + the FF9.IMG dir-0 code overlays.
+OVLS     := $(shell awk '/^[0-9a-f]/ {print $$1}' $(DECOMP)/config/overlays.$(VERSION).txt)
+# Battle effect modules (FF9.IMG dir 13) built natively; the rest run in the effect VM (port/game/effect_bridge.c).
+# Only complete C (no INCLUDE_ASM) is used (tools/ff9sym.py native_fxmods); the build needs no disc.
+FXNATIVE ?= $(notdir $(wildcard $(DECOMP)/src/fxmod/fx_*))
+export FXNATIVE
+FXMODS   := $(foreach m,$(FXNATIVE),$(if $(wildcard $(DECOMP)/src/fxmod/$(m)/*.c),\
+              $(if $(shell grep -l INCLUDE_ASM $(DECOMP)/src/fxmod/$(m)/*.c),,$(m))))
+BINS     := main $(addprefix ovl_,$(OVLS)) $(FXMODS)
 
-# FF9.IMG dir-0 code overlays (identical on all discs); see config/overlays.us.txt
-OVLS      := $(shell awk '/^[0-9a-f]/ {print $$1}' config/overlays.$(VERSION).txt)
-OVL_BINS  := $(foreach o,$(OVLS),$(BUILD_DIR)/ovl_$(o).bin)
-YAMLS     := $(SPLAT_YAML) $(foreach o,$(OVLS),config/ovl_$(o)$(OVL_YAML_SUFFIX).yaml)
+# Decomp C, as paths relative to decomp/ without .c, in priority order (the link keeps the first definition):
+#   src/<bin>/*.c              matched C
+#   src_equiv/<bin>/*.c        port-only equivalents of asm routines (weak)
+#   docs/wip/<bin>_<addr>.c    near-miss drafts of the last non-matching functions (weak, lowest priority)
+src_of    = $(patsubst $(DECOMP)/%.c,%,$(wildcard $(DECOMP)/src/$(1)/*.c) $(wildcard $(DECOMP)/src/fxmod/$(1)/*.c) \
+                                        $(wildcard $(DECOMP)/src_equiv/$(1)/*.c))
+wip_bin   = $(patsubst %_$(lastword $(subst _, ,$(1))),%,$(1))
+bin_of    = $(if $(filter docs/wip/%,$(1)),$(call wip_bin,$(notdir $(1))),$(if $(filter src/fxmod/%,$(1)),$(word 3,$(subst /, ,$(1))),$(word 2,$(subst /, ,$(1)))))
+WIP_SRCS  := $(foreach f,$(patsubst $(DECOMP)/%.c,%,$(wildcard $(DECOMP)/docs/wip/*_[0-9A-F]*.c)),\
+                 $(if $(filter $(call wip_bin,$(notdir $(f))),$(BINS)),$(f)))
+DECOMP_SRCS := $(foreach b,$(BINS),$(call src_of,$(b))) $(WIP_SRCS)
+# the effect modules' sources, all and per module (per module: fx_srcs_of)
+FX_SRCS   := $(foreach f,$(DECOMP_SRCS),$(if $(filter fx_%,$(call bin_of,$(f))),$(f)))
+fx_srcs_of = $(foreach f,$(FX_SRCS),$(if $(filter $(1),$(call bin_of,$(f))),$(f)))
+weak_src  = $(filter src_equiv/% docs/wip/%,$(1))
+header_of = $(if $(filter main,$(1)),ff9.h,$(if $(filter fx_%,$(1)),btlfx_mod.h,$(1).h))
 
-# FF9.IMG dir-13 battle effect modules (one binary each; docs/ff9img.md, config/fxmods.us.txt).
-# Built and verified once `make extract-fxmod` has put their images in disks/us/fxmod/.
-FXMOD_DIR := $(DISKS)/fxmod
-# (the same 380 binaries in every version: built and verified with the us one)
-ifneq ($(and $(filter us,$(VERSION)),$(wildcard $(FXMOD_DIR)/fx_000.bin)),)
-FXMODS    := $(shell awk '/^fx_/ {print $$1}' config/fxmods.$(VERSION).txt)
-endif
-FX_BINS   := $(foreach m,$(FXMODS),$(BUILD_DIR)/$(m).bin)
-FX_YAMLS  := $(foreach m,$(FXMODS),config/fxmod/$(m).yaml)
-FX_SUMS   := $(if $(FXMODS),config/checksums.fxmod.$(VERSION).sha1)
+# The save screen's file list: 99 files, not a card's 15 (port/psx/card.c keeps them in seven card files). The
+# count sizes the screen's state (decomp include/ovl_39.h SAVE_FILES), so the header is compiled from a copy with
+# that one line changed, found before the decomp's own (docs/decomp-requests.md R40 asks for an #ifndef there).
+SAVE_FILES := 99
+GEN_HDRS  := $(GEN)/include/ovl_39.h
+PORT_HDRS := $(wildcard port/include/*.h) $(GEN_HDRS)
+# (port/game/ compiles against the decomp's headers: a decomp update that changes a layout rebuilds them)
+DECOMP_HDRS := $(wildcard $(DECOMP)/include/*.h)
+# window_tween.c reimplemented func_80063118 before the decomp matched it; only its PSX comparison test uses it now.
+PSX_SRCS  := $(filter-out port/game/window_tween.c,$(wildcard port/psx/*.c port/game/*.c))
 
-.PHONY: all extract extract-img extract-ovl extract-fxmod split resplit build verify progress clean distclean
+# Each release's own place on the 3DS, so two can be installed side by side (their memory cards differ): the SD
+# folder sdmc:/3ds/<SD_NAME> (its full build <SD_NAME>-full.3dsx) and the CIA's title id
+SD_NAME       := ff9$(if $(filter us,$(VERSION)),,-$(VERSION))
+UNIQUE_ID_us  := 0xF9F93
+UNIQUE_ID_es  := 0xF9F94
+UNIQUE_ID_it  := 0xF9F95
+UNIQUE_ID_de  := 0xF9F96
+UNIQUE_ID_fr  := 0xF9F97
+UNIQUE_ID_en  := 0xF9F98
+UNIQUE_ID_jp  := 0xF9F99
+UNIQUE_ID     := $(UNIQUE_ID_$(VERSION))
+# The version, for the decomp C and the port code that reads its headers: PAL content at 60 Hz (PAL_TV 0), and the
+# C of every function (NON_MATCHING: a version's asm-only functions in their C)
+VERSION_DEFS  := -DVERSION_$(shell echo $(VERSION) | tr a-z A-Z)=1 $(if $(filter $(PAL_VERSIONS),$(VERSION)),-DVERSION_PAL=1) \
+                 -DPAL_TV=0 -DNON_MATCHING -DFF9_VERSION='"$(VERSION)"' -DFF9_BUILD_DIR='"$(BUILD)"' \
+                 -DFF9_SD_NAME='"$(SD_NAME)"'
+# PS1 semantics: signed char, no strict aliasing, wrapping overflow; K&R-era C (gcc 2.8) needs gnu89 + permissive.
+DECOMP_CFLAGS := -std=gnu89 -fpermissive -O2 -g -fsigned-char -fno-strict-aliasing -fwrapv \
+                 -fno-delete-null-pointer-checks -fno-builtin-memcpy -ffunction-sections -fdata-sections -w \
+                 -I$(GEN)/include -I$(DECOMP)/include -Iport/include -include port_prelude.h \
+                 $(VERSION_DEFS) \
+                 $(addprefix -I,$(wildcard $(DECOMP)/src_equiv/*/)) # their "../src_equiv.h" resolves from here
+PORT_CFLAGS   := -std=gnu17 -O2 -g -fno-strict-aliasing -Wall -Wextra -Wno-unused-parameter -Wno-builtin-declaration-mismatch -ffunction-sections -fdata-sections \
+                 -Iport/include -I$(GEN)/include -I$(DECOMP)/include $(VERSION_DEFS)
 
-all: verify
+# port/game/ includes the decomp's headers, whose inline helpers call functions declared only for other binaries
+GAME_CFLAGS   := -Wno-error=implicit-function-declaration -Wno-implicit-function-declaration
 
-# Boot exe is identical on all discs; take it from disc 1.
-extract: $(DISKS)/$(MAIN)
-$(DISKS)/$(MAIN):
-	python3 tools/extract_disc.py "$(DISC_DIR)/FF9 CD1.img" $(DISKS) $(MAIN)
-	@# (the version's own exe checksum, config/checksums.VERSION.sha1)
-	cd $(DISKS) && echo "$$(grep -m1 '$(MAIN)' $(CURDIR)/config/checksums.$(VERSION).sha1 | cut -d' ' -f1)  $(MAIN)" | sha1sum -c
+.PHONY: all 3ds pc decomp-objs extract clean FORCE
+.SECONDARY:
 
-# FF9.IMG (overlays/assets) differs per disc and is ~330-430MB each.
-extract-img:
-	for n in 1 2 3 4; do \
-		python3 tools/extract_disc.py "$(DISC_DIR)/FF9 CD$$n.img" $(DISKS)/disc$$n FF9.IMG || exit 1; \
-	done
+# Preparation only. Keep the single-screen sources and symbol inputs out of the shared pc/3ds tree.
+SINGLE := $(BUILD)/single-screen
 
-# Code overlays from disc 1's FF9.IMG (needs extract-img first).
-extract-ovl:
-	python3 tools/ff9img.py $(DISKS)/disc1/FF9.IMG extract-dir 0 $(DISKS)/ovl
-
-# Battle effect modules from FF9.IMG dir 13 (needs extract-img; identical on all discs, read from disc 1),
-# then their splat configs (existing yamls are kept).
-extract-fxmod:
-	python3 tools/effect_modules.py extract $(FXMOD_DIR)
-	python3 tools/gen_fxmod_configs.py
-
-# First split only: splat won't touch existing .c files. Use resplit afterwards.
-# The effect modules are many small binaries: split them in parallel.
-split: $(DISKS)/$(MAIN)
-	rm -rf asm/$(VERSION)
-	for y in $(YAMLS); do $(SPLAT) $$y || exit 1; done
-	$(if $(filter-out us,$(VERSION)),$(PYTHON) tools/gen_version.py $(VERSION) --provide)
-	@echo "splitting $(words $(FX_YAMLS)) effect modules"
-	@$(if $(FX_YAMLS),printf '%s\n' $(FX_YAMLS) | xargs -P 8 -n 1 $(SPLAT) >/dev/null)
-
-# Re-split after symbol/config changes, keeping decompiled C.
-resplit: $(DISKS)/$(MAIN)
-	VERSION=$(VERSION) $(PYTHON) tools/resplit.py $(YAMLS) $(FX_YAMLS)
-
-# splat's ld_dependencies rule lists every object the ELF needs.
--include $(LD_SCRIPT:.ld=.d)
-
-$(BUILD_DIR)/%.s.o: %.s
+$(GEN)/include/ovl_39.h $(SINGLE)/gen/include/ovl_39.h: $(DECOMP)/include/ovl_39.h Makefile
 	@mkdir -p $(dir $@)
-	$(AS) $(ASFLAGS) -o $@ $<
+	@test "$$(grep -c '^#define SAVE_FILES   15 ' $<)" = 1 || { echo "$<: SAVE_FILES is not where the Makefile expects it"; exit 1; }
+	@sed 's/^#define SAVE_FILES   15 /#define SAVE_FILES   $(SAVE_FILES) /' $< > $@
 
-# Binaries whose C is split along the original translation units (docs/source-files.md): each
-# object's .rodata is linked at 4-byte alignment (subalign: 4) like psylink did, so gcc's own
-# 8-alignment of jump tables reproduces the original padding words. That is now every binary
-# (single-TU overlays included); only the effect modules still get the rewrite below.
-TU_SPLIT := src/main $(foreach o,$(OVLS),src/ovl_$(o))
+all: 3ds
 
-# Some original source files were built with -O1: name them *_o1.c (splat subsegment name).
-$(BUILD_DIR)/%_o1.c.o: CC_FLAGS := -O1 -G0
+# Single-screen port layer. The generated save header must also precede decomp/include for the overlay.
+SINGLE_GAME := anim_key disc_change effect_bridge effect_exports effect_native field_mesh file_copy libcrypt \
+               mesh_native movie rot_native save_touch scenario scenario_battle scenario_field spu_regs \
+               wm_mesh world_faces world_native world_verts
+SINGLE_SRCS := $(wildcard port/psx/*.c) $(addprefix port/game/,$(addsuffix .c,$(SINGLE_GAME)))
 
-# cpp -> cc1 -> maspsx (emulates ASPSX expansions) -> GNU as
-$(BUILD_DIR)/%.c.o: %.c $(wildcard include/*.h include/fxmod/*.h)
+.PHONY: single-screen-inputs
+single-screen-inputs: $(SINGLE)/port.rsp $(SINGLE)/config/renames.txt $(SINGLE)/config/overrides.txt \
+                      $(addprefix $(SINGLE)/portified/,$(addsuffix .c,$(DECOMP_SRCS)))
+
+# Compiler response file for the port layer only. The platform must supply its own backend.
+$(SINGLE)/port.rsp: Makefile $(SINGLE_SRCS) $(SINGLE)/gen/include/ovl_39.h
+	@printf '%s\n' -DPORT_SINGLE_SCREEN -iquote$(SINGLE)/gen/include $(SINGLE_SRCS) > $@
+
+# The original readers ignore these comment directives. Keep the order of the counted patches.
+$(SINGLE)/config/%.txt: config/%.txt Makefile
 	@mkdir -p $(dir $@)
-	$(CPP) $(CPP_FLAGS) $< -o $(@:.o=.i)
-	@# the source's INCLUDE_ASM/INCLUDE_RODATA name the US split; other versions include their own
-	$(if $(filter-out us,$(VERSION)),sed -i 's#"asm/us/#"asm/$(VERSION)/#g' $(@:.o=.i))
-	$(CC1) -quiet $(CC_FLAGS) $(CC_CHECKS) $(@:.o=.i) -o $(@:.o=.cc1.s)
-	@# gcc 8-aligns jump tables (.align 3); originals were separate objects packed at 4, so
-	@# in a C file that merges several of them that alignment lands differently. Use 4 there.
-	@# Binaries split into their original translation units keep .align 3 (TU_SPLIT).
-	$(if $(filter $(TU_SPLIT),$(patsubst %/,%,$(dir $<))),,sed -i 's/^\t\.align\t3$$/\t.align\t2/' $(@:.o=.cc1.s))
-	$(MASPSX) --aspsx-version=$(ASPSX_VERSION) --expand-div --run-assembler $(ASFLAGS) -o $@ < $(@:.o=.cc1.s)
+	@awk '/^# @dual$$/ { if (dual) exit 1; dual=1; next } /^# @end$$/ { if (!dual) exit 1; dual=0; next } \
+	      !dual { sub(/^# @single /, ""); print } END { if (dual) exit 1 }' $< > $@.tmp && mv $@.tmp $@
 
-$(ELF): $(LD_SCRIPT)
-	$(LD) $(LDFLAGS) -o $@ $(filter %.o,$^)
+$(SINGLE)/portified/%.c: $(DECOMP)/%.c tools/portify.py config/addr_plain.txt $(SINGLE)/config/patches.txt
+	@mkdir -p $(dir $@)
+	@$(PYTHON) tools/portify.py $< $@ --patches $(SINGLE)/config/patches.txt --report $@.addr.txt
 
-$(EXE): $(ELF)
-	$(OBJCOPY) -O binary $< $@
 
-define OVL_RULES
--include $(BUILD_DIR)/ovl_$(1).d
-$(BUILD_DIR)/ovl_$(1).elf: $(BUILD_DIR)/ovl_$(1).ld
-	$(LD) -T $$< -T config/undefined_funcs_auto.ovl_$(1).$(VERSION).txt \
-		-T config/undefined_syms_auto.ovl_$(1).$(VERSION).txt \
-		$(if $(filter-out us,$(VERSION)),-T config/aliases.ovl_$(1).$(VERSION).txt -T $(BUILD_DIR)/provide.ld) \
-		--no-check-sections -nostdlib -Map $$(@:.elf=.map) -o $$@ $$(filter %.o,$$^)
-$(BUILD_DIR)/ovl_$(1).bin: $(BUILD_DIR)/ovl_$(1).elf
-	$(OBJCOPY) -O binary $$< $$@
-endef
-$(foreach o,$(OVLS),$(eval $(call OVL_RULES,$(o))))
-
-define FX_RULES
--include $(BUILD_DIR)/$(1).d
-$(BUILD_DIR)/$(1).elf: $(BUILD_DIR)/$(1).ld
-	$(LD) -T $$< -T config/fxmod/undefined_funcs_auto.$(1).txt -T config/fxmod/undefined_syms_auto.$(1).txt \
-		--no-check-sections -nostdlib -Map $$(@:.elf=.map) -o $$@ $$(filter %.o,$$^)
-$(BUILD_DIR)/$(1).bin: $(BUILD_DIR)/$(1).elf
-	$(OBJCOPY) -O binary $$< $$@
-endef
-$(foreach m,$(FXMODS),$(eval $(call FX_RULES,$(m))))
-
-build: $(EXE) $(OVL_BINS) $(FX_BINS)
-
-# Effect modules: one OK line each is noise, so only failures are listed, then a count.
-verify: build
-	sha1sum -c config/checksums.$(VERSION).sha1 config/checksums.ovl.$(VERSION).sha1
-	$(if $(FX_SUMS),@sha1sum --quiet -c $(FX_SUMS) && echo "effect modules: $(words $(FXMODS)) OK", \
-		@echo "effect modules: not extracted (make extract-fxmod), skipped")
-
-# Function/byte counts for game code (PsyQ libs excluded). `make progress CSV=1` logs to docs/progress.csv
-progress:
-	python3 tools/progress.py $(if $(CSV),--csv)
-
-clean:
-	rm -rf build asm config/undefined_*_auto*.txt config/fxmod/undefined_*_auto.*.txt
-
-distclean: clean
-	rm -rf disks
+include mk/win32.mk
