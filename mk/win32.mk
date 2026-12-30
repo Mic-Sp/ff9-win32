@@ -15,6 +15,7 @@ WCOMMON := $(filter-out -I$(GEN)/include -I$(DECOMP)/include -DFF9_BUILD_DIR=%,$
 WDECOMP := $(WDECOMP_SN) $(filter-out -I$(GEN)/include -DFF9_BUILD_DIR=%,$(DECOMP_CFLAGS)) -DFF9_BUILD_DIR='"$(WIN)"'
 WHDRS := $(wildcard port/include/*.h) $(SINGLE)/gen/include/ovl_39.h $(DECOMP_HDRS) mk/win32.mk
 WOBJ := $(addprefix $(WIN)/obj/,$(addsuffix .o,$(DECOMP_SRCS)))
+# The Win32 source glob includes mod_registry.c and the override loaders.
 WPORT := $(patsubst port/%.c,$(WIN)/port/%.o,$(SINGLE_SRCS) $(wildcard port/win32/*.c))
 WNS := $(WOBJ:$(WIN)/obj/%=$(WIN)/nsobj/%)
 
@@ -103,10 +104,10 @@ $(WLAUNCH)/imgui/%.o: $(WIMGUI)/%.cpp mk/win32.mk
 
 -include $(sort $(WLAUNCH_OBJ:.o=.d) $(WQUICKMENU_OBJ:.o=.d))
 
-$(WIN)/ff9_launcher.exe: $(WLAUNCH_OBJ) $(WIN)/port/win32/disc_setup.o
+$(WIN)/ff9_launcher.exe: $(WLAUNCH_OBJ) $(WIN)/port/win32/disc_setup.o $(WIN)/port/win32/mod_registry.o
 	@echo "LD   $@"
 	@$(WCXX) -mwindows -static-libgcc -static-libstdc++ -o $@ $^ \
-		-L$(SDL_DIR)/lib -lSDL2 -lopengl32 -lole32 -luuid
+		-L$(SDL_DIR)/lib -lSDL2 -lopengl32 -lole32 -luuid -lshell32
 
 .PHONY: win32
 win32: $(WIN)/SDL2.dll single-screen-inputs $(WIN)/ff9.exe $(WIN)/psxrel.bin $(WIN)/ff9_launcher.exe

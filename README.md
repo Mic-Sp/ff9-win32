@@ -151,6 +151,34 @@ Both keyboard and SDL2 GameController (Xbox / PlayStation / XInput) work simulta
 
 All runtime mods are loaded automatically from `./mods/` relative to the working directory. No game disc files need to be modified.
 
+### Mod Folders
+
+Create `./mods/my_mod/mod.json` and put overrides in `models/`, `backgrounds/`,
+`textures/`, or `disc<N>/` inside that folder, using the same relative paths as
+the flat layout below.
+
+```json
+{
+  "id": "my_mod",
+  "name": "My Mod",
+  "version": "1.0.0",
+  "author": "Author Name",
+  "description": "Short description",
+  "enabled": true,
+  "priority": 100
+}
+```
+
+Keep the ID unique and stable across updates. A manifest can omit the display fields,
+`enabled` (defaults to true), and `priority` (defaults to 0). The highest enabled
+priority wins for each file. Equal priorities follow the saved order, with mod ID
+as the initial tie-breaker. Flat overrides under `./mods/` fill gaps in that order.
+
+Open **F10 → Mods** in OpenGL to toggle or reorder mods and inspect file conflicts.
+The game saves preferences by ID in `./mods/mods_order.json`. Use **Reload Mods**
+after installing or editing files, including newly dumped backgrounds. Disc patches
+apply to subsequent sector reads.
+
 ### Custom 3D Models (`.glb`)
 Place glTF 2.0 binary models in `./mods/models/<model_id>.glb` with an optional `./mods/models/<model_id>.json` sidecar.
 

@@ -1,4 +1,5 @@
 #include "gl_quickmenu.h"
+#include "mod_registry.h"
 
 #include "imgui.h"
 #include "backends/imgui_impl_opengl3.h"
@@ -83,6 +84,90 @@ void update_scale(ImGuiIO &io, float scale, float font_pixels) {
 #endif
     applied_font_size = font_size;
     applied_font_density = density;
+}
+
+void mod_conflicts(int count, int provider_limit) {
+    for (int i = 0; i < count; ++i) {
+        ModRegistryConflict conflict;
+        if (!mod_registry_get_conflict(i, &conflict)) continue;
+        ImGui::TextWrapped("%s", conflict.path);
+        ImGui::Indent();
+        const int providers = std::min(conflict.provider_count, provider_limit);
+        for (int j = 0; j < providers; ++j) {
+            const ModRegistryInfo mod = mod_registry_get_conflict_provider(i, j);
+            ImGui::TextWrapped("%s%s", mod.id, j == 0 ? " (wins)" : "");
+        }
+        if (providers < conflict.provider_count)
+            ImGui::TextDisabled("+%d more", conflict.provider_count - providers);
+        ImGui::Unindent();
+    }
+}
+
+void mods_tab(GlQuickMenuCommand &change) {
+    if (ImGui::Button("Reload Mods"))
+        change = {GL_QUICKMENU_MOD_RELOAD, 0};
+
+    const int conflicts = mod_registry_get_conflict_count();
+    if (conflicts > 0) {
+        ImGui::SameLine();
+        char label[48];
+        SDL_snprintf(label, sizeof(label), "%d %s##conflicts", conflicts, conflicts == 1 ? "conflict" : "conflicts");
+        if (ImGui::SmallButton(label))
+            ImGui::OpenPopup("Override conflicts");
+        if (ImGui::BeginItemTooltip()) {
+            ImGui::PushTextWrapPos(ImGui::GetFontSize() * 27.0f);
+            mod_conflicts(std::min(conflicts, 4), 4);
+            ImGui::TextDisabled("Click to see all conflicts.");
+            ImGui::PopTextWrapPos();
+            ImGui::EndTooltip();
+        }
+        if (ImGui::BeginPopup("Override conflicts")) {
+            const float width = std::min(ImGui::GetMainViewport()->WorkSize.x * 0.7f, ImGui::GetFontSize() * 32.0f);
+            if (ImGui::BeginChild("Conflict list", ImVec2(width, ImGui::GetTextLineHeightWithSpacing() * 12.0f)))
+                mod_conflicts(conflicts, INT_MAX);
+            ImGui::EndChild();
+            ImGui::EndPopup();
+        }
+    }
+
+    const int count = mod_registry_get_count();
+    if (count == 0) {
+        ImGui::TextWrapped("No mod.json folders found. Legacy flat ./mods/ overrides remain active.");
+        return;
+    }
+
+    for (int i = 0; i < count; ++i) {
+        const ModRegistryInfo mod = mod_registry_get_info(i);
+        ImGui::PushID(mod.id);
+        bool enabled = mod.enabled != 0;
+        if (ImGui::Checkbox("##enabled", &enabled))
+            change = {GL_QUICKMENU_MOD_TOGGLE, i};
+        ImGui::SetItemTooltip("%s %s", enabled ? "Disable" : "Enable", mod.name);
+        ImGui::SameLine();
+        ImGui::BeginDisabled(i == 0);
+        if (ImGui::SmallButton("Up"))
+            change = {GL_QUICKMENU_MOD_UP, i};
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        ImGui::BeginDisabled(i == count - 1);
+        if (ImGui::SmallButton("Down"))
+            change = {GL_QUICKMENU_MOD_DOWN, i};
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        ImGui::TextWrapped("%s (priority %d)", mod.name, mod.priority);
+        if (ImGui::BeginItemTooltip()) {
+            ImGui::TextUnformatted(mod.id);
+            if (mod.version[0]) ImGui::Text("Version %s", mod.version);
+            if (mod.author[0]) ImGui::Text("By %s", mod.author);
+            if (mod.description[0]) {
+                ImGui::PushTextWrapPos(ImGui::GetFontSize() * 27.0f);
+                ImGui::TextUnformatted(mod.description);
+                ImGui::PopTextWrapPos();
+            }
+            ImGui::EndTooltip();
+        }
+        ImGui::PopID();
+    }
 }
 
 void shortcut_tooltip(const FF9Bindings &bindings, FF9Hotkey action) {
@@ -477,6 +562,10 @@ GlQuickMenuCommand gl_quickmenu_draw(const GlQuickMenuState *state, const FF9Bin
                 ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None;
             if (ImGui::BeginTabItem("Inspector", nullptr, inspector_flags)) {
                 inspector_tab(*state, change, ui_scale);
+                ImGui::EndTabItem();
+            }
+            if (ImGui::BeginTabItem("Mods")) {
+                mods_tab(change);
                 ImGui::EndTabItem();
             }
             ImGui::EndTabBar();

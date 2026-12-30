@@ -17,6 +17,7 @@
 #include "gl_model.h"
 #include "gl_present.h"
 #include "gl_quickmenu.h"
+#include "mod_registry.h"
 #include "gl_scene.h"
 #include "gl_world_interp.h"
 #include "gl_battle_interp.h"
@@ -61,6 +62,8 @@ static int ff_toggle, ff_hold;
 static int wide_toggle = 1;
 static int gl_backend_ready, gl_backend_on, gl_backend_cli, dump_textures_cli, dump_bg_cli;
 static int quick_menu_open, quick_menu_pinned;
+void psx_cd_mod_reload(void);
+
 static GlQuickMenuCommand quick_menu_command = {FF9_HOTKEY_COUNT, 0};
 static const char *quick_menu_warp_status;
 static uint32_t inspector_texture_since;
@@ -1408,6 +1411,21 @@ void plat_wait_frame(void) {
                     gl_field_interp_reset();
                     quick_menu_warp_status = "Warp queued.";
                 }
+            } else if (command.action >= GL_QUICKMENU_MOD_RELOAD && command.action <= GL_QUICKMENU_MOD_DOWN) {
+                int ok;
+                if (command.action == GL_QUICKMENU_MOD_RELOAD)
+                    ok = mod_registry_reload();
+                else if (command.action == GL_QUICKMENU_MOD_TOGGLE)
+                    ok = mod_registry_toggle(command.value);
+                else
+                    ok = mod_registry_move(command.value, command.action == GL_QUICKMENU_MOD_UP ? -1 : 1);
+                if (ok) {
+                    psx_cd_mod_reload();
+                    gl_backend_refresh_mods();
+                    gl_present_toast("Mods updated");
+                } else {
+                    gl_present_toast("Could not update mods");
+                }
             } else if (command.action >= KEY_SCALE && command.action <= KEY_FPS) {
                 set_graphics_value((enum FF9Hotkey)command.action, command.value);
             } else {
@@ -1629,6 +1647,7 @@ int main(int argc, char **argv) {
     }
     if (widescreen_cli >= 0) wide_toggle = widescreen_cli;
     locate_pack();
+    mod_registry_init();
     plat_mkdir(plat_save_dir());
     if (cli_scenario_kind != 0 && !arm_cli_scenario()) {
         port_log("cli: failed to arm direct scenario boot\n");

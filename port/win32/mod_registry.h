@@ -1,0 +1,45 @@
+#ifndef WIN32_MOD_REGISTRY_H
+#define WIN32_MOD_REGISTRY_H
+
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+enum { MOD_REGISTRY_PATH_SIZE = 260 };
+
+typedef struct {
+    char id[128], name[128], version[64], author[128], description[512];
+    int enabled, priority;
+} ModRegistryInfo;
+
+typedef struct {
+    char path[MOD_REGISTRY_PATH_SIZE];
+    int provider_count;
+} ModRegistryConflict;
+
+/* Writes are serialized on the game thread. Init scans without saving user preferences. */
+int mod_registry_init(void);
+int mod_registry_reload(void);
+int mod_registry_toggle(int idx);
+int mod_registry_move(int idx, int direction);
+
+/* Thread-safe lookups return copies that remain valid after a reload. An invalid
+ * mod index returns an info struct with an empty id. Paths are relative to the game cwd. */
+int mod_registry_resolve(const char *rel_path, char *out, size_t out_size);
+int mod_registry_get_count(void);
+ModRegistryInfo mod_registry_get_info(int idx);
+int mod_registry_get_conflict_count(void);
+int mod_registry_get_conflict(int idx, ModRegistryConflict *out);
+ModRegistryInfo mod_registry_get_conflict_provider(int idx, int provider);
+
+/* Walk winning paths under a prefix, for renderer prewarming. Start cursor at 0.
+ * Used on the game thread so the index stays stable for the duration of the walk. */
+int mod_registry_next_path(const char *prefix, size_t *cursor, char out[MOD_REGISTRY_PATH_SIZE]);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

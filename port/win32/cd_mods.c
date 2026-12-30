@@ -1,4 +1,4 @@
-/* Win32 disc mod override layer: ./mods/disc<N>/patch.bin (FF9P format).
+/* Win32 disc mod override layer: disc<N>/patch.bin (FF9P format).
  * Format: "FF9P" magic + le32 run_count, then run_count * 12 bytes of
  * { img_sector, sector_count, file_offset } relative to FF9.IMG, followed by
  * 2048-byte Mode 2 Form 1 user-data sector payloads.
@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "mod_registry.h"
 #include "platform.h"
 #include "psx_runtime.h"
 
@@ -22,6 +23,9 @@ static HANDLE mod_file = INVALID_HANDLE_VALUE;
 static ModRun *mod_runs;
 static unsigned int mod_n_runs;
 static int mod_active;
+static int mounted_disc;
+static unsigned int mounted_img_base;
+static int (*mounted_is_overlay)(unsigned int lba);
 
 static unsigned int le32(const unsigned char *p) {
     return (unsigned int)p[0] |
@@ -58,18 +62,17 @@ static void mod_reset(void) {
 }
 
 int psx_cd_mod_init(int disc, unsigned int ff9img_base, int (*is_overlay_lba)(unsigned int lba)) {
+    mounted_disc = disc;
+    mounted_img_base = ff9img_base;
+    mounted_is_overlay = is_overlay_lba;
     mod_reset();
 
-    char path[260];
-    int n = snprintf(path, sizeof(path), "./mods/disc%d/patch.bin", disc);
-    if (n <= 0 || (size_t)n >= sizeof(path))
+    char rel[48], path[MOD_REGISTRY_PATH_SIZE];
+    snprintf(rel, sizeof(rel), "disc%d/patch.bin", disc);
+    if (!mod_registry_resolve(rel, path, sizeof(path)))
         return 0;
 
-    DWORD attr = GetFileAttributesA(path);
-    if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY))
-        return 0;
-
-    HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL,
+    HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL,
                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (f == INVALID_HANDLE_VALUE)
         return 0;
@@ -185,6 +188,12 @@ int psx_cd_mod_init(int disc, unsigned int ff9img_base, int (*is_overlay_lba)(un
     mod_active = 1;
     port_log("cd_mods: loaded %u runs from %s (skipped %u)\n", kept, path, skipped);
     return 1;
+}
+
+/* The game thread also owns the normal disc init and patched-sector reads. */
+void psx_cd_mod_reload(void) {
+    if (mounted_disc)
+        psx_cd_mod_init(mounted_disc, mounted_img_base, mounted_is_overlay);
 }
 
 int psx_cd_mod_apply(unsigned int lba, unsigned char *user2048) {

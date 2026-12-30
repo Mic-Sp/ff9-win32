@@ -2,6 +2,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <shellapi.h>
 #include <shobjidl.h>
 #include <GL/gl.h>
 #define SDL_MAIN_HANDLED
@@ -12,6 +13,7 @@
 #include <array>
 #include <cerrno>
 #include <climits>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -22,6 +24,7 @@
 #include "../controller_config.h"
 #include "../disc_setup.h"
 #include "../launcher_config.h"
+#include "../mod_registry.h"
 #include "imgui.h"
 #include "backends/imgui_impl_opengl2.h"
 #include "backends/imgui_impl_sdl2.h"
@@ -29,6 +32,14 @@
 // The launcher target has one application translation unit. Compile the same
 // binding implementation that the game target picks up as a standalone C file.
 #include "../bindings.c"
+
+// The shared mod registry uses the port logger.
+extern "C" void port_log(const char *format, ...) {
+    std::va_list args;
+    va_start(args, format);
+    SDL_LogMessageV(SDL_LOG_CATEGORY_APPLICATION, SDL_LOG_PRIORITY_INFO, format, args);
+    va_end(args);
+}
 
 namespace {
 
@@ -798,6 +809,146 @@ bool folder_row(const char *label, const wchar_t *title, SDL_Window *window,
     return changed;
 }
 
+void open_mods_folder(const std::string &path, std::string &notice) {
+    if (!CreateDirectoryA(path.c_str(), nullptr)) {
+        const DWORD error = GetLastError();
+        if (error != ERROR_ALREADY_EXISTS) {
+            notice = windows_error("Could not create the mods folder", error);
+            return;
+        }
+        const DWORD attrs = GetFileAttributesA(path.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+            notice = "The mods path is unavailable or is not a folder.";
+            return;
+        }
+    }
+    if (reinterpret_cast<INT_PTR>(ShellExecuteA(nullptr, "open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
+        notice = "Could not open the mods folder in Explorer.";
+    else
+        notice.clear();
+}
+
+void show_mod_conflicts(int count, int provider_limit) {
+    for (int i = 0; i < count; ++i) {
+        ModRegistryConflict conflict;
+        if (!mod_registry_get_conflict(i, &conflict)) continue;
+        ImGui::TextWrapped("%s", utf8(conflict.path).c_str());
+        ImGui::Indent();
+        const int providers = std::min(conflict.provider_count, provider_limit);
+        for (int j = 0; j < providers; ++j) {
+            const ModRegistryInfo mod = mod_registry_get_conflict_provider(i, j);
+            ImGui::TextWrapped("%s%s", mod.id, j == 0 ? " (wins)" : "");
+        }
+        if (providers < conflict.provider_count)
+            ImGui::TextDisabled("+%d more", conflict.provider_count - providers);
+        ImGui::Unindent();
+    }
+}
+
+void mods_panel(float height, const std::string &folder, bool root_ready, bool game_running,
+                bool &mods_ready, std::string &notice) {
+    if (ImGui::BeginChild("mod_settings", ImVec2(0, height), ImGuiChildFlags_Borders)) {
+        ImGui::BeginDisabled(!root_ready);
+        if (ImGui::Button("Refresh Mods")) {
+            mods_ready = mod_registry_init();
+            notice = mods_ready ? "" : "Could not scan the mods folder.";
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Open Mods Folder")) open_mods_folder(folder, notice);
+        ImGui::EndDisabled();
+
+        const int conflicts = mods_ready ? mod_registry_get_conflict_count() : 0;
+        if (conflicts > 0) {
+            ImGui::SameLine();
+            const std::string badge = std::to_string(conflicts) + (conflicts == 1 ? " Conflict" : " Conflicts");
+            if (ImGui::Button(badge.c_str())) ImGui::OpenPopup("Override Conflicts");
+            if (ImGui::BeginItemTooltip()) {
+                ImGui::PushTextWrapPos(ImGui::GetFontSize() * 34.0f);
+                show_mod_conflicts(std::min(conflicts, 4), 4);
+                ImGui::TextDisabled("Click to see all conflicts.");
+                ImGui::PopTextWrapPos();
+                ImGui::EndTooltip();
+            }
+            if (ImGui::BeginPopup("Override Conflicts")) {
+                const float width = ImGui::GetFontSize() * 40.0f;
+                const float rows = ImGui::GetTextLineHeightWithSpacing() * 12.0f;
+                if (ImGui::BeginChild("conflict_list", ImVec2(width, rows)))
+                    show_mod_conflicts(conflicts, INT_MAX);
+                ImGui::EndChild();
+                ImGui::EndPopup();
+            }
+        }
+
+        if (!notice.empty()) ImGui::TextWrapped("%s", notice.c_str());
+        if (game_running) ImGui::TextDisabled("You can edit mods here after the game exits.");
+
+        const int count = mods_ready ? mod_registry_get_count() : 0;
+        if (mods_ready && count == 0)
+            ImGui::TextWrapped("No mod.json folders found. Legacy flat ./mods/ overrides remain active.");
+
+        int edit = -1, direction = 0;
+        if (count && ImGui::BeginTable("mod_folders", 4, ImGuiTableFlags_RowBg)) {
+            ImGui::TableSetupColumn("Enabled", ImGuiTableColumnFlags_WidthFixed);
+            ImGui::TableSetupColumn("Mod", ImGuiTableColumnFlags_WidthStretch);
+            ImGui::TableSetupColumn("Priority", ImGuiTableColumnFlags_WidthFixed);
+            ImGui::TableSetupColumn("Load Order", ImGuiTableColumnFlags_WidthFixed, 110);
+            ImGui::TableHeadersRow();
+            for (int i = 0; i < count; ++i) {
+                const ModRegistryInfo mod = mod_registry_get_info(i);
+                ImGui::PushID(mod.id);
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                bool enabled = mod.enabled != 0;
+                ImGui::BeginDisabled(game_running);
+                if (ImGui::Checkbox("##enabled", &enabled)) {
+                    edit = i;
+                    direction = 0;
+                }
+                ImGui::SetItemTooltip("%s %s", enabled ? "Disable" : "Enable", mod.name);
+                ImGui::EndDisabled();
+
+                ImGui::TableSetColumnIndex(1);
+                ImGui::TextWrapped("%s", mod.name);
+                if (ImGui::BeginItemTooltip()) {
+                    ImGui::TextUnformatted(mod.id);
+                    if (mod.version[0]) ImGui::Text("Version %s", mod.version);
+                    if (mod.author[0]) ImGui::Text("By %s", mod.author);
+                    if (mod.description[0]) {
+                        ImGui::PushTextWrapPos(ImGui::GetFontSize() * 34.0f);
+                        ImGui::TextUnformatted(mod.description);
+                        ImGui::PopTextWrapPos();
+                    }
+                    ImGui::EndTooltip();
+                }
+
+                ImGui::TableSetColumnIndex(2);
+                ImGui::Text("%d", mod.priority);
+                ImGui::TableSetColumnIndex(3);
+                ImGui::BeginDisabled(game_running || i == 0);
+                if (ImGui::SmallButton("Up")) {
+                    edit = i;
+                    direction = -1;
+                }
+                ImGui::EndDisabled();
+                ImGui::SameLine();
+                ImGui::BeginDisabled(game_running || i == count - 1);
+                if (ImGui::SmallButton("Down")) {
+                    edit = i;
+                    direction = 1;
+                }
+                ImGui::EndDisabled();
+                ImGui::PopID();
+            }
+            ImGui::EndTable();
+        }
+        if (edit >= 0) {
+            const bool saved = direction ? mod_registry_move(edit, direction) : mod_registry_toggle(edit);
+            notice = saved ? "" : "Could not save mod preferences to mods_order.json.";
+        }
+    }
+    ImGui::EndChild();
+}
+
 void show_launcher(SDL_Window *window, const std::string &dir) {
     const std::string ini = dir + "\\ff9_config.ini";
     const std::string exe = dir + "\\ff9.exe";
@@ -809,6 +960,15 @@ void show_launcher(SDL_Window *window, const std::string &dir) {
     Settings baseline = s;
     s.data = select_game_data(dir, s.data);
     s.source = absolute_path(s.source);
+    // Resolve the existing settings paths first. The registry then uses the game's working directory.
+    const std::string mods_folder = cwd + "\\mods";
+    std::string mod_notice;
+    const bool mod_root_ready = SetCurrentDirectoryA(cwd.c_str()) != FALSE;
+    if (!mod_root_ready)
+        mod_notice = windows_error("Could not open the game working directory", GetLastError());
+    bool mods_ready = mod_root_ready && mod_registry_init();
+    if (mod_root_ready && !mods_ready) mod_notice = "Could not scan the mods folder.";
+
     RuntimeFiles files = check_runtime(dir, exe, s.data);
     ControllerList controllers = enumerate_controllers();
     BindingEditor bindings_editor;
@@ -853,6 +1013,10 @@ void show_launcher(SDL_Window *window, const std::string &dir) {
             CloseHandle(game);
             game = nullptr;
             refresh_hotkey_settings(s, baseline, read_settings(ini));
+            if (mod_root_ready) {
+                mods_ready = mod_registry_init();
+                mod_notice = mods_ready ? "" : "Could not refresh mods after the game exited.";
+            }
             message = code ? "ff9.exe exited with code " + std::to_string(code) + "." : "";
         }
 
@@ -865,63 +1029,75 @@ void show_launcher(SDL_Window *window, const std::string &dir) {
                                           ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollbar |
                                           ImGuiWindowFlags_NoScrollWithMouse);
 
-        const ImVec2 available = ImGui::GetContentRegionAvail();
         const ImVec2 spacing = ImGui::GetStyle().ItemSpacing;
         constexpr float footer_height = 70.0f;
-        const float pane_height = available.y - footer_height - spacing.y;
-        const float left_width = (available.x - spacing.x) * 0.47f;
+        auto pane_height = [&] { return ImGui::GetContentRegionAvail().y - footer_height - spacing.y; };
 
-        if (ImGui::BeginChild("game_settings", ImVec2(left_width, pane_height), ImGuiChildFlags_Borders)) {
-            ImGui::SeparatorText("Disc Setup & Data");
-            ImGui::BeginDisabled(setup.thread != nullptr || game != nullptr);
-            bool changed = folder_row("Disc dumps", L"Choose the folder containing the NTSC-U disc dumps",
-                                      window, s.source, message);
-            changed |= folder_row("Game data", L"Choose the FF9 game data folder", window, s.data, message);
-            if (changed) {
-                setup_started = false;
-                status = {};
-                files = check_runtime(dir, exe, s.data);
-                message.clear();
-            }
+        if (ImGui::BeginTabBar("launcher_tabs")) {
+            if (ImGui::BeginTabItem("Settings")) {
+                const float height = pane_height();
+                const float left_width = (ImGui::GetContentRegionAvail().x - spacing.x) * 0.47f;
+                if (ImGui::BeginChild("game_settings", ImVec2(left_width, height), ImGuiChildFlags_Borders)) {
+                    ImGui::SeparatorText("Disc Setup & Data");
+                    ImGui::BeginDisabled(setup.thread != nullptr || game != nullptr);
+                    bool changed = folder_row("Disc dumps", L"Choose the folder containing the NTSC-U disc dumps",
+                                              window, s.source, message);
+                    changed |= folder_row("Game data", L"Choose the FF9 game data folder", window, s.data, message);
+                    if (changed) {
+                        setup_started = false;
+                        status = {};
+                        files = check_runtime(dir, exe, s.data);
+                        message.clear();
+                    }
 
-            ImGui::BeginDisabled(s.source.empty() || !setup.mutex);
-            if (ImGui::Button("Verify and install discs")) {
-                setup.source = s.source;
-                setup.data = s.data;
-                setup.status = {};
-                setup.status.message = "Starting disc setup...";
-                status = setup.status;
-                setup.thread = SDL_CreateThread(run_setup, "FF9 disc setup", &setup);
-                setup_started = setup.thread != nullptr;
-                message = setup_started ? "" : std::string("Could not start disc setup. ") + SDL_GetError();
+                    ImGui::BeginDisabled(s.source.empty() || !setup.mutex);
+                    if (ImGui::Button("Verify and install discs")) {
+                        setup.source = s.source;
+                        setup.data = s.data;
+                        setup.status = {};
+                        setup.status.message = "Starting disc setup...";
+                        status = setup.status;
+                        setup.thread = SDL_CreateThread(run_setup, "FF9 disc setup", &setup);
+                        setup_started = setup.thread != nullptr;
+                        message = setup_started ? "" : std::string("Could not start disc setup. ") + SDL_GetError();
+                    }
+                    ImGui::EndDisabled();
+                    ImGui::SameLine();
+                    if (ImGui::Button("Refresh files")) files = check_runtime(dir, exe, s.data);
+                    ImGui::SetItemTooltip("Refresh installed disc status");
+                    ImGui::EndDisabled();
+                    disc_table(files, status, setup_started);
+                    if (setup.thread) {
+                        float fraction = 0;
+                        for (auto disc : status.disc)
+                            if (disc == DISC_SETUP_READY) fraction += 0.25f;
+                        if (status.current_disc) fraction += status.percent / 400.0f;
+                        ImGui::ProgressBar(fraction, ImVec2(-1, 0));
+                    }
+                    ImGui::Spacing();
+                    graphics(s);
+                    ImGui::Spacing();
+                    quick_launch(s);
+                }
+                ImGui::EndChild();
+
+                ImGui::SameLine();
+                if (ImGui::BeginChild("input_settings", ImVec2(0, height), ImGuiChildFlags_Borders)) {
+                    controller_config(s, controllers);
+                    ImGui::Spacing();
+                    controls_and_keybindings(s, controllers, bindings_editor);
+                }
+                ImGui::EndChild();
+                ImGui::EndTabItem();
             }
-            ImGui::EndDisabled();
-            ImGui::SameLine();
-            if (ImGui::Button("Refresh files")) files = check_runtime(dir, exe, s.data);
-            ImGui::SetItemTooltip("Refresh installed disc status");
-            ImGui::EndDisabled();
-            disc_table(files, status, setup_started);
-            if (setup.thread) {
-                float fraction = 0;
-                for (auto disc : status.disc)
-                    if (disc == DISC_SETUP_READY) fraction += 0.25f;
-                if (status.current_disc) fraction += status.percent / 400.0f;
-                ImGui::ProgressBar(fraction, ImVec2(-1, 0));
+            if (ImGui::BeginTabItem("Mods")) {
+                bindings_editor.cancel();
+                bindings_editor.notice.clear();
+                mods_panel(pane_height(), mods_folder, mod_root_ready, game != nullptr, mods_ready, mod_notice);
+                ImGui::EndTabItem();
             }
-            ImGui::Spacing();
-            graphics(s);
-            ImGui::Spacing();
-            quick_launch(s);
+            ImGui::EndTabBar();
         }
-        ImGui::EndChild();
-
-        ImGui::SameLine();
-        if (ImGui::BeginChild("input_settings", ImVec2(0, pane_height), ImGuiChildFlags_Borders)) {
-            controller_config(s, controllers);
-            ImGui::Spacing();
-            controls_and_keybindings(s, controllers, bindings_editor);
-        }
-        ImGui::EndChild();
 
         if (ImGui::BeginChild("launch_actions", ImVec2(0, footer_height), ImGuiChildFlags_Borders,
                              ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {

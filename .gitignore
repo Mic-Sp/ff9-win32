@@ -55,6 +55,7 @@ __pycache__/
 mods/models/*
 mods/textures/*
 mods/backgrounds/*
+/mods/mods_order.json
 
 # Optional: keep folder structure in git
 !mods/models/.gitkeep

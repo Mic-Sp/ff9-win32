@@ -60,6 +60,8 @@ void gl_backend_draw_scene_debug(int dx, int dy, int dw, int dh);
 
 /* Non-blocking mod-asset worker helpers: prewarm a field's background overrides
  * ahead of its first rendered frame, and pump completed worker jobs on the GL thread. */
+/* Apply a newly published mod registry on the GL thread after presentation. */
+void gl_backend_refresh_mods(void);
 void gl_backend_prewarm_field(int field_id);
 void gl_backend_pump_async(int max_jobs);
 

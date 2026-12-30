@@ -19,6 +19,7 @@
 #include "gl_scene.h"
 #include "gl_world_interp.h"
 #include "gl_field_interp.h"
+#include "mod_registry.h"
 #include "mod_worker.h"
 #include "tex_hash.h"
 #include "vram_dirty.h"
@@ -402,7 +403,6 @@ static int ot_skip_soft_fallback;
 static BgOverrideLayer bg_ov_layers[BG_OV_MAX_LAYERS];
 /* Async mod-asset cache (end of file). */
 static const uint32_t *tex_ov_get(uint64_t hash, int *out_w, int *out_h);
-static void bg_cache_invalidate_all(void);
 static void async_start(void);
 static void async_stop(void);
 
@@ -621,20 +621,8 @@ static void shutdown_gdiplus(void) {
     gdiplus_state = 0;
 }
 
-/* Decodes ./mods/textures/<16-hex-hash>.png via dynamic GDI+ (mod worker thread: no GL, no renderer state).
- * Returns heap RGBA8 buffer (caller must free) on hit, or NULL on miss. */
-static uint32_t *decode_texture_override(uint64_t hash, int *out_w, int *out_h) {
-    char path[260];
-    const unsigned hi = (unsigned)(hash >> 32);
-    const unsigned lo = (unsigned)(hash & 0xFFFFFFFFu);
-    int n = snprintf(path, sizeof(path), "./mods/textures/%08x%08x.png", hi, lo);
-    if (n <= 0 || (size_t)n >= sizeof(path))
-        return NULL;
-
-    DWORD attr = GetFileAttributesA(path);
-    if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY))
-        return NULL;
-
+/* Mod worker thread: decode the resolved texture via GDI+. The caller owns the RGBA8 buffer. */
+static uint32_t *decode_texture_override(const char *path, int *out_w, int *out_h) {
     if (!ensure_gdiplus())
         return NULL;
 
@@ -1919,8 +1907,10 @@ static void bg_parse_field_cpu(int field_id, BgCpuField *out) {
     out->field_id = field_id;
     out->camera_id = -1;
 
-    char jpath[260];
-    snprintf(jpath, sizeof(jpath), "./mods/backgrounds/%d/bg.json", field_id);
+    char rel[MOD_REGISTRY_PATH_SIZE], jpath[MOD_REGISTRY_PATH_SIZE];
+    snprintf(rel, sizeof(rel), "backgrounds/%d/bg.json", field_id);
+    if (!mod_registry_resolve(rel, jpath, sizeof(jpath)))
+        return;
     FILE *fp = fopen(jpath, "rb");
     if (!fp)
         return;
@@ -2120,37 +2110,36 @@ static void bg_parse_field_cpu(int field_id, BgCpuField *out) {
         }
 
         if (has_file && has_ot && fname[0] != '\0') {
-            char ppath[260];
-            char epath[260];
-            int n = snprintf(ppath, sizeof(ppath), "./mods/backgrounds/%d/%s", field_id, fname);
-            int en = 0;
-            if (emissive_fname[0] != '\0') {
-                en = snprintf(epath, sizeof(epath), "./mods/backgrounds/%d/%s", field_id, emissive_fname);
-            } else {
-                const char *slash1 = strrchr(fname, '/');
-                const char *slash2 = strrchr(fname, '\\');
-                const char *last_slash = (slash1 && slash2) ? ((slash1 > slash2) ? slash1 : slash2)
-                                       : (slash1 ? slash1 : slash2);
-                const char *dot = strrchr(fname, '.');
-                if (dot && (!last_slash || dot > last_slash)) {
-                    const int stem_len = (int)(dot - fname);
-                    en = snprintf(epath, sizeof(epath), "./mods/backgrounds/%d/%.*s_emissive%s",
-                                  field_id, stem_len, fname, dot);
-                } else {
-                    en = snprintf(epath, sizeof(epath), "./mods/backgrounds/%d/%s_emissive.png",
-                                  field_id, fname);
-                }
-            }
-            if (n > 0 && (size_t)n < sizeof(ppath)) {
+            char path[MOD_REGISTRY_PATH_SIZE];
+            int n = snprintf(rel, sizeof(rel), "backgrounds/%d/%s", field_id, fname);
+            if (n > 0 && (size_t)n < sizeof(rel)) {
                 int tw = 0, th = 0, skipped = 0;
                 const int skip_w = explicit_override ? 0 : base_w;
                 const int skip_h = explicit_override ? 0 : base_h;
-                uint8_t *tex = decode_bg_png(ppath, skip_w, skip_h, &tw, &th, &skipped);
+                uint8_t *tex = NULL;
+                if (mod_registry_resolve(rel, path, sizeof(path)))
+                    tex = decode_bg_png(path, skip_w, skip_h, &tw, &th, &skipped);
+
+                if (emissive_fname[0] != '\0') {
+                    n = snprintf(rel, sizeof(rel), "backgrounds/%d/%s", field_id, emissive_fname);
+                } else {
+                    const char *slash1 = strrchr(fname, '/');
+                    const char *slash2 = strrchr(fname, '\\');
+                    const char *last_slash = (slash1 && slash2) ? ((slash1 > slash2) ? slash1 : slash2)
+                                           : (slash1 ? slash1 : slash2);
+                    const char *dot = strrchr(fname, '.');
+                    if (dot && (!last_slash || dot > last_slash)) {
+                        const int stem_len = (int)(dot - fname);
+                        n = snprintf(rel, sizeof(rel), "backgrounds/%d/%.*s_emissive%s",
+                                     field_id, stem_len, fname, dot);
+                    } else {
+                        n = snprintf(rel, sizeof(rel), "backgrounds/%d/%s_emissive.png", field_id, fname);
+                    }
+                }
                 int ew = 0, eh = 0;
                 uint8_t *em_tex = NULL;
-                if (en > 0 && (size_t)en < sizeof(epath)) {
-                    em_tex = decode_bg_png(epath, 0, 0, &ew, &eh, NULL);
-                }
+                if (n > 0 && (size_t)n < sizeof(rel) && mod_registry_resolve(rel, path, sizeof(path)))
+                    em_tex = decode_bg_png(path, 0, 0, &ew, &eh, NULL);
                 if (skipped && !em_tex) {
                     out->skipped_untouched++;
                     free(tex);
@@ -2648,8 +2637,6 @@ static void bg_dump_flush(void) {
 
     bg_dump_clear_layers();
     bg_dump_state = 0;
-    bg_override_dir_exists = 1;
-    bg_cache_invalidate_all(); /* new files on disk: decode them again on the next visit */
 }
 
 static inline float current_ot_depth(int *out_write_depth) {
@@ -4307,6 +4294,17 @@ static const Gp0Backend gl_ops = {
     NULL /* poly1 */
 };
 
+static void refresh_override_paths(void) {
+    size_t cursor = 0;
+    char rel[MOD_REGISTRY_PATH_SIZE];
+    tex_override_dir_exists = mod_registry_next_path("textures/", &cursor, rel);
+    cursor = 0;
+    bg_override_dir_exists = mod_registry_next_path("backgrounds/", &cursor, rel);
+    /* Initialize GDI+ on the GL thread before queuing image jobs. */
+    if (tex_override_dir_exists || bg_override_dir_exists)
+        ensure_gdiplus();
+}
+
 int gl_backend_init(const Gp0Backend *fallback) {
     gl_backend_shutdown();
     if (!load_procs())
@@ -4373,12 +4371,7 @@ int gl_backend_init(const Gp0Backend *fallback) {
         return 0;
     }
 
-    DWORD dir_attr = GetFileAttributesA("./mods/textures");
-    tex_override_dir_exists = (dir_attr != INVALID_FILE_ATTRIBUTES) &&
-                              ((dir_attr & FILE_ATTRIBUTE_DIRECTORY) != 0);
-    DWORD bg_attr = GetFileAttributesA("./mods/backgrounds");
-    bg_override_dir_exists = (bg_attr != INVALID_FILE_ATTRIBUTES) &&
-                             ((bg_attr & FILE_ATTRIBUTE_DIRECTORY) != 0);
+    refresh_override_paths();
     bg_ov_field = -2;
     bg_last_auto_dump_field = -2;
     bg_dump_state = 0;
@@ -4400,9 +4393,6 @@ int gl_backend_init(const Gp0Backend *fallback) {
     stat_bg_sprite_tiles = stat_bg_sprite_flushes = stat_wing_tiles = stat_wing_flushes = 0;
     initialized = 1;
     gl_model_init();
-    /* GDI+ starts here on the GL thread, before the worker can decode with it. */
-    if (tex_override_dir_exists || bg_override_dir_exists)
-        ensure_gdiplus();
     async_start();
     gl_model_start_prewarm();
     port_log("gl_backend: initialized FBO %dx%d (scale=%d, tex_slots=%d, page_array=%d, overrides=%s)\n",
@@ -6430,7 +6420,7 @@ void gl_backend_draw_scene_debug(int dx, int dy, int dw, int dh) {
 }
 
 /* =========================================================================
- * Async mod-asset decoding & in-memory CPU caches (mod_worker.c)
+ * Async mod-asset decoding & in-memory CPU caches
  * ========================================================================= */
 
 enum {
@@ -6454,6 +6444,7 @@ typedef struct {
     ModJob base;
     uint64_t hash;
     uint32_t gen;
+    char path[MOD_REGISTRY_PATH_SIZE];
     uint32_t *rgba;
     int w, h;
 } TexOvJob;
@@ -6482,6 +6473,29 @@ static uint32_t bg_cache_clock;
 static size_t bg_cache_bytes;
 static uint32_t bg_cache_gen = 1;
 
+static int resolve_texture_override(uint64_t hash, char path[MOD_REGISTRY_PATH_SIZE]) {
+    char rel[48];
+    snprintf(rel, sizeof(rel), "textures/%08x%08x.png", (unsigned)(hash >> 32), (unsigned)hash);
+    return mod_registry_resolve(rel, path, MOD_REGISTRY_PATH_SIZE);
+}
+
+static void tex_ov_evict_gl_slot(int idx) {
+    GlTexSlot *s = &tex_cache[idx];
+    if (s->array_layer >= 0) {
+        const int layer = (int)s->array_layer;
+        if (layer < page_array_cap && page_array_owner[layer] == (int16_t)idx) {
+            page_array_owner[layer] = -1;
+            if (page_array_used > 0) page_array_used--;
+        }
+        s->array_layer = -1;
+    }
+    if (s->tex && p_glDeleteTextures) {
+        p_glDeleteTextures(1, &s->tex);
+        s->tex = 0;
+    }
+    s->used = 0;
+}
+
 static void tex_ov_evict_vanilla_gl(uint64_t hash) {
     const uint32_t home = (uint32_t)(hash ^ (hash >> 32)) & TEX_GL_MASK;
     for (uint32_t step = 0; step < TEX_GL_MAX_PROBE; step++) {
@@ -6493,19 +6507,7 @@ static void tex_ov_evict_vanilla_gl(uint64_t hash) {
             tile_batch_flush(active_tile_batch);
         else if (batch_count > 0)
             gl_backend_flush();
-        if (s->array_layer >= 0) {
-            const int layer = (int)s->array_layer;
-            if (layer < page_array_cap && page_array_owner[layer] == (int16_t)idx) {
-                page_array_owner[layer] = -1;
-                if (page_array_used > 0) page_array_used--;
-            }
-            s->array_layer = -1;
-        }
-        if (s->tex && p_glDeleteTextures) {
-            p_glDeleteTextures(1, &s->tex);
-            s->tex = 0;
-        }
-        s->used = 0;
+        tex_ov_evict_gl_slot(idx);
         return;
     }
 }
@@ -6564,7 +6566,7 @@ static TexOvCacheEntry *tex_ov_alloc(uint64_t hash) {
 
 static void tex_ov_job_run(ModJob *base) {
     TexOvJob *j = (TexOvJob *)base;
-    j->rgba = decode_texture_override(j->hash, &j->w, &j->h);
+    j->rgba = decode_texture_override(j->path, &j->w, &j->h);
 }
 
 static void tex_ov_job_discard(ModJob *base) {
@@ -6600,17 +6602,14 @@ static void tex_ov_job_complete(ModJob *base) {
     tex_ov_bytes += e->bytes;
     tex_ov_trim_budget(j->hash);
     if (j->rgba) {
-        const unsigned hi = (unsigned)(j->hash >> 32);
-        const unsigned lo = (unsigned)(j->hash & 0xFFFFFFFFu);
-        port_log("gl_backend: loaded override ./mods/textures/%08x%08x.png (%dx%d)\n",
-                 hi, lo, j->w, j->h);
+        port_log("gl_backend: loaded override %s (%dx%d)\n", j->path, j->w, j->h);
         if (initialized)
             tex_ov_evict_vanilla_gl(j->hash);
     }
     free(j);
 }
 
-static void tex_ov_submit(uint64_t hash, int urgent) {
+static void tex_ov_submit(uint64_t hash, const char *path, int urgent) {
     TexOvCacheEntry *e = tex_ov_find(hash);
     if (e) return;
     e = tex_ov_alloc(hash);
@@ -6622,6 +6621,7 @@ static void tex_ov_submit(uint64_t hash, int urgent) {
     j->base.discard = tex_ov_job_discard;
     j->hash = hash;
     j->gen = tex_ov_gen;
+    strcpy(j->path, path);
     e->state = 2;
     e->last_used = ++tex_ov_clock;
     mod_worker_submit(&j->base, urgent);
@@ -6641,14 +6641,8 @@ static const uint32_t *tex_ov_get(uint64_t hash, int *out_w, int *out_h) {
         return NULL;
     }
 
-    char path[260];
-    const unsigned hi = (unsigned)(hash >> 32);
-    const unsigned lo = (unsigned)(hash & 0xFFFFFFFFu);
-    int n = snprintf(path, sizeof(path), "./mods/textures/%08x%08x.png", hi, lo);
-    if (n <= 0 || (size_t)n >= sizeof(path))
-        return NULL;
-    DWORD attr = GetFileAttributesA(path);
-    if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+    char path[MOD_REGISTRY_PATH_SIZE];
+    if (!resolve_texture_override(hash, path)) {
         TexOvCacheEntry *miss = tex_ov_alloc(hash);
         if (miss) {
             miss->state = 1;
@@ -6658,7 +6652,7 @@ static const uint32_t *tex_ov_get(uint64_t hash, int *out_w, int *out_h) {
         return NULL;
     }
     /* File exists: decode asynchronously on the worker and fall back to vanilla until ready. */
-    tex_ov_submit(hash, 1);
+    tex_ov_submit(hash, path, 1);
     return NULL;
 }
 
@@ -6684,22 +6678,17 @@ static int parse_hex16_png_name(const char *name, uint64_t *out_hash) {
 static void tex_ov_prewarm_dir(void) {
     if (!overrides_enabled || !tex_override_dir_exists)
         return;
-    WIN32_FIND_DATAA fd;
-    HANDLE h = FindFirstFileA("./mods/textures/*.png", &fd);
-    if (h == INVALID_HANDLE_VALUE)
-        return;
+    size_t cursor = 0;
+    char rel[MOD_REGISTRY_PATH_SIZE], path[MOD_REGISTRY_PATH_SIZE];
     int queued = 0;
-    do {
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
-            continue;
-        uint64_t hash = 0;
-        if (parse_hex16_png_name(fd.cFileName, &hash)) {
-            tex_ov_submit(hash, 0);
-            if (++queued >= TEX_OV_PREWARM_MAX)
-                break;
+    while (queued < TEX_OV_PREWARM_MAX && mod_registry_next_path("textures/", &cursor, rel)) {
+        uint64_t hash;
+        if (parse_hex16_png_name(rel + sizeof("textures/") - 1, &hash) &&
+            mod_registry_resolve(rel, path, sizeof(path))) {
+            tex_ov_submit(hash, path, 0);
+            queued++;
         }
-    } while (FindNextFileA(h, &fd));
-    FindClose(h);
+    }
 }
 
 static BgCacheEntry *bg_cache_find(int field_id) {
@@ -6858,6 +6847,32 @@ static void async_stop(void) {
     mod_worker_stop();
     bg_cache_invalidate_all();
     tex_ov_cache_clear();
+}
+
+void gl_backend_refresh_mods(void) {
+    if (!initialized)
+        return;
+
+    gl_backend_flush();
+    async_stop();
+    refresh_override_paths();
+    for (int i = 0; i < TEX_GL_SLOTS; i++) {
+        const GlTexSlot *slot = &tex_cache[i];
+        char path[MOD_REGISTRY_PATH_SIZE];
+        if (slot->used && (slot->is_override ||
+            (overrides_enabled && tex_override_dir_exists && resolve_texture_override(slot->hash, path))))
+            tex_ov_evict_gl_slot(i);
+    }
+    bg_ov_clear_layers();
+    bg_ov_field = -2;
+    model_bg_valid = 0;
+    bg_cam_hist.valid = 0;
+    wide16_bounds_cache.valid = 0;
+    ot_bg_light_count = 0;
+    gl_model_refresh_mods();
+    async_start();
+    bg_sync_field();
+    gl_model_start_prewarm();
 }
 
 void gl_backend_prewarm_field(int field_id) {

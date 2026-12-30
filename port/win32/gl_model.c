@@ -14,6 +14,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include "gl_model.h"
+#include "mod_json.h"
+#include "mod_registry.h"
 #include "mod_worker.h"
 #include "psx_runtime.h"
 
@@ -29,7 +31,6 @@ enum {
     GLTF_USHORT = 5123,
     GLTF_UINT = 5125,
     GLTF_FLOAT = 5126,
-    MAX_JSON_DEPTH = 64,
     GL_ANIM_MODE_GLTF = 0,
     GL_ANIM_MODE_FF9_BONES = 1,
     ANIM_PATH_T = 0,
@@ -731,292 +732,6 @@ static GLuint create_model_program(void) {
         return 0;
     }
     return p;
-}
-
-/* ---- Minimal recursive-descent JSON DOM parser for glTF 2.0 & sidecars -- */
-
-typedef enum {
-    J_NULL = 0,
-    J_BOOL,
-    J_NUM,
-    J_STR,
-    J_ARR,
-    J_OBJ
-} JType;
-
-typedef struct JVal JVal;
-
-typedef struct {
-    char *key;
-    JVal *val;
-} JMember;
-
-struct JVal {
-    JType type;
-    union {
-        int b;
-        double num;
-        char *str;
-        struct { JVal **items; size_t count; size_t cap; } arr;
-        struct { JMember *items; size_t count; size_t cap; } obj;
-    } u;
-};
-
-typedef struct {
-    const char *p;
-    const char *end;
-    int depth;
-} JParser;
-
-static void jval_free(JVal *v) {
-    if (!v) return;
-    if (v->type == J_STR) {
-        free(v->u.str);
-    } else if (v->type == J_ARR) {
-        for (size_t i = 0; i < v->u.arr.count; i++)
-            jval_free(v->u.arr.items[i]);
-        free(v->u.arr.items);
-    } else if (v->type == J_OBJ) {
-        for (size_t i = 0; i < v->u.obj.count; i++) {
-            free(v->u.obj.items[i].key);
-            jval_free(v->u.obj.items[i].val);
-        }
-        free(v->u.obj.items);
-    }
-    free(v);
-}
-
-static void j_skip_ws(JParser *jp) {
-    while (jp->p < jp->end) {
-        const char c = *jp->p;
-        if (c == ' ' || c == '\t' || c == '\r' || c == '\n')
-            jp->p++;
-        else
-            break;
-    }
-}
-
-static char *j_parse_string(JParser *jp) {
-    if (jp->p >= jp->end || *jp->p != '"')
-        return NULL;
-    jp->p++;
-    size_t cap = 32, len = 0;
-    char *buf = (char *)malloc(cap);
-    if (!buf) return NULL;
-    while (jp->p < jp->end) {
-        char c = *jp->p++;
-        if (c == '"') {
-            buf[len] = '\0';
-            return buf;
-        }
-        if (c == '\\') {
-            if (jp->p >= jp->end) break;
-            const char e = *jp->p++;
-            switch (e) {
-            case '"': c = '"'; break;
-            case '\\': c = '\\'; break;
-            case '/': c = '/'; break;
-            case 'b': c = '\b'; break;
-            case 'f': c = '\f'; break;
-            case 'n': c = '\n'; break;
-            case 'r': c = '\r'; break;
-            case 't': c = '\t'; break;
-            case 'u':
-                if (jp->end - jp->p >= 4)
-                    jp->p += 4;
-                c = '?';
-                break;
-            default: c = e; break;
-            }
-        }
-        if (len + 2 > cap) {
-            cap *= 2;
-            char *nb = (char *)realloc(buf, cap);
-            if (!nb) { free(buf); return NULL; }
-            buf = nb;
-        }
-        buf[len++] = c;
-    }
-    free(buf);
-    return NULL;
-}
-
-static JVal *j_parse_value(JParser *jp) {
-    if (jp->depth >= MAX_JSON_DEPTH)
-        return NULL;
-    j_skip_ws(jp);
-    if (jp->p >= jp->end)
-        return NULL;
-
-    JVal *v = (JVal *)calloc(1, sizeof(JVal));
-    if (!v) return NULL;
-
-    const char c = *jp->p;
-    if (c == 'n' && jp->end - jp->p >= 4 && !memcmp(jp->p, "null", 4)) {
-        v->type = J_NULL;
-        jp->p += 4;
-        return v;
-    }
-    if (c == 't' && jp->end - jp->p >= 4 && !memcmp(jp->p, "true", 4)) {
-        v->type = J_BOOL;
-        v->u.b = 1;
-        jp->p += 4;
-        return v;
-    }
-    if (c == 'f' && jp->end - jp->p >= 5 && !memcmp(jp->p, "false", 5)) {
-        v->type = J_BOOL;
-        v->u.b = 0;
-        jp->p += 5;
-        return v;
-    }
-    if (c == '"') {
-        v->type = J_STR;
-        v->u.str = j_parse_string(jp);
-        if (!v->u.str) { free(v); return NULL; }
-        return v;
-    }
-    if (c == '-' || (c >= '0' && c <= '9')) {
-        char *num_end = NULL;
-        v->type = J_NUM;
-        v->u.num = strtod(jp->p, &num_end);
-        if (num_end == jp->p || num_end > jp->end) {
-            free(v);
-            return NULL;
-        }
-        jp->p = num_end;
-        return v;
-    }
-    if (c == '[') {
-        v->type = J_ARR;
-        jp->p++;
-        jp->depth++;
-        j_skip_ws(jp);
-        if (jp->p < jp->end && *jp->p == ']') {
-            jp->p++;
-            jp->depth--;
-            return v;
-        }
-        while (jp->p < jp->end) {
-            JVal *item = j_parse_value(jp);
-            if (!item) { jp->depth--; jval_free(v); return NULL; }
-            if (v->u.arr.count == v->u.arr.cap) {
-                size_t ncap = v->u.arr.cap ? v->u.arr.cap * 2 : 8;
-                JVal **ni = (JVal **)realloc(v->u.arr.items, ncap * sizeof(JVal *));
-                if (!ni) { jval_free(item); jp->depth--; jval_free(v); return NULL; }
-                v->u.arr.items = ni;
-                v->u.arr.cap = ncap;
-            }
-            v->u.arr.items[v->u.arr.count++] = item;
-            j_skip_ws(jp);
-            if (jp->p < jp->end && *jp->p == ',') {
-                jp->p++;
-                continue;
-            }
-            if (jp->p < jp->end && *jp->p == ']') {
-                jp->p++;
-                jp->depth--;
-                return v;
-            }
-            break;
-        }
-        jp->depth--;
-        jval_free(v);
-        return NULL;
-    }
-    if (c == '{') {
-        v->type = J_OBJ;
-        jp->p++;
-        jp->depth++;
-        j_skip_ws(jp);
-        if (jp->p < jp->end && *jp->p == '}') {
-            jp->p++;
-            jp->depth--;
-            return v;
-        }
-        while (jp->p < jp->end) {
-            j_skip_ws(jp);
-            char *key = j_parse_string(jp);
-            if (!key) { jp->depth--; jval_free(v); return NULL; }
-            j_skip_ws(jp);
-            if (jp->p >= jp->end || *jp->p != ':') {
-                free(key);
-                jp->depth--;
-                jval_free(v);
-                return NULL;
-            }
-            jp->p++;
-            JVal *val = j_parse_value(jp);
-            if (!val) {
-                free(key);
-                jp->depth--;
-                jval_free(v);
-                return NULL;
-            }
-            if (v->u.obj.count == v->u.obj.cap) {
-                size_t ncap = v->u.obj.cap ? v->u.obj.cap * 2 : 8;
-                JMember *nm = (JMember *)realloc(v->u.obj.items, ncap * sizeof(JMember));
-                if (!nm) {
-                    free(key);
-                    jval_free(val);
-                    jp->depth--;
-                    jval_free(v);
-                    return NULL;
-                }
-                v->u.obj.items = nm;
-                v->u.obj.cap = ncap;
-            }
-            v->u.obj.items[v->u.obj.count].key = key;
-            v->u.obj.items[v->u.obj.count].val = val;
-            v->u.obj.count++;
-            j_skip_ws(jp);
-            if (jp->p < jp->end && *jp->p == ',') {
-                jp->p++;
-                continue;
-            }
-            if (jp->p < jp->end && *jp->p == '}') {
-                jp->p++;
-                jp->depth--;
-                return v;
-            }
-            break;
-        }
-        jp->depth--;
-        jval_free(v);
-        return NULL;
-    }
-
-    free(v);
-    return NULL;
-}
-
-static const JVal *j_get(const JVal *obj, const char *key) {
-    if (!obj || obj->type != J_OBJ) return NULL;
-    for (size_t i = 0; i < obj->u.obj.count; i++) {
-        if (!strcmp(obj->u.obj.items[i].key, key))
-            return obj->u.obj.items[i].val;
-    }
-    return NULL;
-}
-
-static const JVal *j_at(const JVal *arr, size_t idx) {
-    if (!arr || arr->type != J_ARR || idx >= arr->u.arr.count) return NULL;
-    return arr->u.arr.items[idx];
-}
-
-static int j_int(const JVal *v, int def) {
-    return (v && v->type == J_NUM) ? (int)v->u.num : def;
-}
-
-static double j_num(const JVal *v, double def) {
-    return (v && v->type == J_NUM) ? v->u.num : def;
-}
-
-static int j_bool(const JVal *v, int def) {
-    return (v && v->type == J_BOOL) ? v->u.b : def;
-}
-
-static const char *j_str(const JVal *v) {
-    return (v && v->type == J_STR) ? v->u.str : NULL;
 }
 
 /* ---- Math helpers (column-major 4x4) ----------------------------------- */
@@ -2128,13 +1843,9 @@ static void load_model_sidecar(uint16_t model_id, GlModelSlot *slot) {
     slot->anim_map_count = 0;
     slot->bone_map_count = 0;
 
-    char jpath[260];
-    int n = snprintf(jpath, sizeof(jpath), "./mods/models/%u.json", (unsigned)model_id);
-    if (n <= 0 || (size_t)n >= sizeof(jpath))
-        return;
-
-    DWORD attr = GetFileAttributesA(jpath);
-    if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY))
+    char rel[48], jpath[MOD_REGISTRY_PATH_SIZE];
+    snprintf(rel, sizeof(rel), "models/%u.json", (unsigned)model_id);
+    if (!mod_registry_resolve(rel, jpath, sizeof(jpath)))
         return;
 
     FILE *fp = fopen(jpath, "rb");
@@ -2737,9 +2448,6 @@ static GlModelSlot *alloc_slot(uint16_t model_id) {
 void gl_model_init(void) {
     gl_model_shutdown();
 
-    DWORD attr = GetFileAttributesA("./mods/models");
-    models_dir_exists = (attr != INVALID_FILE_ATTRIBUTES) &&
-                        ((attr & FILE_ATTRIBUTE_DIRECTORY) != 0);
 
     if (!load_gl_procs())
         return;
@@ -2785,11 +2493,8 @@ void gl_model_init(void) {
     if (loc_bg_light_count >= 0) p_glUniform1i(loc_bg_light_count, 0);
     p_glUseProgram(0);
 
-    /* Initialize ole32 + GDI+ on the main thread before any worker jobs decode embedded textures. */
-    if (models_dir_exists)
-        ensure_img_api();
-
     gl_ready = 1;
+    gl_model_refresh_mods();
     port_log("gl_model: ready (models_dir=%s)\n", models_dir_exists ? "enabled" : "none");
 }
 
@@ -2858,32 +2563,26 @@ static void model_submit_async(uint16_t model_id, const char *path, int urgent) 
 void gl_model_start_prewarm(void) {
     if (!models_dir_exists || !gl_ready || !models_enabled)
         return;
-    WIN32_FIND_DATAA fd;
-    HANDLE h = FindFirstFileA("./mods/models/*.glb", &fd);
-    if (h == INVALID_HANDLE_VALUE)
-        return;
+    size_t cursor = 0;
+    char rel[MOD_REGISTRY_PATH_SIZE];
     int queued = 0;
-    do {
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+    while (queued < 16 && mod_registry_next_path("models/", &cursor, rel)) {
+        const char *name = rel + sizeof("models/") - 1;
+        char *end;
+        unsigned long id = strtoul(name, &end, 10);
+        if (end == name || _stricmp(end, ".glb") != 0 || id >= 0xFFFFul || find_slot((uint16_t)id))
             continue;
-        char *end = NULL;
-        unsigned long id = strtoul(fd.cFileName, &end, 10);
-        if (end && end != fd.cFileName && _stricmp(end, ".glb") == 0 && id < 0xFFFFul) {
-            char path[260];
-            int n = snprintf(path, sizeof(path), "./mods/models/%s", fd.cFileName);
-            if (n > 0 && (size_t)n < sizeof(path)) {
-                model_submit_async((uint16_t)id, path, 0);
-                if (++queued >= 16)
-                    break;
-            }
+        char canonical[48], path[MOD_REGISTRY_PATH_SIZE];
+        snprintf(canonical, sizeof(canonical), "models/%u.glb", (unsigned)id);
+        if (mod_registry_resolve(canonical, path, sizeof(path)) ||
+            mod_registry_resolve(rel, path, sizeof(path))) {
+            model_submit_async((uint16_t)id, path, 0);
+            queued++;
         }
-    } while (FindNextFileA(h, &fd));
-    FindClose(h);
+    }
 }
 
-void gl_model_shutdown(void) {
-    /* Stop worker before freeing cache or shutting down GDI+/ole32. */
-    mod_worker_stop();
+static void clear_model_cache(void) {
     model_cache_gen++;
     for (int i = 0; i < MODEL_CACHE_SLOTS; i++) {
         GlModelSlot *s = &cache[i];
@@ -2915,11 +2614,25 @@ void gl_model_shutdown(void) {
     memset(cache, 0, sizeof(cache));
     memset(pose_cache, 0, sizeof(pose_cache));
     memset(&frame_clock, 0, sizeof(frame_clock));
-    forced_alpha_active = 0;
-    forced_alpha_val = 1.0f;
     pose_lru_clock = 0;
     loaded_count = 0;
+}
 
+void gl_model_refresh_mods(void) {
+    clear_model_cache();
+    size_t cursor = 0;
+    char rel[MOD_REGISTRY_PATH_SIZE];
+    models_dir_exists = mod_registry_next_path("models/", &cursor, rel);
+    /* Initialize image decoding on the main thread before queuing GLB jobs. */
+    if (gl_ready && models_dir_exists)
+        ensure_img_api();
+}
+
+void gl_model_shutdown(void) {
+    mod_worker_stop();
+    clear_model_cache();
+    forced_alpha_active = 0;
+    forced_alpha_val = 1.0f;
     if (model_prog && p_glDeleteProgram)
         p_glDeleteProgram(model_prog);
     model_prog = 0;
@@ -3065,13 +2778,9 @@ int gl_model_has(uint16_t model_id) {
     if (s)
         return s->state == 1;
 
-    char path[260];
-    int n = snprintf(path, sizeof(path), "./mods/models/%u.glb", (unsigned)model_id);
-    if (n <= 0 || (size_t)n >= sizeof(path))
-        return 0;
-
-    DWORD attr = GetFileAttributesA(path);
-    if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+    char rel[48], path[MOD_REGISTRY_PATH_SIZE];
+    snprintf(rel, sizeof(rel), "models/%u.glb", (unsigned)model_id);
+    if (!mod_registry_resolve(rel, path, sizeof(path))) {
         s = alloc_slot(model_id);
         if (s) s->state = -1;
         return 0;
