@@ -1,6 +1,8 @@
-# Final Fantasy IX — Native Win32 / OpenGL 3.3 Core Port (`ff9-win32`)
+# Final Fantasy IX: Vivi's Dream (`ff9-win32`)
 
-A native Windows (`x86`, MinGW-w64) C and OpenGL 3.3 Core port of **Final Fantasy IX (PS1 NTSC-U)** built on top of the decompilation runtime. It runs natively with direct OpenGL FBO rendering, internal resolution scaling (`1x`/`2x`/`4x`), true engine-level `16:9 Hor+` widescreen across Field, Battle, and World Map scenes, `60+ FPS` skeletal bone & camera interpolation, custom `.glb` 3D character model replacement (with normal & emissive maps), HD field background overrides, additive emissive background masks, and dynamic flickering candle/torch point lights.
+*A native Windows PC port built from the PS1 NTSC-U matching decompilation — powered by the Black Waltz OpenGL 3.3 Core renderer.*
+
+**Vivi's Dream** is a native Windows (`x86`, MinGW-w64) C/C++ port powered by the **Black Waltz** OpenGL 3.3 Core rendering layer and built directly on Michael Maurizi's matching NTSC-U PS1 decompilation (`maurizi/ff9-decomp`). It runs natively with direct OpenGL FBO rendering, internal resolution scaling (`1x`/`2x`/`4x`), true engine-level `16:9 Hor+` widescreen across Field, Battle, and World Map scenes, `60+ FPS` skeletal bone & camera interpolation, custom `.glb` 3D character model replacement (with normal & emissive maps), HD field background overrides, additive emissive background masks, and dynamic flickering candle/torch point lights.
 
 ## How is ff9-win32 different from Memoria Engine and PSXRecomp?
 
@@ -10,7 +12,7 @@ Memoria Engine (Albeoris/Memoria): A C# patch and modding framework that runs on
 
 Final Fantasy IX Recompiled (alexbeavs-ps1-ports/final-fantasy-ix-recomp): A static binary recompilation built on PSXRecomp and recomp-ui. It takes your SLUS-01251 disc image and a retail SCPH-1001 BIOS dump and mechanically translates the original PS1 MIPS binary into native code. Great for a faithful, standalone PS1-style build, but it does not give you a clean, readable source engine for deep modern asset overhauls.
 
-ff9-win32 (this project): A standalone native Win32 C/C++ port built directly from Michael Maurizi's matching NTSC-U PS1 decompilation (maurizi/ff9-decomp)—no Unity, no emulator, and no mechanical binary translation layer. Because it operates on clean, source-level game logic, it can support deep native upgrades like a .glb asset pipeline, OT-synced HD background overrides, world-space field background dumping, bone-animation interpolation, and emissive maps directly inside the engine.
+**Final Fantasy IX: Vivi's Dream (`ff9-win32`)** is a standalone native Win32 C/C++ port. Its **Black Waltz** OpenGL 3.3 Core layer runs on top of the clean, source-level game logic from Michael Maurizi's matching NTSC-U PS1 decompilation (`maurizi/ff9-decomp`). This integration supports a `.glb` asset pipeline, OT-synced HD background overrides, world-space field background dumping, bone-animation interpolation, and emissive maps directly inside the engine.
 
 ---
 
@@ -251,6 +253,8 @@ git status -s port/win32/
 ---
 
 ## Architecture Overview (`port/win32/`)
+
+`port/win32/` implements the **Black Waltz** platform and rendering layer on top of the `maurizi/ff9-decomp` core.
 
 | File | Responsibility |
 | --- | --- |
