@@ -5224,7 +5224,7 @@ void gl_backend_draw_scene_models(int dx, int dy, int dw, int dh) {
 
     float cam_shift_x = 0.0f;
     float cam_shift_y = 0.0f;
-    if (field_subframe) {
+    if (field_subframe && fbo_scale > 1) {
         gl_field_interp_subpixel_offset(&cam_shift_x, &cam_shift_y);
     }
     if (interp) {
@@ -5528,7 +5528,8 @@ static void wide16_draw_bg_override_layer(const BgOverrideLayer *ol,
 
 int gl_backend_present_wide(int dx, int dy, int dw, int dh,
                             unsigned int *out_tex, int *out_tex_w, int *out_tex_h,
-                            int *out_target_w, int *out_target_h) {
+                            int *out_target_w, int *out_target_h,
+                            float *out_shift_x, float *out_shift_y) {
     if (!initialized || !fbo || !widescreen_on || dw != 320 || dh <= 0)
         return 0;
 
@@ -5599,9 +5600,13 @@ int gl_backend_present_wide(int dx, int dy, int dw, int dh,
 
     int shift_x = 0, shift_y = 0;
     float cam_shift_x = 0.0f, cam_shift_y = 0.0f;
+    float present_shift_x = 0.0f, present_shift_y = 0.0f;
     int use_model_bg = 0;
     if (field_subframe) {
-        gl_field_interp_subpixel_offset(&cam_shift_x, &cam_shift_y);
+        if (s == 1)
+            gl_field_interp_subpixel_offset(&present_shift_x, &present_shift_y);
+        else
+            gl_field_interp_subpixel_offset(&cam_shift_x, &cam_shift_y);
     }
 
     if (!ps.fully_black && interp && frame) {
@@ -5703,7 +5708,7 @@ int gl_backend_present_wide(int dx, int dy, int dw, int dh,
         const int cam_id = gl_scene_current_bg_camera_id();
         if (wide16_get_room_bounds_x(fid, cam_id, live_ofx, live_ofy, &room_min_x, &room_max_x)) {
             have_room_bounds = 1;
-            const float eff_ofx = (float)cur_ofx + cam_shift_x;
+            const float eff_ofx = (float)cur_ofx + cam_shift_x + present_shift_x;
             const int room_w = room_max_x - room_min_x;
             float target_ofx = eff_ofx;
             if (room_w >= wide_w) {
@@ -5713,11 +5718,21 @@ int gl_backend_present_wide(int dx, int dy, int dw, int dh,
                 if (target_ofx > max_ofx) target_ofx = max_ofx;
             } else {
                 target_ofx = 0.5f * (float)(dw - room_min_x - room_max_x);
+                if (field_interp_active && s == 1)
+                    target_ofx = floorf(target_ofx + 0.5f);
             }
-            wide_pan_px = round_f_to_i((target_ofx - eff_ofx) * (float)s);
+            float pan = target_ofx - eff_ofx;
+            if (pan < -margin_x) pan = (float)-margin_x;
+            if (pan > margin_x) pan = (float)margin_x;
+            /* The blit takes whole framebuffer pixels. Round the combined
+             * motion once so a clamped room stays still on midpoint frames. */
+            const float total_pan = pan + present_shift_x;
+            wide_pan_px = round_f_to_i(total_pan * (float)s);
             if (wide_pan_px < -mx_px) wide_pan_px = -mx_px;
             if (wide_pan_px > mx_px) wide_pan_px = mx_px;
             wide_pan_x = (float)wide_pan_px / (float)s;
+            if (field_subframe && s == 1)
+                present_shift_x = total_pan - wide_pan_x;
         }
     }
 
@@ -6058,6 +6073,8 @@ int gl_backend_present_wide(int dx, int dy, int dw, int dh,
     if (out_tex_h) *out_tex_h = wide_bh;
     if (out_target_w) *out_target_w = 854;
     if (out_target_h) *out_target_h = 480;
+    *out_shift_x = present_shift_x;
+    *out_shift_y = present_shift_y;
     return 1;
 }
 

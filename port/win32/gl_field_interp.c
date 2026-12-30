@@ -837,7 +837,10 @@ void gl_field_interp_render_subframe(int sub_idx, int total_subs, int fast_forwa
     }
 
     gl_backend_set_interp_subframe(1);
-    gl_backend_set_interp_subframe_offset(sub_frac_x, sub_frac_y);
+    /* At 1x, a half-pixel lands on raster sample centers. Apply it at
+     * presentation so the center and wings share the same sample grid. */
+    if (gl_backend_scale() > 1)
+        gl_backend_set_interp_subframe_offset(sub_frac_x, sub_frac_y);
     DrawOTagEnv(&gd->ot[idle][OT_LAST], &g_gameState->drawEnv[orig_drawBuf]);
     gl_backend_flush();
     gl_backend_set_interp_subframe(0);
