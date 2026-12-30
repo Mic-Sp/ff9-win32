@@ -289,7 +289,12 @@ s32 akao_tick(void) {
 
     t0 = GetRCnt(RCntCNT2);
     g_akaoVsyncs[1] = g_akaoVsyncs[0];
+#ifdef _WIN32
+    /* Catch up against the audio clock even when gameplay VBlanks run faster. */
+    now = psx_audio_vblanks();
+#else
     now = VSync(-1);
+#endif
     ticks = 1;
     elapsed = now - g_akaoVsyncs[1];
     g_akaoVsyncs[0] = now;

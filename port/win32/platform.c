@@ -64,7 +64,6 @@ static int cli_world_has_pos, cli_world_x, cli_world_y;
 static int cli_no_movie, cli_scale, cli_authentic, cli_no_overrides, cli_no_models;
 static int cli_show_fps;
 static void toggle_ps1_authentic_preset(void);
-static int ff_audio_muted;
 static unsigned blocked;
 
 static PVOID crash_handler;
@@ -415,15 +414,6 @@ static void audio_rebuffer(void) {
 
 void plat_audio_samples(const short *samples, unsigned frames) {
     if (!audio || !frames) return;
-    if (fast_forward_active()) {
-        if (!ff_audio_muted) {
-            audio_rebuffer();
-            SDL_ClearQueuedAudio(audio);
-            ff_audio_muted = 1;
-        }
-        return;
-    }
-    ff_audio_muted = 0;
 
     const unsigned max_frames = MAX_QUEUE_BYTES / FRAME_BYTES;
     if (frames > max_frames) {
@@ -463,6 +453,31 @@ void plat_audio_samples(const short *samples, unsigned frames) {
         SDL_PauseAudioDevice(audio, 0);
         playing = 1;
     }
+}
+
+/* An 80 ms cushion absorbs short stalls. Correct device clock skew by at most 2%. */
+static double audio_pacing_scale(void) {
+    if (!audio || !playing) return 1.0;
+    const double error = (double)SDL_GetQueuedAudioSize(audio) / AUDIO_TARGET_BYTES - 1.0;
+    return 1.0 + SDL_clamp(error * 0.04, -0.02, 0.02);
+}
+
+static double audio_deadline;
+
+static void service_audio(double now, double hz) {
+    if (!audio_deadline) audio_deadline = now;
+    /* Recover up to seven slices after a stall (including the due slice).
+     * That burst plus a paused prebuffer fits within the queue cap. */
+    if (now - audio_deadline > hz / 10.0) audio_deadline = now - hz / 10.0;
+    while (now >= audio_deadline) {
+        const double period = hz / 60.0 * audio_pacing_scale();
+        psx_audio_frame();
+        audio_deadline += period;
+    }
+}
+
+void plat_audio_update(void) {
+    service_audio((double)SDL_GetPerformanceCounter(), (double)SDL_GetPerformanceFrequency());
 }
 
 static unsigned read_buttons(void) {
@@ -1072,6 +1087,7 @@ void plat_wait_frame(void) {
     static double deadline;
     static double next_audio_log;
     static int ff_skip;
+    static int previous_ff;
     events();
     if (cli_no_movie)
         port_movie_request_skip();
@@ -1108,21 +1124,16 @@ void plat_wait_frame(void) {
     vsync_sub_frame++;
     const double hz = (double)SDL_GetPerformanceFrequency();
     double now = (double)SDL_GetPerformanceCounter();
-    /* Tighten catch-up lag under fast-forward so a brief World Map chunk-load
-     * spike doesn't trigger a multi-frame zero-sleep burst/rubber-band. In
-     * normal mode keep max_lag above the 80 ms audio cushion (and below the
-     * 200 ms overflow cap) and clamp rather than dropping all elapsed time so
-     * field-load stalls refill the audio queue instead of sleeping it dry. */
+    /* Keep the normal gameplay catch-up window. Under fast-forward, discard
+     * lag after a World Map load spike to avoid a burst of zero-sleep frames. */
     const double max_lag = ff ? (hz / 60.0) : (hz / 8.0);
-    if (!deadline) deadline = now;
+    /* A speed change starts a new gameplay interval. Audio keeps its own phase. */
+    if (!deadline || ff != previous_ff) deadline = now;
     else if (now - deadline > max_lag) deadline = ff ? now : (now - max_lag);
-    /* An 80 ms cushion absorbs short load stalls. Correct clock skew by at most 2%. */
-    double scale = 1.0;
-    if (!ff && audio && playing) {
+    previous_ff = ff;
+    if (audio && playing)
         audio_playing_gameplay = audio_in_gameplay();
-        double error = (double)SDL_GetQueuedAudioSize(audio) / AUDIO_TARGET_BYTES - 1.0;
-        scale += SDL_clamp(error * 0.04, -0.02, 0.02);
-    }
+    const double scale = ff ? 1.0 : audio_pacing_scale();
     if (audio && gl_present_fps_overlay() && now >= next_audio_log) {
         const double queued_ms = (double)SDL_GetQueuedAudioSize(audio) * 1000.0 / (RATE * FRAME_BYTES);
         port_log("Audio: %.1f ms queued, %u underruns, %u queue resets%s\n",
@@ -1130,8 +1141,14 @@ void plat_wait_frame(void) {
         next_audio_log = now + hz;
     }
     deadline += hz * scale / (ff ? 60.0 * FF_SCALE : 60.0);
-    while (now < deadline) {
-        double ms = (deadline - now) * 1000.0 / hz;
+    for (;;) {
+        service_audio(now, hz);
+        now = (double)SDL_GetPerformanceCounter();
+        if (now >= deadline) break;
+        /* Service audio during the wait as well, including when it falls
+         * between gameplay frames after a fast-forward transition. */
+        const double ms = (SDL_min(deadline, audio_deadline) - now) * 1000.0 / hz;
+        if (ms <= 0.0) continue;
         if (ff && ms < 2.0) Sleep(0);
         else SDL_Delay(ms > 1 ? (Uint32)ms : 1);
         now = (double)SDL_GetPerformanceCounter();

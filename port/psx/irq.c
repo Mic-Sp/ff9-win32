@@ -4,8 +4,8 @@
  * instead: once per frame in VSync() (and the CD at every libcd call, cd.c). That is deterministic, which the
  * lockstep comparison with PCSX-Redux needs, and it keeps the game's interrupt handlers running unchanged.
  *
- * Per frame (psx_frame): CD pump, root counter 2 events (AKAO's 240 Hz tick: 4 per frame), DrawSync callback, pad
- * buffers, the VSync callback, then the platform's frame wait.
+ * Per frame (psx_frame): CD pump, DrawSync callback, audio service, pad buffers, the VSync callback,
+ * then the platform's frame wait. The platform can pace root counter 2 and the SPU independently of VBlank.
  */
 #include "movie_fv.h"
 #include "gp0.h"
@@ -234,21 +234,31 @@ static void timed_cd_frame(void) {
                             psx_cd_sectors_read - n0, psx_cd_last_lba, (unsigned)((psx_cd_read_us - r0) / 1000), psx_cd_file_reads - f0,
                             (unsigned)((psx_cd_file_us - fu0) / 1000));
 }
-static void timed_rcnt_frame(void) {
+static unsigned int audio_vblanks;
+
+unsigned int psx_audio_vblanks(void) {
+    return audio_vblanks;
+}
+
+void psx_audio_frame(void) {
     const unsigned long long t0 = plat_time_us ? plat_time_us() : 0;
     rcnt_frame();
     const unsigned long long t = plat_time_us ? plat_time_us() - t0 : 0;
-    if (t > 20000) port_log("irq: a VBlank's root counter events (AKAO) took %u ms\n", (unsigned)(t / 1000));
+    if (t > 20000) port_log("irq: an audio frame's root counter events (AKAO) took %u ms\n", (unsigned)(t / 1000));
+    audio_vblanks++;
+    psx_spu_irq_poll(); /* Deliver mixer IRQs on the game thread, including stream refills. */
 }
+
+__attribute__((weak)) void plat_audio_update(void) { psx_audio_frame(); }
+
 int psx_frame_early(void) {
     if (in_frame || early >= last_run || early >= 4) return 0;
     const unsigned long long t0 = plat_time_us ? plat_time_us() : 0;
     in_frame++;
     timed_cd_frame();
     port_canary("CD frame (early)");
-    timed_rcnt_frame();
+    plat_audio_update();
     port_canary("root counters (SPU/AKAO) (early)");
-    psx_spu_irq_poll();
     vblanks++;
     psx_pad_update();
     if (vsync_cb) {
@@ -277,9 +287,8 @@ void psx_frame(void) {
         port_canary("CD frame");
         psx_drawsync_pending();
         port_canary("DrawSync callback");
-        timed_rcnt_frame();
+        plat_audio_update();
         port_canary("root counters (SPU/AKAO)");
-        psx_spu_irq_poll(); /* (an SPU IRQ the mixer saw: its callback, here on the game thread) */
         movie_fv_idle();
         vblanks++;
         psx_pad_update();

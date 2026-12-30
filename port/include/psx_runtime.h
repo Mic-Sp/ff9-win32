@@ -49,6 +49,10 @@ int psx_cd_read_planned(const PsxCdPlan *p, void *buf);
 void *psx_spare_alloc(unsigned int size);
 void psx_mem_init(void); /* the VRAM and SPU RAM shadows (port/psx/mem.c) */
 
+/* One 60 Hz interval of root counter 2 and SPU time (irq.c, game thread). */
+void psx_audio_frame(void);
+unsigned int psx_audio_vblanks(void);
+
 /* Load main's data image and enter the game's main loop (decomp game_main). Never returns. */
 void psx_run_game(void);
 void port_scenario_load(const char *path);
