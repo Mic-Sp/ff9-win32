@@ -5445,9 +5445,8 @@ static void wide16_collect_border_tile_cb(const GlBgTile *tile, void *userdata) 
     if (wx + 16.0f <= 0.0f || wx >= (float)ctx->dw + 2.0f * mx ||
         sy + 16.0f <= 0.0f || sy >= (float)ctx->dh)
         return;
-    /* Step 3 blits the authentic [0..dw] center shifted by (wide_pan_x + cam_shift_x);
-     * keep a 2px overlap inside [0..dw] on both edges so Step 2 covers the exact
-     * boundary with zero hairline seam regardless of 60Hz cam_shift_x. */
+    /* Keep a 2px overlap with the center. On field midpoints the wings also
+     * cover the strip exposed when the first tile shifts into the center. */
     if (base_sx >= 2 && base_sx + 16 <= ctx->dw - 2)
         return;
     if (bg_ov_field == scene_last_field_id &&
@@ -5831,6 +5830,11 @@ int gl_backend_present_wide(int dx, int dy, int dw, int dh,
      *    into wide16_fbo at [mx_px + wide_pan_px .. mx_px + wide_pan_px + bw]. */
     const GLbitfield mask = GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT;
     const int dst_cx0 = mx_px + wide_pan_px;
+    /* The center OT culls a sprite at x = -16 before the GL half-pixel shift.
+     * The wing pass draws that sprite, so leave its exposed columns out of the
+     * center blit. At 1x the fraction is applied after composition. */
+    const int field_center_inset = (field_subframe && has_bg_ofs)
+        ? round_f_to_i(cam_shift_x * (float)s) : 0;
     p_glDisable(GL_SCISSOR_TEST);
     if (use_native_wide) {
         p_glBindFramebuffer(GL_READ_FRAMEBUFFER, native_wp->fbo);
@@ -5861,8 +5865,8 @@ int gl_backend_present_wide(int dx, int dy, int dw, int dh,
     } else {
         p_glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
         p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, wide16_fbo);
-        p_glBlitFramebuffer(dx * s, dy * s, (dx + dw) * s, (dy + dh) * s,
-                            dst_cx0, 0, dst_cx0 + bw, bh,
+        p_glBlitFramebuffer(dx * s + field_center_inset, dy * s, (dx + dw) * s, (dy + dh) * s,
+                            dst_cx0 + field_center_inset, 0, dst_cx0 + bw, bh,
                             mask, GL_NEAREST);
     }
 
@@ -5882,7 +5886,7 @@ int gl_backend_present_wide(int dx, int dy, int dw, int dh,
         const float fpw_f = dw_f + 2.0f * fpmx_f;
         const float ox = wide_pan_x + (field_subframe ? 0.0f : cam_shift_x);
         const float oy = field_subframe ? 0.0f : cam_shift_y;
-        const float center_l = mx_f + ox;
+        const float center_l = mx_f + ox + (float)field_center_inset / (float)s;
         const float center_r = mx_f + dw_f + ox;
 
         float lx0 = 0.0f;
