@@ -1,0 +1,9 @@
+{
+  "id": "steam_imported",
+  "name": "Steam/GOG FF9 HD Assets",
+  "version": "1.0.0",
+  "author": "Local Asset Importer",
+  "description": "Imported locally from user-owned Steam/GOG Final Fantasy IX installation.",
+  "enabled": true,
+  "priority": 10
+}

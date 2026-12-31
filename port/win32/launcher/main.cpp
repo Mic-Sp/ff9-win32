@@ -2,7 +2,6 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
-#include <shellapi.h>
 #include <shobjidl.h>
 #include <GL/gl.h>
 #define SDL_MAIN_HANDLED
@@ -19,12 +18,13 @@
 #include <fstream>
 #include <string>
 #include <unordered_map>
+#include <deque>
 #include <vector>
 
 #include "../controller_config.h"
-#include "../disc_setup.h"
-#include "../launcher_config.h"
 #include "../mod_registry.h"
+#include "../../../tools/ff9_asset_importer.h"
+#include "../disc_setup.h"
 #include "imgui.h"
 #include "backends/imgui_impl_opengl2.h"
 #include "backends/imgui_impl_sdl2.h"
@@ -33,11 +33,11 @@
 // binding implementation that the game target picks up as a standalone C file.
 #include "../bindings.c"
 
-// The shared mod registry uses the port logger.
-extern "C" void port_log(const char *format, ...) {
-    std::va_list args;
-    va_start(args, format);
-    SDL_LogMessageV(SDL_LOG_CATEGORY_APPLICATION, SDL_LOG_PRIORITY_INFO, format, args);
+// The mod registry shares the game's logging API.
+extern "C" void port_log(const char *fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    std::vfprintf(stderr, fmt, args);
     va_end(args);
 }
 
@@ -52,9 +52,6 @@ struct Settings {
     int scale = 2;
     int wide = 1;
     int opengl = 1;
-    int interpolation = 0;
-    int lights = 1;
-    int shader = 0;
     int overrides = 1;
     int models = 1;
     int scenario = Title;
@@ -66,10 +63,15 @@ struct Settings {
     int world_y = 0;
     int no_movie = 0;
     int show_fps = 0;
-    int hot_reload = 0;
     int pad_index = FF9_PAD_AUTO;
     int deadzone = FF9_DEADZONE_DEFAULT;
     int stick_dpad = 1;
+    std::string steam_dir;
+    int import_moguri = 0;
+    int import_bgs = 1;
+    int import_audio = 1;
+    int import_textures = 0;
+    int import_auto_enable = 1;
     FF9Bindings bindings = {};
 };
 
@@ -161,9 +163,6 @@ Settings read_settings(const std::string &ini) {
     if (s.scale == 3) s.scale = 2;
     s.wide = number("widescreen", s.wide, 0, 1);
     s.opengl = number("opengl", s.opengl, 0, 1);
-    s.interpolation = number("interpolation", s.interpolation, 0, 1);
-    s.lights = number("lights", s.lights, 0, 1);
-    s.shader = number("shader", s.shader, 0, 2);
     s.overrides = number("overrides", s.overrides, 0, 1);
     s.models = number("models", s.models, 0, 1);
     s.scenario = number("scenario", s.scenario, Title, World);
@@ -175,25 +174,19 @@ Settings read_settings(const std::string &ini) {
     s.world_y = number("world_y", s.world_y, -1000000, 1000000);
     s.no_movie = number("no_movie", s.no_movie, 0, 1);
     s.show_fps = number("show_fps", s.show_fps, 0, 1);
-    s.hot_reload = number("hot_reload", s.hot_reload, 0, 1);
     s.pad_index = number("pad_index", s.pad_index, FF9_PAD_AUTO, INT_MAX);
     s.deadzone = number("deadzone", s.deadzone, FF9_DEADZONE_MIN, FF9_DEADZONE_MAX);
     s.stick_dpad = number("stick_dpad", s.stick_dpad, 0, 1);
+    s.steam_dir = read("steam_dir", "");
+    s.import_moguri = number("import_moguri", s.import_moguri, 0, 1);
+    s.import_bgs = number("import_bgs", s.import_bgs, 0, 1);
+    s.import_audio = number("import_audio", s.import_audio, 0, 1);
+    s.import_textures = number("import_textures", s.import_textures, 0, 1);
+    s.import_auto_enable = number("import_auto_enable", s.import_auto_enable, 0, 1);
     return s;
 }
 
-void refresh_hotkey_settings(Settings &s, Settings &baseline, const Settings &disk) {
-    int Settings::* const fields[] = {
-        &Settings::scale, &Settings::wide, &Settings::authentic, &Settings::interpolation,
-        &Settings::lights, &Settings::opengl, &Settings::shader, &Settings::show_fps, &Settings::hot_reload
-    };
-    for (auto field : fields) {
-        if (s.*field == baseline.*field) s.*field = disk.*field;
-        baseline.*field = disk.*field;
-    }
-}
-
-bool write_settings(const std::string &dir, const std::string &ini, const Settings &s) {
+bool save_settings(const std::string &dir, const std::string &ini, const Settings &s) {
     char temp[MAX_PATH];
     if (!GetTempFileNameA(dir.c_str(), "cfg", 0, temp)) return false;
     FILE *file = std::fopen(temp, "wb");
@@ -201,14 +194,16 @@ bool write_settings(const std::string &dir, const std::string &ini, const Settin
     if (file) {
         ok = std::fprintf(file,
             "[launcher]\r\nsource=%s\r\ndata_dir=%s\r\nauthentic=%d\r\nscale=%d\r\nwidescreen=%d\r\n"
-            "opengl=%d\r\ninterpolation=%d\r\nlights=%d\r\nshader=%d\r\n"
-            "overrides=%d\r\nmodels=%d\r\nscenario=%d\r\nfield=%d\r\nbattle=%d\r\n"
+            "opengl=%d\r\noverrides=%d\r\nmodels=%d\r\nscenario=%d\r\nfield=%d\r\nbattle=%d\r\n"
             "disc=%d\r\nworld_pos=%d\r\nworld_x=%d\r\nworld_y=%d\r\nno_movie=%d\r\n"
-            "show_fps=%d\r\nhot_reload=%d\r\npad_index=%d\r\ndeadzone=%d\r\nstick_dpad=%d\r\n",
+            "show_fps=%d\r\npad_index=%d\r\ndeadzone=%d\r\nstick_dpad=%d\r\n"
+            "steam_dir=%s\r\nimport_moguri=%d\r\nimport_bgs=%d\r\nimport_audio=%d\r\n"
+            "import_textures=%d\r\nimport_auto_enable=%d\r\n",
             s.source.c_str(), s.data.c_str(), s.authentic, s.scale, s.wide, s.opengl,
-            s.interpolation, s.lights, s.shader,
             s.overrides, s.models, s.scenario, s.field, s.battle, s.disc, s.world_pos,
-            s.world_x, s.world_y, s.no_movie, s.show_fps, s.hot_reload, s.pad_index, s.deadzone, s.stick_dpad) >= 0;
+            s.world_x, s.world_y, s.no_movie, s.show_fps, s.pad_index, s.deadzone, s.stick_dpad,
+            s.steam_dir.c_str(), s.import_moguri, s.import_bgs, s.import_audio,
+            s.import_textures, s.import_auto_enable) >= 0;
         if (ok) ok = ff9_write_bindings(file, &s.bindings) != 0;
         ok = std::fclose(file) == 0 && ok;
     }
@@ -216,16 +211,6 @@ bool write_settings(const std::string &dir, const std::string &ini, const Settin
         return true;
     DeleteFileA(temp);
     return false;
-}
-
-bool save_settings(const std::string &dir, const std::string &ini, Settings &s, Settings &baseline) {
-    HANDLE lock = ff9_lock_launcher_config();
-    if (!lock) return false;
-    refresh_hotkey_settings(s, baseline, read_settings(ini));
-    const bool saved = write_settings(dir, ini, s);
-    if (saved) baseline = s;
-    ff9_unlock_launcher_config(lock);
-    return saved;
 }
 
 bool browse_folder(SDL_Window *window, const wchar_t *title, std::string &path, std::string &message) {
@@ -291,7 +276,7 @@ HANDLE launch_game(const std::string &exe, const std::string &cwd, const Setting
     std::string command = quote_argument(exe) + " --data " + quote_argument(s.data);
     if (s.opengl) command += " --gl-backend";
     command += " --scale " + std::to_string(s.scale);
-    command += s.wide ? " --aspect 16:9" : " --aspect 4:3";
+    command += (s.opengl && s.wide) ? " --aspect 16:9" : " --aspect 4:3";
     if (!s.overrides) command += " --no-overrides";
     if (!s.models) command += " --no-models";
     if (s.authentic) command += " --authentic";
@@ -413,9 +398,6 @@ void graphics(Settings &s) {
     int wide = locked ? 0 : s.wide;
     int overrides = locked ? 0 : s.overrides;
     int models = locked ? 0 : s.models;
-    int interpolation = locked ? 0 : s.interpolation;
-    int lights = locked ? 0 : s.lights;
-    int shader = locked ? 0 : s.shader;
     const ImGuiStyle &style = ImGui::GetStyle();
     const float checkbox_pair_width = ImGui::CalcTextSize(".glb model replacements").x +
                                       ImGui::CalcTextSize("Show FPS overlay").x +
@@ -427,17 +409,10 @@ void graphics(Settings &s) {
     if (ImGui::Combo("Internal scale", &scale, "1x\0" "2x\0" "4x\0")) s.scale = 1 << scale;
     ImGui::SetNextItemWidth(180);
     if (ImGui::Combo("Aspect", &wide, "4:3\0" "16:9 Hor+\0")) s.wide = wide;
-    checkbox("60 FPS interpolation", interpolation);
-    checkbox("Dynamic lights", lights);
-    ImGui::SetNextItemWidth(180);
-    ImGui::Combo("Post-processing", &shader, "Off\0Warm bloom\0Cool mist\0");
     checkbox("Texture and background overrides", overrides);
     checkbox(".glb model replacements", models);
     ImGui::EndDisabled();
     if (!locked) {
-        s.interpolation = interpolation;
-        s.lights = lights;
-        s.shader = shader;
         s.overrides = overrides;
         s.models = models;
     }
@@ -811,142 +786,344 @@ bool folder_row(const char *label, const wchar_t *title, SDL_Window *window,
     return changed;
 }
 
-void open_mods_folder(const std::string &path, std::string &notice) {
-    if (!CreateDirectoryA(path.c_str(), nullptr)) {
-        const DWORD error = GetLastError();
-        if (error != ERROR_ALREADY_EXISTS) {
-            notice = windows_error("Could not create the mods folder", error);
-            return;
-        }
-        const DWORD attrs = GetFileAttributesA(path.c_str());
-        if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
-            notice = "The mods path is unavailable or is not a folder.";
-            return;
-        }
+struct LauncherWorkingDirGuard {
+    char prev[MAX_PATH] = {};
+    bool changed = false;
+    explicit LauncherWorkingDirGuard(const std::string &cwd) {
+        if (!cwd.empty() && GetCurrentDirectoryA(sizeof(prev), prev))
+            changed = SetCurrentDirectoryA(cwd.c_str()) != 0;
     }
-    if (reinterpret_cast<INT_PTR>(ShellExecuteA(nullptr, "open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
-        notice = "Could not open the mods folder in Explorer.";
-    else
-        notice.clear();
+    ~LauncherWorkingDirGuard() {
+        if (changed) SetCurrentDirectoryA(prev);
+    }
+};
+
+struct ImportSnapshot {
+    FF9ImportProgress progress = {};
+    std::deque<std::string> logs;
+    bool running = false;
+    bool done = false;
+    bool success = false;
+};
+
+struct ImportJob {
+    std::string streaming_dir;
+    std::string out_mod_dir;
+    std::string mod_id;
+    std::string filter;
+    int is_moguri = 0;
+    int import_bgs = 1;
+    int import_audio = 1;
+    int import_textures = 0;
+    int auto_enable = 1;
+    volatile int cancel_requested = 0;
+    SDL_mutex *mutex = nullptr;
+    SDL_Thread *thread = nullptr;
+    ImportSnapshot snapshot;
+};
+
+void importer_progress_cb(void *user, const FF9ImportProgress *prog, const char *log_line) {
+    auto &job = *static_cast<ImportJob *>(user);
+    SDL_LockMutex(job.mutex);
+    if (prog) job.snapshot.progress = *prog;
+    if (log_line && *log_line) {
+        job.snapshot.logs.emplace_back(log_line);
+        while (job.snapshot.logs.size() > 250)
+            job.snapshot.logs.pop_front();
+    }
+    SDL_UnlockMutex(job.mutex);
 }
 
-void show_mod_conflicts(int count, int provider_limit) {
+int run_importer_thread(void *user) {
+    auto &job = *static_cast<ImportJob *>(user);
+    FF9ImportOptions opts = {};
+    opts.streaming_assets_dir = job.streaming_dir.c_str();
+    opts.out_mod_dir          = job.out_mod_dir.c_str();
+    opts.mod_id               = job.mod_id.c_str();
+    opts.filter_substr        = job.filter.c_str();
+    opts.is_moguri            = job.is_moguri;
+    opts.import_backgrounds   = job.import_bgs;
+    opts.import_audio         = job.import_audio;
+    opts.import_textures      = job.import_textures;
+    opts.loose_layers         = 0;
+    opts.camera               = -1;
+    opts.cancel_requested     = &job.cancel_requested;
+
+    FF9ImportProgress final_stats = {};
+    int ok = ff9_importer_run(&opts, importer_progress_cb, &job, &final_stats);
+    SDL_LockMutex(job.mutex);
+    job.snapshot.progress = final_stats;
+    job.snapshot.success = (ok != 0);
+    job.snapshot.running = false;
+    job.snapshot.done = true;
+    SDL_UnlockMutex(job.mutex);
+    return 0;
+}
+
+void ensure_imported_mod_enabled(const std::string &cwd, const std::string &mod_id) {
+    LauncherWorkingDirGuard guard(cwd);
+    mod_registry_reload();
+    const int count = mod_registry_get_count();
     for (int i = 0; i < count; ++i) {
-        ModRegistryConflict conflict;
-        if (!mod_registry_get_conflict(i, &conflict)) continue;
-        ImGui::TextWrapped("%s", utf8(conflict.path).c_str());
-        ImGui::Indent();
-        const int providers = std::min(conflict.provider_count, provider_limit);
-        for (int j = 0; j < providers; ++j) {
-            const ModRegistryInfo mod = mod_registry_get_conflict_provider(i, j);
-            ImGui::TextWrapped("%s%s", mod.id, j == 0 ? " (wins)" : "");
+        ModRegistryInfo info = mod_registry_get_info(i);
+        if (mod_id == info.id) {
+            if (!info.enabled) mod_registry_toggle(i);
+            break;
         }
-        if (providers < conflict.provider_count)
-            ImGui::TextDisabled("+%d more", conflict.provider_count - providers);
-        ImGui::Unindent();
     }
 }
 
-void mods_panel(float height, const std::string &folder, bool root_ready, bool game_running,
-                bool &mods_ready, std::string &notice) {
-    if (ImGui::BeginChild("mod_settings", ImVec2(0, height), ImGuiChildFlags_Borders)) {
-        ImGui::BeginDisabled(!root_ready);
-        if (ImGui::Button("Refresh Mods")) {
-            mods_ready = mod_registry_init();
-            notice = mods_ready ? "" : "Could not scan the mods folder.";
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("Open Mods Folder")) open_mods_folder(folder, notice);
-        ImGui::EndDisabled();
+void mods_tab_panel(const std::string &cwd, bool busy) {
+    ImGui::SeparatorText("Installed Mods");
+    ImGui::BeginDisabled(busy);
+    if (ImGui::Button("Refresh Mods")) {
+        LauncherWorkingDirGuard guard(cwd);
+        mod_registry_reload();
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+    ImGui::TextWrapped("Mods load from %s\\mods in priority and load-order sequence.", utf8(cwd).c_str());
+    ImGui::PopStyleColor();
 
-        const int conflicts = mods_ready ? mod_registry_get_conflict_count() : 0;
-        if (conflicts > 0) {
-            ImGui::SameLine();
-            const std::string badge = std::to_string(conflicts) + (conflicts == 1 ? " Conflict" : " Conflicts");
-            if (ImGui::Button(badge.c_str())) ImGui::OpenPopup("Override Conflicts");
-            if (ImGui::BeginItemTooltip()) {
-                ImGui::PushTextWrapPos(ImGui::GetFontSize() * 34.0f);
-                show_mod_conflicts(std::min(conflicts, 4), 4);
-                ImGui::TextDisabled("Click to see all conflicts.");
-                ImGui::PopTextWrapPos();
-                ImGui::EndTooltip();
-            }
-            if (ImGui::BeginPopup("Override Conflicts")) {
-                const float width = ImGui::GetFontSize() * 40.0f;
-                const float rows = ImGui::GetTextLineHeightWithSpacing() * 12.0f;
-                if (ImGui::BeginChild("conflict_list", ImVec2(width, rows)))
-                    show_mod_conflicts(conflicts, INT_MAX);
-                ImGui::EndChild();
-                ImGui::EndPopup();
-            }
-        }
+    const int count = mod_registry_get_count();
+    const int conflicts = mod_registry_get_conflict_count();
+    if (conflicts > 0) {
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.72f, 0.28f, 1.0f));
+        ImGui::Text("%d asset path conflict(s) detected across enabled mods (higher priority wins).", conflicts);
+        ImGui::PopStyleColor();
+    }
 
-        if (!notice.empty()) ImGui::TextWrapped("%s", notice.c_str());
-        if (game_running) ImGui::TextDisabled("You can edit mods here after the game exits.");
+    if (count <= 0) {
+        ImGui::Spacing();
+        ImGui::TextWrapped("No mods found in %s\\mods yet. Use the Asset Importer tab to import HD backgrounds and audio from Steam or Moguri Mod.",
+                           utf8(cwd).c_str());
+        return;
+    }
 
-        const int count = mods_ready ? mod_registry_get_count() : 0;
-        if (mods_ready && count == 0)
-            ImGui::TextWrapped("No mod.json folders found. Legacy flat ./mods/ overrides remain active.");
-
-        int edit = -1, direction = 0;
-        if (count && ImGui::BeginTable("mod_folders", 4, ImGuiTableFlags_RowBg)) {
-            ImGui::TableSetupColumn("Enabled", ImGuiTableColumnFlags_WidthFixed);
-            ImGui::TableSetupColumn("Mod", ImGuiTableColumnFlags_WidthStretch);
-            ImGui::TableSetupColumn("Priority", ImGuiTableColumnFlags_WidthFixed);
-            ImGui::TableSetupColumn("Load Order", ImGuiTableColumnFlags_WidthFixed, 110);
+    if (ImGui::BeginChild("mods_table_scroll", ImVec2(0, 0), ImGuiChildFlags_Borders)) {
+        if (ImGui::BeginTable("mods_list", 5, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH)) {
+            ImGui::TableSetupColumn("Enabled", ImGuiTableColumnFlags_WidthFixed, 66);
+            ImGui::TableSetupColumn("Mod Name", ImGuiTableColumnFlags_WidthStretch);
+            ImGui::TableSetupColumn("ID", ImGuiTableColumnFlags_WidthFixed, 170);
+            ImGui::TableSetupColumn("Priority", ImGuiTableColumnFlags_WidthFixed, 68);
+            ImGui::TableSetupColumn("Order", ImGuiTableColumnFlags_WidthFixed, 92);
             ImGui::TableHeadersRow();
+
             for (int i = 0; i < count; ++i) {
-                const ModRegistryInfo mod = mod_registry_get_info(i);
-                ImGui::PushID(mod.id);
+                ModRegistryInfo info = mod_registry_get_info(i);
+                if (!info.id[0]) continue;
+                ImGui::PushID(i);
                 ImGui::TableNextRow();
+
                 ImGui::TableSetColumnIndex(0);
-                bool enabled = mod.enabled != 0;
-                ImGui::BeginDisabled(game_running);
-                if (ImGui::Checkbox("##enabled", &enabled)) {
-                    edit = i;
-                    direction = 0;
+                bool en = info.enabled != 0;
+                ImGui::BeginDisabled(busy);
+                if (ImGui::Checkbox("##mod_en", &en)) {
+                    LauncherWorkingDirGuard guard(cwd);
+                    mod_registry_toggle(i);
                 }
-                ImGui::SetItemTooltip("%s %s", enabled ? "Disable" : "Enable", mod.name);
                 ImGui::EndDisabled();
 
                 ImGui::TableSetColumnIndex(1);
-                ImGui::TextWrapped("%s", mod.name);
-                if (ImGui::BeginItemTooltip()) {
-                    ImGui::TextUnformatted(mod.id);
-                    if (mod.version[0]) ImGui::Text("Version %s", mod.version);
-                    if (mod.author[0]) ImGui::Text("By %s", mod.author);
-                    if (mod.description[0]) {
-                        ImGui::PushTextWrapPos(ImGui::GetFontSize() * 34.0f);
-                        ImGui::TextUnformatted(mod.description);
-                        ImGui::PopTextWrapPos();
-                    }
-                    ImGui::EndTooltip();
+                ImGui::TextWrapped("%s", info.name[0] ? info.name : info.id);
+                if (info.description[0]) {
+                    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+                    ImGui::TextWrapped("%s", info.description);
+                    ImGui::PopStyleColor();
                 }
 
                 ImGui::TableSetColumnIndex(2);
-                ImGui::Text("%d", mod.priority);
+                ImGui::TextUnformatted(info.id);
+
                 ImGui::TableSetColumnIndex(3);
-                ImGui::BeginDisabled(game_running || i == 0);
+                ImGui::Text("%d", info.priority);
+
+                ImGui::TableSetColumnIndex(4);
+                ImGui::BeginDisabled(busy || i == 0);
                 if (ImGui::SmallButton("Up")) {
-                    edit = i;
-                    direction = -1;
+                    LauncherWorkingDirGuard guard(cwd);
+                    mod_registry_move(i, -1);
                 }
                 ImGui::EndDisabled();
                 ImGui::SameLine();
-                ImGui::BeginDisabled(game_running || i == count - 1);
+                ImGui::BeginDisabled(busy || i + 1 >= count);
                 if (ImGui::SmallButton("Down")) {
-                    edit = i;
-                    direction = 1;
+                    LauncherWorkingDirGuard guard(cwd);
+                    mod_registry_move(i, 1);
                 }
                 ImGui::EndDisabled();
+
                 ImGui::PopID();
             }
             ImGui::EndTable();
         }
-        if (edit >= 0) {
-            const bool saved = direction ? mod_registry_move(edit, direction) : mod_registry_toggle(edit);
-            notice = saved ? "" : "Could not save mod preferences to mods_order.json.";
+    }
+    ImGui::EndChild();
+}
+
+void asset_importer_panel(SDL_Window *window, const std::string &cwd, Settings &s,
+                          FF9DetectedInstall &detected, ImportJob &job, const ImportSnapshot &snap,
+                          char filter_buf[128], bool other_busy, std::string &message) {
+    const bool importing = job.thread != nullptr;
+    const ImGuiStyle &style = ImGui::GetStyle();
+    const float avail_w = ImGui::GetContentRegionAvail().x;
+    const float avail_h = ImGui::GetContentRegionAvail().y;
+    const float left_w = (avail_w - style.ItemSpacing.x) * 0.48f;
+
+    if (ImGui::BeginChild("importer_config", ImVec2(left_w, avail_h), ImGuiChildFlags_Borders)) {
+        ImGui::SeparatorText("Steam Installation Directory");
+        ImGui::BeginDisabled(importing || other_busy);
+
+        bool dir_changed = folder_row("Steam or FF9 Folder",
+                                      L"Select your Steam folder or FINAL FANTASY IX installation folder",
+                                      window, s.steam_dir, message);
+        if (ImGui::Button("Auto-Detect Steam")) {
+            FF9DetectedInstall auto_det = {};
+            if (ff9_importer_autodetect_steam(&auto_det)) {
+                detected = auto_det;
+                s.steam_dir = auto_det.game_dir;
+                if (detected.has_moguri) s.import_moguri = 1;
+                message = "Detected Final Fantasy IX installation.";
+            } else {
+                message = "Could not auto-detect Steam Final Fantasy IX. Use Browse to pick your folder.";
+            }
         }
+        ImGui::SameLine();
+        if (ImGui::Button("Re-Scan Folder") || dir_changed) {
+            const std::string utf8_dir = utf8(s.steam_dir);
+            if (ff9_importer_detect_install(utf8_dir.c_str(), &detected)) {
+                if (!detected.has_moguri) s.import_moguri = 0;
+                message.clear();
+            } else if (!s.steam_dir.empty()) {
+                message = "No p0data*.bin archives found under that folder.";
+            }
+        }
+
+        ImGui::Spacing();
+        if (detected.valid) {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.45f, 0.90f, 0.55f, 1.0f));
+            ImGui::TextWrapped("Detected Install: %s (%u archives)",
+                               detected.game_dir, detected.steam_bundle_count);
+            ImGui::PopStyleColor();
+            if (detected.has_moguri) {
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.55f, 0.82f, 1.0f, 1.0f));
+                ImGui::TextWrapped("Moguri Mod 4x assets available (%s)", detected.moguri_streaming_dir);
+                ImGui::PopStyleColor();
+            }
+        } else {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+            ImGui::TextWrapped("Select your main Steam folder (e.g. C:\\Program Files (x86)\\Steam) or your FINAL FANTASY IX game directory.");
+            ImGui::PopStyleColor();
+        }
+
+        ImGui::Spacing();
+        ImGui::SeparatorText("Asset Source & Categories");
+        ImGui::BeginDisabled(!detected.has_moguri);
+        ImGui::RadioButton("Steam / GOG HD (2x)", &s.import_moguri, 0);
+        ImGui::SameLine();
+        ImGui::RadioButton("Moguri Mod (4x)", &s.import_moguri, 1);
+        ImGui::EndDisabled();
+        if (!detected.has_moguri) s.import_moguri = 0;
+
+        checkbox("Field Backgrounds (HD Layered Atlases)", s.import_bgs);
+        checkbox("Music & Audio (Looping OGG)", s.import_audio);
+        checkbox("Additional 2D/3D Textures", s.import_textures);
+        checkbox("Enable Imported Mod Automatically", s.import_auto_enable);
+
+        if (ImGui::CollapsingHeader("Advanced Filter")) {
+            ImGui::SetNextItemWidth(-1);
+            ImGui::InputTextWithHint("##import_filter", "Optional substring (e.g. fbg_n01_alxt_map026 or music049)",
+                                     filter_buf, 128);
+            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+            ImGui::TextWrapped("Leave blank to import all selected assets.");
+            ImGui::PopStyleColor();
+        }
+
+        const char *target_mod_id = s.import_moguri ? "moguri_imported" : "steam_imported";
+        const std::string target_dir = cwd + "\\mods\\" + target_mod_id;
+        ImGui::Spacing();
+        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+        ImGui::TextWrapped("Target folder: %s", utf8(target_dir).c_str());
+        ImGui::PopStyleColor();
+
+        ImGui::Spacing();
+        const bool nothing_selected = !s.import_bgs && !s.import_audio && !s.import_textures;
+        ImGui::BeginDisabled(!detected.valid || nothing_selected || !job.mutex);
+        if (ImGui::Button("Start Import", ImVec2(140, 32))) {
+            job.is_moguri = (detected.has_moguri && s.import_moguri) ? 1 : 0;
+            job.streaming_dir = (job.is_moguri && detected.moguri_streaming_dir[0])
+                ? detected.moguri_streaming_dir : detected.streaming_dir;
+            job.mod_id = job.is_moguri ? "moguri_imported" : "steam_imported";
+            job.out_mod_dir = utf8(cwd) + "/mods/" + job.mod_id;
+            job.filter = filter_buf;
+            job.import_bgs = s.import_bgs;
+            job.import_audio = s.import_audio;
+            job.import_textures = s.import_textures;
+            job.auto_enable = s.import_auto_enable;
+            job.cancel_requested = 0;
+
+            SDL_LockMutex(job.mutex);
+            job.snapshot = {};
+            job.snapshot.running = true;
+            SDL_UnlockMutex(job.mutex);
+
+            job.thread = SDL_CreateThread(run_importer_thread, "FF9 asset importer", &job);
+            if (!job.thread) {
+                job.snapshot.running = false;
+                message = std::string("Could not start asset importer thread. ") + SDL_GetError();
+            } else {
+                message = "Asset import started.";
+            }
+        }
+        ImGui::EndDisabled();
+
+        ImGui::EndDisabled(); /* importing || other_busy */
+
+        if (importing) {
+            ImGui::SameLine();
+            if (ImGui::Button("Cancel Import", ImVec2(130, 32))) {
+                job.cancel_requested = 1;
+                message = "Cancelling import...";
+            }
+        }
+    }
+    ImGui::EndChild();
+
+    ImGui::SameLine();
+    if (ImGui::BeginChild("importer_status", ImVec2(0, avail_h), ImGuiChildFlags_Borders)) {
+        ImGui::SeparatorText("Import Progress");
+
+        const auto &p = snap.progress;
+        float bundle_frac = p.bundle_count ? static_cast<float>(p.bundle_index) / static_cast<float>(p.bundle_count) : 0.0f;
+        if (snap.done && snap.success) bundle_frac = 1.0f;
+        char bundle_overlay[128];
+        std::snprintf(bundle_overlay, sizeof(bundle_overlay),
+                      p.bundle_count ? "Archive %u / %u (%s)" : "Idle",
+                      p.bundle_index, p.bundle_count, p.current_bundle[0] ? p.current_bundle : "-");
+        ImGui::ProgressBar(bundle_frac, ImVec2(-1, 0), bundle_overlay);
+
+        float obj_frac = p.object_count ? static_cast<float>(p.object_index) / static_cast<float>(p.object_count) : 0.0f;
+        if (snap.done && snap.success) obj_frac = 1.0f;
+        char obj_overlay[160];
+        std::snprintf(obj_overlay, sizeof(obj_overlay),
+                      p.object_count ? "Object %u / %u  %s" : "Waiting...",
+                      p.object_index, p.object_count, p.current_item);
+        ImGui::ProgressBar(obj_frac, ImVec2(-1, 0), obj_overlay);
+
+        ImGui::Spacing();
+        ImGui::Text("Field Cameras Sliced: %u   |   OGG Tracks: %u   |   Textures: %u   |   Failed: %u",
+                    p.fields_ok, p.ogg_ok, p.tex_ok, p.fields_failed);
+
+        ImGui::Spacing();
+        ImGui::SeparatorText("Activity Log");
+        if (ImGui::BeginChild("importer_log_box", ImVec2(0, 0), ImGuiChildFlags_Borders)) {
+            for (const auto &line : snap.logs)
+                ImGui::TextUnformatted(line.c_str());
+            if (snap.running && ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 24.0f)
+                ImGui::SetScrollHereY(1.0f);
+        }
+        ImGui::EndChild();
     }
     ImGui::EndChild();
 }
@@ -959,25 +1136,33 @@ void show_launcher(SDL_Window *window, const std::string &dir) {
     if (!file_present(cwd + "\\port\\win32\\platform.c")) cwd = dir;
 
     Settings s = read_settings(ini);
-    Settings baseline = s;
     s.data = select_game_data(dir, s.data);
     s.source = absolute_path(s.source);
-    // Resolve the existing settings paths first. The registry then uses the game's working directory.
-    const std::string mods_folder = cwd + "\\mods";
-    std::string mod_notice;
-    const bool mod_root_ready = SetCurrentDirectoryA(cwd.c_str()) != FALSE;
-    if (!mod_root_ready)
-        mod_notice = windows_error("Could not open the game working directory", GetLastError());
-    bool mods_ready = mod_root_ready && mod_registry_init();
-    if (mod_root_ready && !mods_ready) mod_notice = "Could not scan the mods folder.";
+    if (!s.steam_dir.empty()) s.steam_dir = absolute_path(s.steam_dir);
+    {
+        LauncherWorkingDirGuard guard(cwd);
+        mod_registry_init();
+    }
+    FF9DetectedInstall detected_steam = {};
+    if (!s.steam_dir.empty()) {
+        const std::string u8 = utf8(s.steam_dir);
+        ff9_importer_detect_install(u8.c_str(), &detected_steam);
+    } else if (ff9_importer_autodetect_steam(&detected_steam)) {
+        s.steam_dir = detected_steam.game_dir;
+        if (detected_steam.has_moguri) s.import_moguri = 1;
+    }
 
     RuntimeFiles files = check_runtime(dir, exe, s.data);
     ControllerList controllers = enumerate_controllers();
     BindingEditor bindings_editor;
     SetupJob setup;
     setup.mutex = SDL_CreateMutex();
+    ImportJob importer;
+    importer.mutex = SDL_CreateMutex();
+    char import_filter_buf[128] = {};
     std::string message;
     if (!setup.mutex) message = "Could not initialize disc setup.";
+    else if (!importer.mutex) message = "Could not initialize asset importer.";
     HANDLE game = nullptr;
     bool setup_started = false;
     bool open = true;
@@ -993,6 +1178,7 @@ void show_launcher(SDL_Window *window, const std::string &dir) {
                 controllers_changed = true;
             if (event.type == SDL_QUIT) {
                 if (setup.thread) message = "Disc setup is still running. Close the launcher when it finishes.";
+                else if (importer.thread) message = "Asset import is still running. Cancel or wait for it to finish.";
                 else open = false;
             }
         }
@@ -1009,16 +1195,38 @@ void show_launcher(SDL_Window *window, const std::string &dir) {
                 message = status.success ? "" : "Setup failed. Review the disc status and try again.";
             }
         }
+        ImportSnapshot import_snap;
+        if (importer.mutex) {
+            SDL_LockMutex(importer.mutex);
+            import_snap = importer.snapshot;
+            SDL_UnlockMutex(importer.mutex);
+            if (importer.thread && import_snap.done) {
+                SDL_WaitThread(importer.thread, nullptr);
+                importer.thread = nullptr;
+                if (import_snap.progress.cancelled) {
+                    message = "Asset import cancelled.";
+                } else if (import_snap.success) {
+                    if (importer.auto_enable) {
+                        ensure_imported_mod_enabled(cwd, importer.mod_id);
+                        s.overrides = 1;
+                    } else {
+                        LauncherWorkingDirGuard guard(cwd);
+                        mod_registry_reload();
+                    }
+                    save_settings(dir, ini, s);
+                    message = "Imported HD assets into mods\\" + importer.mod_id + ".";
+                } else {
+                    LauncherWorkingDirGuard guard(cwd);
+                    mod_registry_reload();
+                    message = "Import finished with warnings or errors. Check the activity log.";
+                }
+            }
+        }
         if (game && WaitForSingleObject(game, 0) == WAIT_OBJECT_0) {
             DWORD code = 0;
             GetExitCodeProcess(game, &code);
             CloseHandle(game);
             game = nullptr;
-            refresh_hotkey_settings(s, baseline, read_settings(ini));
-            if (mod_root_ready) {
-                mods_ready = mod_registry_init();
-                mod_notice = mods_ready ? "" : "Could not refresh mods after the game exited.";
-            }
             message = code ? "ff9.exe exited with code " + std::to_string(code) + "." : "";
         }
 
@@ -1031,75 +1239,93 @@ void show_launcher(SDL_Window *window, const std::string &dir) {
                                           ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollbar |
                                           ImGuiWindowFlags_NoScrollWithMouse);
 
+        const ImVec2 available = ImGui::GetContentRegionAvail();
         const ImVec2 spacing = ImGui::GetStyle().ItemSpacing;
         constexpr float footer_height = 70.0f;
-        auto pane_height = [&] { return ImGui::GetContentRegionAvail().y - footer_height - spacing.y; };
+        const float body_height = available.y - footer_height - spacing.y;
 
-        if (ImGui::BeginTabBar("launcher_tabs")) {
-            if (ImGui::BeginTabItem("Settings")) {
-                const float height = pane_height();
-                const float left_width = (ImGui::GetContentRegionAvail().x - spacing.x) * 0.47f;
-                if (ImGui::BeginChild("game_settings", ImVec2(left_width, height), ImGuiChildFlags_Borders)) {
-                    ImGui::SeparatorText("Disc Setup & Data");
-                    ImGui::BeginDisabled(setup.thread != nullptr || game != nullptr);
-                    bool changed = folder_row("Disc dumps", L"Choose the folder containing the NTSC-U disc dumps",
-                                              window, s.source, message);
-                    changed |= folder_row("Game data", L"Choose the FF9 game data folder", window, s.data, message);
-                    if (changed) {
-                        setup_started = false;
-                        status = {};
-                        files = check_runtime(dir, exe, s.data);
-                        message.clear();
-                    }
+        if (ImGui::BeginChild("launcher_body", ImVec2(0, body_height), 0,
+                              ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
+            if (ImGui::BeginTabBar("launcher_main_tabs")) {
+                if (ImGui::BeginTabItem("Game & Controls")) {
+                    const ImVec2 tab_avail = ImGui::GetContentRegionAvail();
+                    const float pane_height = tab_avail.y;
+                    const float left_width = (tab_avail.x - spacing.x) * 0.47f;
 
-                    ImGui::BeginDisabled(s.source.empty() || !setup.mutex);
-                    if (ImGui::Button("Verify and install discs")) {
-                        setup.source = s.source;
-                        setup.data = s.data;
-                        setup.status = {};
-                        setup.status.message = "Starting disc setup...";
-                        status = setup.status;
-                        setup.thread = SDL_CreateThread(run_setup, "FF9 disc setup", &setup);
-                        setup_started = setup.thread != nullptr;
-                        message = setup_started ? "" : std::string("Could not start disc setup. ") + SDL_GetError();
-                    }
-                    ImGui::EndDisabled();
-                    ImGui::SameLine();
-                    if (ImGui::Button("Refresh files")) files = check_runtime(dir, exe, s.data);
-                    ImGui::SetItemTooltip("Refresh installed disc status");
-                    ImGui::EndDisabled();
-                    disc_table(files, status, setup_started);
-                    if (setup.thread) {
-                        float fraction = 0;
-                        for (auto disc : status.disc)
-                            if (disc == DISC_SETUP_READY) fraction += 0.25f;
-                        if (status.current_disc) fraction += status.percent / 400.0f;
-                        ImGui::ProgressBar(fraction, ImVec2(-1, 0));
-                    }
-                    ImGui::Spacing();
-                    graphics(s);
-                    ImGui::Spacing();
-                    quick_launch(s);
-                }
-                ImGui::EndChild();
-
-                ImGui::SameLine();
-                if (ImGui::BeginChild("input_settings", ImVec2(0, height), ImGuiChildFlags_Borders)) {
-                    controller_config(s, controllers);
-                    ImGui::Spacing();
-                    controls_and_keybindings(s, controllers, bindings_editor);
-                }
-                ImGui::EndChild();
-                ImGui::EndTabItem();
+                    if (ImGui::BeginChild("game_settings", ImVec2(left_width, pane_height), ImGuiChildFlags_Borders)) {
+                        ImGui::SeparatorText("Disc Setup & Data");
+                        ImGui::BeginDisabled(setup.thread != nullptr || importer.thread != nullptr || game != nullptr);
+            bool changed = folder_row("Disc dumps", L"Choose the folder containing the NTSC-U disc dumps",
+                                      window, s.source, message);
+            changed |= folder_row("Game data", L"Choose the FF9 game data folder", window, s.data, message);
+            if (changed) {
+                setup_started = false;
+                status = {};
+                files = check_runtime(dir, exe, s.data);
+                message.clear();
             }
-            if (ImGui::BeginTabItem("Mods")) {
-                bindings_editor.cancel();
-                bindings_editor.notice.clear();
-                mods_panel(pane_height(), mods_folder, mod_root_ready, game != nullptr, mods_ready, mod_notice);
-                ImGui::EndTabItem();
+
+            ImGui::BeginDisabled(s.source.empty() || !setup.mutex);
+            if (ImGui::Button("Verify and install discs")) {
+                setup.source = s.source;
+                setup.data = s.data;
+                setup.status = {};
+                setup.status.message = "Starting disc setup...";
+                status = setup.status;
+                setup.thread = SDL_CreateThread(run_setup, "FF9 disc setup", &setup);
+                setup_started = setup.thread != nullptr;
+                message = setup_started ? "" : std::string("Could not start disc setup. ") + SDL_GetError();
             }
-            ImGui::EndTabBar();
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            if (ImGui::Button("Refresh files")) files = check_runtime(dir, exe, s.data);
+            ImGui::SetItemTooltip("Refresh installed disc status");
+            ImGui::EndDisabled();
+            disc_table(files, status, setup_started);
+            if (setup.thread) {
+                float fraction = 0;
+                for (auto disc : status.disc)
+                    if (disc == DISC_SETUP_READY) fraction += 0.25f;
+                if (status.current_disc) fraction += status.percent / 400.0f;
+                ImGui::ProgressBar(fraction, ImVec2(-1, 0));
+            }
+            ImGui::Spacing();
+            graphics(s);
+            ImGui::Spacing();
+            quick_launch(s);
         }
+        ImGui::EndChild();
+
+                    ImGui::SameLine();
+                    if (ImGui::BeginChild("input_settings", ImVec2(0, pane_height), ImGuiChildFlags_Borders)) {
+                        controller_config(s, controllers);
+                        ImGui::Spacing();
+                        controls_and_keybindings(s, controllers, bindings_editor);
+                    }
+                    ImGui::EndChild();
+                    ImGui::EndTabItem();
+                }
+
+                if (ImGui::BeginTabItem("Mods")) {
+                    bindings_editor.cancel();
+                    if ( ImGui::BeginChild("mods_tab_child", ImVec2(0, 0), ImGuiChildFlags_Borders)) {
+                        mods_tab_panel(cwd, setup.thread != nullptr || importer.thread != nullptr || game != nullptr);
+                    }
+                    ImGui::EndChild();
+                    ImGui::EndTabItem();
+                }
+
+                if (ImGui::BeginTabItem("Asset Importer")) {
+                    bindings_editor.cancel();
+                    asset_importer_panel(window, cwd, s, detected_steam, importer, import_snap,
+                                         import_filter_buf, setup.thread != nullptr || game != nullptr, message);
+                    ImGui::EndTabItem();
+                }
+
+                ImGui::EndTabBar();
+            }
+        }
+        ImGui::EndChild();
 
         if (ImGui::BeginChild("launch_actions", ImVec2(0, footer_height), ImGuiChildFlags_Borders,
                              ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
@@ -1117,15 +1343,15 @@ void show_launcher(SDL_Window *window, const std::string &dir) {
 
             ImGui::SameLine();
             if (ImGui::Button("Save settings", ImVec2(save_width, 32))) {
-                message = save_settings(dir, ini, s, baseline) ? "Settings saved." : "Could not write ff9_config.ini beside ff9.exe.";
+                message = save_settings(dir, ini, s) ? "Settings saved." : "Could not write ff9_config.ini beside ff9.exe.";
             }
             ImGui::SameLine();
-            ImGui::BeginDisabled(setup.thread != nullptr || game != nullptr || !files.ready());
+            ImGui::BeginDisabled(setup.thread != nullptr || importer.thread != nullptr || game != nullptr || !files.ready());
             if (ImGui::Button("Play", ImVec2(play_width, 32))) {
                 files = check_runtime(dir, exe, s.data);
                 if (!files.ready()) message = "The game files have changed. Check the disc and data paths.";
                 else {
-                    const bool saved = save_settings(dir, ini, s, baseline);
+                    const bool saved = save_settings(dir, ini, s);
                     game = launch_game(exe, cwd, s, message);
                     if (game) message = saved ? "Game running." : "Game running. Could not save ff9_config.ini.";
                 }
@@ -1148,6 +1374,11 @@ void show_launcher(SDL_Window *window, const std::string &dir) {
 
     bindings_editor.cancel();
     if (game) CloseHandle(game);
+    if (importer.thread) {
+        importer.cancel_requested = 1;
+        SDL_WaitThread(importer.thread, nullptr);
+    }
+    if (importer.mutex) SDL_DestroyMutex(importer.mutex);
     if (setup.mutex) SDL_DestroyMutex(setup.mutex);
 }
 

@@ -6,10 +6,16 @@
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wcomment"
 #pragma GCC diagnostic ignored "-Wsign-compare"
+/* Keep the PS1 declarations separate from the MinGW CRT declarations. */
+#define sprintf psyq_decl_sprintf
 #include "psyq_port.h"
+#undef sprintf
+#define printf port_psx_printf_declaration
 #include "ovl_0b.h"
+#undef printf
 #pragma GCC diagnostic pop
 #include <stdint.h>
+#include <stdio.h>
 #include "gte.h"
 #include "native_mesh.h"
 #include "gl_scene.h"

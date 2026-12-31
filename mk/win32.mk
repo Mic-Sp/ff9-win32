@@ -78,7 +78,7 @@ WIMGUI := third_party/imgui
 WLAUNCH := $(WIN)/launcher
 WIMGUI_SRC := imgui imgui_draw imgui_tables imgui_widgets backends/imgui_impl_sdl2
 WIMGUI_OBJ := $(addprefix $(WLAUNCH)/imgui/,$(addsuffix .o,$(WIMGUI_SRC)))
-WLAUNCH_OBJ := $(WLAUNCH)/main.o $(WIMGUI_OBJ) $(WLAUNCH)/imgui/backends/imgui_impl_opengl2.o
+WLAUNCH_OBJ := $(WLAUNCH)/main.o $(WLAUNCH)/ff9_asset_importer.o $(WIMGUI_OBJ) $(WLAUNCH)/imgui/backends/imgui_impl_opengl2.o
 WQUICKMENU_OBJ := $(WIN)/port/win32/gl_quickmenu.o $(WIMGUI_OBJ) $(WLAUNCH)/imgui/backends/imgui_impl_opengl3.o
 WIMGUI_FLAGS := -O2 -std=c++17 -Wall -Wextra -I$(WIMGUI) -I$(SDL_DIR)/include/SDL2
 
@@ -95,12 +95,17 @@ $(WLAUNCH)/main.o: port/win32/launcher/main.cpp mk/win32.mk
 	@mkdir -p $(dir $@)
 	@$(WCXX) $(WIMGUI_FLAGS) -MMD -MP -c $< -o $@
 
+$(WLAUNCH)/ff9_asset_importer.o: tools/ff9_asset_importer.c mk/win32.mk
+	@mkdir -p $(dir $@)
+	@$(WCC) -O2 -std=gnu11 -Wall -Wextra -DFF9_IMPORTER_LIBRARY -Itools -MMD -MP -c $< -o $@
+
 $(WLAUNCH)/imgui/%.o: $(WIMGUI)/%.cpp mk/win32.mk
 	@mkdir -p $(dir $@)
 	@$(WCXX) $(WIMGUI_FLAGS) -MMD -MP -c $< -o $@
 
 -include $(sort $(WLAUNCH_OBJ:.o=.d) $(WQUICKMENU_OBJ:.o=.d))
 
+# mod_registry.o includes the header-only parser in mod_json.h.
 $(WIN)/ff9_launcher.exe: $(WLAUNCH_OBJ) $(WIN)/port/win32/disc_setup.o $(WIN)/port/win32/mod_registry.o
 	@echo "LD   $@"
 	@$(WCXX) -mwindows -static-libgcc -static-libstdc++ -o $@ $^ \

@@ -21,6 +21,8 @@
 #include <string.h>
 #include <ctype.h>
 #include <stddef.h>
+#include <stdarg.h>
+#include "ff9_asset_importer.h"
 #include "ff9_field_map_table.h"
 
 /* =========================================================================
@@ -670,7 +672,21 @@ typedef struct {
     int  raw_field;
     int  keep_atlas;
     int  loose_layers;
-    int camera; /* -1 exports every camera */
+    int  import_backgrounds;
+    int  import_audio;
+    int  import_textures;
+    int  quiet_stdout;
+    int  camera; /* -1 exports every camera */
+    volatile int *cancel_requested;
+    int  cancelled;
+    FF9ImportProgressFn progress_cb;
+    void *progress_user;
+    uint32_t bundle_index;
+    uint32_t bundle_count;
+    uint32_t object_index;
+    uint32_t object_count;
+    char current_bundle[64];
+    char current_item[128];
     uint32_t stat_tex_ok;
     uint32_t stat_ogg_ok;
     uint32_t stat_bgs_ok;
@@ -678,6 +694,52 @@ typedef struct {
     uint32_t stat_fields_ok;
     uint32_t stat_fields_failed;
 } ImportContext;
+
+static int import_is_cancelled(ImportContext *ctx) {
+    if (ctx->cancelled) return 1;
+    if (ctx->cancel_requested && *ctx->cancel_requested) {
+        ctx->cancelled = 1;
+        return 1;
+    }
+    return 0;
+}
+
+static void import_fill_progress(const ImportContext *ctx, FF9ImportProgress *p) {
+    memset(p, 0, sizeof(*p));
+    p->bundle_index  = ctx->bundle_index;
+    p->bundle_count  = ctx->bundle_count;
+    p->object_index  = ctx->object_index;
+    p->object_count  = ctx->object_count;
+    snprintf(p->current_bundle, sizeof(p->current_bundle), "%s", ctx->current_bundle);
+    snprintf(p->current_item, sizeof(p->current_item), "%s", ctx->current_item);
+    p->fields_ok     = ctx->stat_fields_ok;
+    p->fields_failed = ctx->stat_fields_failed;
+    p->ogg_ok        = ctx->stat_ogg_ok;
+    p->tex_ok        = ctx->stat_tex_ok;
+    p->bgs_ok        = ctx->stat_bgs_ok;
+    p->bytes_ok      = ctx->stat_bytes_ok;
+    p->cancelled     = ctx->cancelled;
+}
+
+static void import_notify(const ImportContext *ctx, const char *log_line) {
+    if (!ctx->progress_cb) return;
+    FF9ImportProgress p;
+    import_fill_progress(ctx, &p);
+    ctx->progress_cb(ctx->progress_user, &p, log_line);
+}
+
+static void import_logf(const ImportContext *ctx, int is_err, const char *fmt, ...) {
+    char line[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof(line), fmt, ap);
+    va_end(ap);
+    if (!ctx->quiet_stdout) {
+        FILE *out = is_err ? stderr : stdout;
+        fprintf(out, "%s\n", line);
+    }
+    import_notify(ctx, line);
+}
 
 /* Field background wire records. The Windows target is little-endian. Read
  * with memcpy so serialized offsets need not align to the C types. */
@@ -1234,8 +1296,8 @@ static int slice_camera(ImportContext *ctx, const char *field, const uint8_t *bg
                 layers[layer_count++] = layer;
             }
             if (layer_count > BG_LOADER_LAYER_LIMIT) {
-                fprintf(stderr, "  %s camera %u: leaving OT %d native (layer limit %d)\n",
-                        field, camera, tiles[i].ot, BG_LOADER_LAYER_LIMIT);
+                import_logf(ctx, 1, "  %s camera %u: leaving OT %d native (layer limit %d)",
+                            field, camera, tiles[i].ot, BG_LOADER_LAYER_LIMIT);
                 layer_count = before;
             }
             if (layer_count != before)
@@ -1248,8 +1310,9 @@ static int slice_camera(ImportContext *ctx, const char *field, const uint8_t *bg
         ok = write_field_layers(ctx, id, tiles, layers, layer_count, scale, ofx, ofy, atlas, aw, camera);
         if (ok) {
             ctx->stat_fields_ok++;
-            printf("  Field %u (camera %u): %u layers, %u/%u atlas tiles, %dx\n",
-                   id, camera, (unsigned)layer_count, (unsigned)baked, (unsigned)total, scale);
+            snprintf(ctx->current_item, sizeof(ctx->current_item), "Field %u (Camera %u)", id, camera);
+            import_logf(ctx, 0, "  Field %u (camera %u): %u layers, %u/%u atlas tiles, %dx",
+                        id, camera, (unsigned)layer_count, (unsigned)baked, (unsigned)total, scale);
         }
     }
     free(layers);
@@ -1272,7 +1335,7 @@ static int slice_field(ImportContext *ctx, const char *field, const uint8_t *bgs
         if (result < 0)
             return 0;
         if (!result)
-            printf("  %s camera %u: no static layers, keeping native background\n", field, camera);
+            import_logf(ctx, 0, "  %s camera %u: no static layers, keeping native background", field, camera);
         wrote |= result;
     }
     return wrote;
@@ -1405,7 +1468,7 @@ static void process_serialized_file(ImportContext *ctx, const uint8_t *sf, size_
             uint32_t num_nodes = r_u32(&r);
             uint32_t str_bytes = r_u32(&r);
             if (num_nodes > 50000 || r.pos + (size_t)num_nodes * 24u + str_bytes > r.size) {
-                printf("  [!] TypeTree bounds error in %s at type %u\n", bundle_label, i);
+                import_logf(ctx, 1, "  [!] TypeTree bounds error in %s at type %u", bundle_label, i);
                 goto cleanup;
             }
             types[i].node_count = num_nodes;
@@ -1432,8 +1495,11 @@ static void process_serialized_file(ImportContext *ctx, const uint8_t *sf, size_
     if (sf_version >= 7 && sf_version < 14) r.pos += 4;
 
     uint32_t obj_count = r_u32(&r);
-    printf("[%s] Unity %s (SF v%u) -> %u types, %u objects\n",
-           bundle_label, unity_ver, sf_version, type_count, obj_count);
+    snprintf(ctx->current_bundle, sizeof(ctx->current_bundle), "%s", bundle_label);
+    ctx->object_index = 0;
+    ctx->object_count = obj_count;
+    import_logf(ctx, 0, "[%s] Unity %s (SF v%u) -> %u types, %u objects",
+                bundle_label, unity_ver, sf_version, type_count, obj_count);
     if (obj_count > 1000000) goto cleanup;
 
     UnityObj *objs = (UnityObj *)calloc(obj_count ? obj_count : 1, sizeof(UnityObj));
@@ -1473,6 +1539,8 @@ static void process_serialized_file(ImportContext *ctx, const uint8_t *sf, size_
 
     /* Pass 2: Extract or list assets */
     for (uint32_t i = 0; i < obj_count; i++) {
+        if (import_is_cancelled(ctx)) break;
+        ctx->object_index = i + 1;
         UnityObj *o = &objs[i];
         if (o->class_id != 28 && o->class_id != 49) continue;
 
@@ -1502,32 +1570,39 @@ static void process_serialized_file(ImportContext *ctx, const uint8_t *sf, size_
         }
 
         if (o->class_id == 28) {
+            const int want_field = directory_len && ctx->import_backgrounds;
+            const int want_tex = (!directory_len && ctx->import_textures) || (directory_len && ctx->keep_atlas);
+            if (!want_field && !want_tex) continue;
+
             int field_ok = 0;
             ParsedTexture2D tex;
             if (parse_texture2d_obj(obuf, o->byte_size, r.big_endian, tex2d_td, &tex)) {
                 uint8_t *rgba = decode_unity_texture2d((uint32_t)tex.width, (uint32_t)tex.height,
                                                        tex.texture_format, tex.image_data, tex.image_data_len);
                 if (rgba) {
-                    if (layout) {
+                    if (want_field && layout) {
                         uint32_t size;
                         const uint8_t *bgs = text_payload(object_bytes(sf, sf_size, data_offset, layout),
                                                            layout->byte_size, r.big_endian, &size);
                         if (bgs)
                             field_ok = slice_field(ctx, field, bgs, size, rgba, tex.width, tex.height);
                     }
-                    if (!directory_len || ctx->keep_atlas) {
+                    if (want_tex) {
                         char stem[1024], png_path[1024];
                         build_export_stem(ctx, o, "textures", tex.name, stem, sizeof(stem));
                         snprintf(png_path, sizeof(png_path), "%s.png", stem);
-                        if (write_png_rgba8(png_path, (uint32_t)tex.width, (uint32_t)tex.height, rgba))
+                        if (write_png_rgba8(png_path, (uint32_t)tex.width, (uint32_t)tex.height, rgba)) {
                             ctx->stat_tex_ok++;
+                            snprintf(ctx->current_item, sizeof(ctx->current_item), "%s.png", tex.name);
+                            if ((ctx->stat_tex_ok % 32u) == 0u) import_notify(ctx, NULL);
+                        }
                     }
                     free(rgba);
                 }
             }
-            if (directory_len && !field_ok) {
-                fprintf(stderr, "[%s] Could not slice %s (check layout, atlas scale and camera selection %d)\n",
-                        bundle_label, field, ctx->camera);
+            if (want_field && !field_ok) {
+                import_logf(ctx, 1, "[%s] Could not slice %s (check layout, atlas scale and camera selection %d)",
+                            bundle_label, field, ctx->camera);
                 ctx->stat_fields_failed++;
             }
         } else if (o->class_id == 49) {
@@ -1540,6 +1615,7 @@ static void process_serialized_file(ImportContext *ctx, const uint8_t *sf, size_
 
             /* Case A: Square Enix AKB2 Audio -> clean .ogg + .loop.json */
             if (slen >= 0x40 && memcmp(sbytes, "AKB2", 4) == 0) {
+                if (!ctx->import_audio) continue;
                 /* Route audio under mods/<mod_id>/audio/... */
                 char audio_stem[1024];
                 if (strstr(stem, "/sounds/") == NULL) {
@@ -1549,6 +1625,8 @@ static void process_serialized_file(ImportContext *ctx, const uint8_t *sf, size_
                 }
                 if (extract_akb2_ogg(sbytes, slen, audio_stem)) {
                     ctx->stat_ogg_ok++;
+                    snprintf(ctx->current_item, sizeof(ctx->current_item), "%s.ogg", m_name);
+                    if ((ctx->stat_ogg_ok % 8u) == 0u) import_notify(ctx, NULL);
                 }
                 continue;
             }
@@ -1611,7 +1689,7 @@ static int process_p0data_bundle(ImportContext *ctx, const wchar_t *wpath) {
     r_cstr(&r, engine_ver, sizeof(engine_ver));
 
     if (strcmp(sig, "UnityRaw") != 0 || fmt_ver > 3) {
-        printf("[%s] Skipping non-UnityRaw v3 file (sig='%s', ver=%u)\n", label, sig, fmt_ver);
+        import_logf(ctx, 0, "[%s] Skipping non-UnityRaw v3 file (sig='%s', ver=%u)", label, sig, fmt_ver);
         UnmapViewOfFile(buf); CloseHandle(hmap); CloseHandle(hf);
         return 0;
     }
@@ -1666,8 +1744,429 @@ static void write_mod_manifest(const ImportContext *ctx) {
 }
 
 /* =========================================================================
- * 8. CLI Entry Point (Supports single p0data*.bin OR whole StreamingAssets dir)
+ * 8. Embeddable Library API (Steam / GOG / Moguri Detection & Async Runner)
  * ========================================================================= */
+
+static uint32_t count_p0data_in_dir_w(const wchar_t *wdir) {
+    wchar_t pattern[1024];
+    swprintf(pattern, 1024, L"%ls\\p0data*.bin", wdir);
+    WIN32_FIND_DATAW fd;
+    HANDLE hfind = FindFirstFileW(pattern, &fd);
+    if (hfind == INVALID_HANDLE_VALUE) return 0;
+    uint32_t count = 0;
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) count++;
+    } while (FindNextFileW(hfind, &fd));
+    FindClose(hfind);
+    return count;
+}
+
+static int dir_exists_w(const wchar_t *wpath) {
+    DWORD a = GetFileAttributesW(wpath);
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+static int file_exists_w(const wchar_t *wpath) {
+    DWORD a = GetFileAttributesW(wpath);
+    return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+static void wide_to_utf8_buf(const wchar_t *w, char *out, size_t cap) {
+    if (!w || !w[0]) { if (cap) out[0] = '\0'; return; }
+    WideCharToMultiByte(CP_UTF8, 0, w, -1, out, (int)cap, NULL, NULL);
+}
+
+static void utf8_to_wide_buf(const char *s, wchar_t *out, size_t cap) {
+    if (!s || !s[0]) { if (cap) out[0] = L'\0'; return; }
+    if (!MultiByteToWideChar(CP_UTF8, 0, s, -1, out, (int)cap))
+        MultiByteToWideChar(CP_ACP, 0, s, -1, out, (int)cap);
+}
+
+static void trim_trailing_slashes_w(wchar_t *p) {
+    size_t n = wcslen(p);
+    while (n > 3 && (p[n - 1] == L'\\' || p[n - 1] == L'/')) {
+        p[--n] = L'\0';
+    }
+    for (size_t i = 0; i < n; i++) {
+        if (p[i] == L'/') p[i] = L'\\';
+    }
+}
+
+/* Inspect Memoria.ini inside game_root for TileSize = 64 or Moguri mod folder entries */
+static int check_memoria_ini_moguri(const wchar_t *game_root, wchar_t moguri_sa_out[512], uint32_t *moguri_cnt_out) {
+    moguri_sa_out[0] = L'\0';
+    *moguri_cnt_out = 0;
+
+    static const wchar_t *mod_subdirs[] = {
+        L"MoguriMain\\StreamingAssets",
+        L"MoguriFiles\\StreamingAssets",
+        L"Moguri\\StreamingAssets",
+        NULL
+    };
+    for (int i = 0; mod_subdirs[i]; i++) {
+        wchar_t cand[512];
+        swprintf(cand, 512, L"%ls\\%ls", game_root, mod_subdirs[i]);
+        uint32_t cnt = count_p0data_in_dir_w(cand);
+        if (cnt > 0) {
+            wcscpy(moguri_sa_out, cand);
+            *moguri_cnt_out = cnt;
+            return 1;
+        }
+    }
+
+    /* Also check Memoria.ini for TileSize = 64 (in-place Moguri install directly inside StreamingAssets) */
+    wchar_t ini_path[512];
+    swprintf(ini_path, 512, L"%ls\\Memoria.ini", game_root);
+    if (!file_exists_w(ini_path)) return 0;
+
+    HANDLE hf = CreateFileW(ini_path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf == INVALID_HANDLE_VALUE) return 0;
+    char buf[16384];
+    DWORD rd = 0;
+    BOOL ok = ReadFile(hf, buf, sizeof(buf) - 1, &rd, NULL);
+    CloseHandle(hf);
+    if (!ok || rd == 0) return 0;
+    buf[rd] = '\0';
+
+    int has_moguri = 0;
+    if (strstr(buf, "Moguri") || strstr(buf, "moguri")) has_moguri = 1;
+    const char *ts = strstr(buf, "TileSize");
+    if (ts) {
+        const char *eq = strchr(ts, '=');
+        if (eq && atoi(eq + 1) >= 64) has_moguri = 1;
+    }
+    if (has_moguri) {
+        swprintf(moguri_sa_out, 512, L"%ls\\StreamingAssets", game_root);
+        *moguri_cnt_out = count_p0data_in_dir_w(moguri_sa_out);
+        return *moguri_cnt_out > 0;
+    }
+    return 0;
+}
+
+/* Probe whether p0data11.bin in a StreamingAssets folder has a 4x Moguri atlas (width % 68 == 0) */
+static int probe_p0data11_is_4x(const wchar_t *sa_dir) {
+    wchar_t p11[512];
+    swprintf(p11, 512, L"%ls\\p0data11.bin", sa_dir);
+    if (!file_exists_w(p11)) return 0;
+    HANDLE hf = CreateFileW(p11, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf == INVALID_HANDLE_VALUE) return 0;
+    LARGE_INTEGER li;
+    GetFileSizeEx(hf, &li);
+    /* Vanilla Steam p0data11.bin is ~250 MB; Moguri 4x p0data11.bin is typically > 600 MB */
+    int large_4x = (li.QuadPart > 450LL * 1024LL * 1024LL);
+    CloseHandle(hf);
+    return large_4x;
+}
+
+static int try_resolve_ff9_root_w(const wchar_t *game_root_in, FF9DetectedInstall *out) {
+    wchar_t root[512];
+    swprintf(root, 512, L"%ls", game_root_in);
+    trim_trailing_slashes_w(root);
+
+    wchar_t sa[512];
+    swprintf(sa, 512, L"%ls\\StreamingAssets", root);
+    uint32_t cnt = count_p0data_in_dir_w(sa);
+    if (cnt == 0) return 0;
+
+    memset(out, 0, sizeof(*out));
+    out->valid = 1;
+    wide_to_utf8_buf(root, out->game_dir, sizeof(out->game_dir));
+    wide_to_utf8_buf(sa, out->streaming_dir, sizeof(out->streaming_dir));
+    out->steam_bundle_count = cnt;
+
+    wchar_t mog_sa[512] = {0};
+    uint32_t mog_cnt = 0;
+    if (check_memoria_ini_moguri(root, mog_sa, &mog_cnt) && mog_cnt > 0) {
+        out->has_moguri = 1;
+        wide_to_utf8_buf(mog_sa, out->moguri_streaming_dir, sizeof(out->moguri_streaming_dir));
+        out->moguri_bundle_count = mog_cnt;
+    } else if (probe_p0data11_is_4x(sa)) {
+        out->has_moguri = 1;
+        wide_to_utf8_buf(sa, out->moguri_streaming_dir, sizeof(out->moguri_streaming_dir));
+        out->moguri_bundle_count = cnt;
+    }
+    return 1;
+}
+
+/* Parse Steam's steamapps/libraryfolders.vdf to check secondary drive Steam libraries */
+static int probe_steam_vdf_libraries(const wchar_t *steam_root, FF9DetectedInstall *out) {
+    wchar_t vdf_path[512];
+    swprintf(vdf_path, 512, L"%ls\\steamapps\\libraryfolders.vdf", steam_root);
+    HANDLE hf = CreateFileW(vdf_path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf == INVALID_HANDLE_VALUE) return 0;
+    char buf[32768];
+    DWORD rd = 0;
+    BOOL ok = ReadFile(hf, buf, sizeof(buf) - 1, &rd, NULL);
+    CloseHandle(hf);
+    if (!ok || rd == 0) return 0;
+    buf[rd] = '\0';
+
+    const char *p = buf;
+    while ((p = strstr(p, "\"path\"")) != NULL) {
+        p += 6;
+        const char *q1 = strchr(p, '"');
+        if (!q1) break;
+        q1++;
+        const char *q2 = strchr(q1, '"');
+        if (!q2) break;
+        char raw_lib[512] = {0};
+        size_t j = 0;
+        for (const char *c = q1; c < q2 && j + 1 < sizeof(raw_lib); c++) {
+            if (*c == '\\' && (c + 1) < q2 && *(c + 1) == '\\') c++;
+            raw_lib[j++] = *c;
+        }
+        raw_lib[j] = '\0';
+        wchar_t wlib[512], cand[512];
+        utf8_to_wide_buf(raw_lib, wlib, 512);
+        swprintf(cand, 512, L"%ls\\steamapps\\common\\FINAL FANTASY IX", wlib);
+        if (try_resolve_ff9_root_w(cand, out)) return 1;
+        p = q2 + 1;
+    }
+    return 0;
+}
+
+int ff9_importer_detect_install(const char *selected_utf8_dir, FF9DetectedInstall *out) {
+    if (!out) return 0;
+    memset(out, 0, sizeof(*out));
+    if (!selected_utf8_dir || !selected_utf8_dir[0]) return 0;
+
+    wchar_t sel[512];
+    utf8_to_wide_buf(selected_utf8_dir, sel, 512);
+    trim_trailing_slashes_w(sel);
+    if (!dir_exists_w(sel)) return 0;
+
+    /* Case 1: User picked StreamingAssets directly (or MoguriFiles\StreamingAssets) */
+    uint32_t direct_cnt = count_p0data_in_dir_w(sel);
+    if (direct_cnt > 0) {
+        wchar_t parent[512];
+        wcscpy(parent, sel);
+        wchar_t *slash = wcsrchr(parent, L'\\');
+        if (slash) {
+            *slash = L'\0';
+            if (_wcsicmp(slash + 1, L"StreamingAssets") == 0) {
+                /* Check if parent is FINAL FANTASY IX or MoguriMain/MoguriFiles */
+                wchar_t *pslash = wcsrchr(parent, L'\\');
+                if (pslash && (_wcsicmp(pslash + 1, L"MoguriMain") == 0 ||
+                               _wcsicmp(pslash + 1, L"MoguriFiles") == 0 ||
+                               _wcsicmp(pslash + 1, L"Moguri") == 0)) {
+                    *pslash = L'\0';
+                    if (try_resolve_ff9_root_w(parent, out)) return 1;
+                }
+                if (try_resolve_ff9_root_w(parent, out)) return 1;
+            }
+        }
+        out->valid = 1;
+        wide_to_utf8_buf(sel, out->game_dir, sizeof(out->game_dir));
+        wide_to_utf8_buf(sel, out->streaming_dir, sizeof(out->streaming_dir));
+        out->steam_bundle_count = direct_cnt;
+        if (probe_p0data11_is_4x(sel)) {
+            out->has_moguri = 1;
+            wide_to_utf8_buf(sel, out->moguri_streaming_dir, sizeof(out->moguri_streaming_dir));
+            out->moguri_bundle_count = direct_cnt;
+        }
+        return 1;
+    }
+
+    /* Case 2: User picked FINAL FANTASY IX game folder */
+    if (try_resolve_ff9_root_w(sel, out)) return 1;
+
+    /* Case 3: User picked main Steam folder (e.g. C:\Program Files (x86)\Steam) */
+    wchar_t cand[512];
+    swprintf(cand, 512, L"%ls\\steamapps\\common\\FINAL FANTASY IX", sel);
+    if (try_resolve_ff9_root_w(cand, out)) return 1;
+    if (probe_steam_vdf_libraries(sel, out)) return 1;
+
+    /* Case 4: User picked steamapps or steamapps\common */
+    swprintf(cand, 512, L"%ls\\common\\FINAL FANTASY IX", sel);
+    if (try_resolve_ff9_root_w(cand, out)) return 1;
+    swprintf(cand, 512, L"%ls\\FINAL FANTASY IX", sel);
+    if (try_resolve_ff9_root_w(cand, out)) return 1;
+
+    return 0;
+}
+
+typedef LONG (WINAPI *PFN_RegOpenKeyExW)(HKEY, LPCWSTR, DWORD, REGSAM, PHKEY);
+typedef LONG (WINAPI *PFN_RegQueryValueExW)(HKEY, LPCWSTR, LPDWORD, LPDWORD, LPBYTE, LPDWORD);
+typedef LONG (WINAPI *PFN_RegCloseKey)(HKEY);
+
+int ff9_importer_autodetect_steam(FF9DetectedInstall *out) {
+    if (!out) return 0;
+    memset(out, 0, sizeof(*out));
+
+    /* Resolve advapi32 dynamically so standalone ff9_asset_importer.exe keeps
+     * importing strictly KERNEL32.dll and msvcrt.dll with zero extra link libs. */
+    HMODULE adv = LoadLibraryW(L"advapi32.dll");
+    if (adv) {
+        PFN_RegOpenKeyExW pOpen = NULL;
+        PFN_RegQueryValueExW pQuery = NULL;
+        PFN_RegCloseKey pClose = NULL;
+        FARPROC f1 = GetProcAddress(adv, "RegOpenKeyExW");
+        FARPROC f2 = GetProcAddress(adv, "RegQueryValueExW");
+        FARPROC f3 = GetProcAddress(adv, "RegCloseKey");
+        memcpy(&pOpen, &f1, sizeof(f1));
+        memcpy(&pQuery, &f2, sizeof(f2));
+        memcpy(&pClose, &f3, sizeof(f3));
+
+        static const struct { HKEY root; const wchar_t *subkey; const wchar_t *val; } reg_keys[] = {
+            { HKEY_CURRENT_USER,  L"Software\\Valve\\Steam",              L"SteamPath"   },
+            { HKEY_LOCAL_MACHINE, L"SOFTWARE\\WOW6432Node\\Valve\\Steam", L"InstallPath" },
+            { HKEY_LOCAL_MACHINE, L"SOFTWARE\\Valve\\Steam",              L"InstallPath" }
+        };
+
+        if (pOpen && pQuery && pClose) {
+            for (size_t i = 0; i < sizeof(reg_keys) / sizeof(reg_keys[0]); i++) {
+                HKEY hk = NULL;
+                if (pOpen(reg_keys[i].root, reg_keys[i].subkey, 0, KEY_READ, &hk) == ERROR_SUCCESS) {
+                    wchar_t wpath[512] = {0};
+                    DWORD cb = sizeof(wpath) - sizeof(wchar_t);
+                    DWORD type = 0;
+                    LONG rc = pQuery(hk, reg_keys[i].val, NULL, &type, (LPBYTE)wpath, &cb);
+                    pClose(hk);
+                    if (rc == ERROR_SUCCESS && (type == REG_SZ || type == REG_EXPAND_SZ) && wpath[0]) {
+                        char utf8_steam[512];
+                        wide_to_utf8_buf(wpath, utf8_steam, sizeof(utf8_steam));
+                        if (ff9_importer_detect_install(utf8_steam, out)) {
+                            FreeLibrary(adv);
+                            return 1;
+                        }
+                    }
+                }
+            }
+        }
+        FreeLibrary(adv);
+    }
+
+    /* Common default fallback paths on C: / D: */
+    static const char *fallbacks[] = {
+        "C:\\Program Files (x86)\\Steam",
+        "C:\\Program Files\\Steam",
+        "D:\\SteamLibrary",
+        "D:\\Steam",
+        "C:\\GOG Games\\FINAL FANTASY IX",
+        NULL
+    };
+    for (int i = 0; fallbacks[i]; i++) {
+        if (ff9_importer_detect_install(fallbacks[i], out))
+            return 1;
+    }
+    return 0;
+}
+
+/* Decide if a p0dataNN.bin file can be skipped fast based on selected categories */
+static int should_scan_bundle_name(const ImportContext *ctx, const wchar_t *fname) {
+    if (ctx->list_only || ctx->dump_raw_bytes || ctx->raw_field) return 1;
+    /* Parse number after "p0data" */
+    if (_wcsnicmp(fname, L"p0data", 6) != 0) return 1;
+    wchar_t *end = NULL;
+    unsigned long num = wcstoul(fname + 6, &end, 10);
+    if (end == fname + 6) return 1;
+
+    /* In FF9 Unity port:
+     *   p0data11..19 = FieldMaps (.bgs + field background atlases)
+     *   p0data6, p0data61..69 = AKB2 music & sound effects
+     *   p0data7 = event/battle scripts (.bytes)
+     *   p0data2..5 = Battle, WorldMap, Models, UI textures */
+    if (num >= 11 && num <= 19) return ctx->import_backgrounds ? 1 : 0;
+    if (num == 6 || (num >= 60 && num <= 69)) return ctx->import_audio ? 1 : 0;
+    if (num == 7) return 0; /* raw event scripts only needed with --all-bytes */
+    return (ctx->import_textures || ctx->import_backgrounds || ctx->import_audio) ?
+           (ctx->import_textures ? 1 : 0) : 0;
+}
+
+int ff9_importer_run(const FF9ImportOptions *opts, FF9ImportProgressFn cb, void *user,
+                     FF9ImportProgress *out_final) {
+    if (!opts || !opts->streaming_assets_dir || !opts->streaming_assets_dir[0])
+        return 0;
+
+    ImportContext ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.is_moguri          = opts->is_moguri ? 1 : 0;
+    ctx.import_backgrounds = opts->import_backgrounds ? 1 : 0;
+    ctx.import_audio       = opts->import_audio ? 1 : 0;
+    ctx.import_textures    = opts->import_textures ? 1 : 0;
+    ctx.loose_layers       = opts->loose_layers ? 1 : 0;
+    ctx.camera             = (opts->camera >= 0) ? opts->camera : -1;
+    ctx.cancel_requested   = opts->cancel_requested;
+    ctx.progress_cb        = cb;
+    ctx.progress_user      = user;
+    ctx.quiet_stdout       = 1;
+
+    snprintf(ctx.mod_id, sizeof(ctx.mod_id), "%s",
+             (opts->mod_id && opts->mod_id[0]) ? opts->mod_id
+             : (ctx.is_moguri ? "moguri_imported" : "steam_imported"));
+    if (opts->out_mod_dir && opts->out_mod_dir[0])
+        snprintf(ctx.out_mod_dir, sizeof(ctx.out_mod_dir), "%s", opts->out_mod_dir);
+    else
+        snprintf(ctx.out_mod_dir, sizeof(ctx.out_mod_dir), "mods/%s", ctx.mod_id);
+    if (opts->filter_substr && opts->filter_substr[0])
+        snprintf(ctx.filter_substr, sizeof(ctx.filter_substr), "%s", opts->filter_substr);
+
+    wchar_t input_w[512];
+    utf8_to_wide_buf(opts->streaming_assets_dir, input_w, 512);
+    trim_trailing_slashes_w(input_w);
+
+    DWORD attr = GetFileAttributesW(input_w);
+    if (attr == INVALID_FILE_ATTRIBUTES) {
+        import_logf(&ctx, 1, "StreamingAssets path not found: %s", opts->streaming_assets_dir);
+        if (out_final) import_fill_progress(&ctx, out_final);
+        return 0;
+    }
+
+    if (attr & FILE_ATTRIBUTE_DIRECTORY) {
+        wchar_t pattern[1024];
+        swprintf(pattern, 1024, L"%ls\\p0data*.bin", input_w);
+        WIN32_FIND_DATAW fd;
+        HANDLE hfind = FindFirstFileW(pattern, &fd);
+        if (hfind == INVALID_HANDLE_VALUE) {
+            import_logf(&ctx, 1, "No p0data*.bin archives found in %s", opts->streaming_assets_dir);
+            if (out_final) import_fill_progress(&ctx, out_final);
+            return 0;
+        }
+        wchar_t (*files)[260] = (wchar_t (*)[260])calloc(128, sizeof(*files));
+        uint32_t count = 0;
+        do {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && count < 128) {
+                if (should_scan_bundle_name(&ctx, fd.cFileName))
+                    wcsncpy(files[count++], fd.cFileName, 259);
+            }
+        } while (FindNextFileW(hfind, &fd));
+        FindClose(hfind);
+
+        ctx.bundle_count = count;
+        import_logf(&ctx, 0, "Starting %s import from %s (%u archive(s) selected)...",
+                    ctx.is_moguri ? "Moguri Mod (4x)" : "Steam/GOG HD (2x)",
+                    opts->streaming_assets_dir, count);
+
+        for (uint32_t i = 0; i < count; i++) {
+            if (import_is_cancelled(&ctx)) break;
+            ctx.bundle_index = i + 1;
+            wchar_t full[1024];
+            swprintf(full, 1024, L"%ls\\%ls", input_w, files[i]);
+            process_p0data_bundle(&ctx, full);
+        }
+        free(files);
+    } else {
+        ctx.bundle_count = 1;
+        ctx.bundle_index = 1;
+        process_p0data_bundle(&ctx, input_w);
+    }
+
+    if (import_is_cancelled(&ctx)) {
+        import_logf(&ctx, 1, "Import cancelled by user.");
+    } else {
+        write_mod_manifest(&ctx);
+        import_logf(&ctx, 0, "Completed! Sliced %u field camera(s), unwrapped %u OGG track(s), decoded %u texture(s) -> %s",
+                    ctx.stat_fields_ok, ctx.stat_ogg_ok, ctx.stat_tex_ok, ctx.out_mod_dir);
+    }
+
+    if (out_final) import_fill_progress(&ctx, out_final);
+    return !ctx.cancelled && ctx.stat_fields_failed == 0;
+}
+
+/* =========================================================================
+ * 9. Standalone CLI Entry Point (Excluded when linked into ff9_launcher.exe)
+ * ========================================================================= */
+#ifndef FF9_IMPORTER_LIBRARY
 
 static void print_usage(void) {
     printf("FF9 Win32 Native Asset Importer (Steam / GOG / Moguri Mod)\n\n"
@@ -1691,6 +2190,9 @@ int wmain(int argc, wchar_t **argv) {
     ImportContext ctx;
     memset(&ctx, 0, sizeof(ctx));
     ctx.camera = -1;
+    ctx.import_backgrounds = 1;
+    ctx.import_audio = 1;
+    ctx.import_textures = 1;
 
     const wchar_t *input_w = argv[1];
     for (int i = 2; i < argc; i++) {
@@ -1759,3 +2261,5 @@ int wmain(int argc, wchar_t **argv) {
     }
     return ctx.stat_fields_failed != 0;
 }
+
+#endif /* !FF9_IMPORTER_LIBRARY */

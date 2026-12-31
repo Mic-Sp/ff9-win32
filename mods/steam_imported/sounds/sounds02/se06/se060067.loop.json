@@ -1,0 +1,7 @@
+{
+  "format": "AKB2_OGG",
+  "akb2_header_size": 304,
+  "sample_rate_hint": 44100,
+  "loop_start_sample": 143484,
+  "loop_end_sample": 565222
+}
