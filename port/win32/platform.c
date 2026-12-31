@@ -18,6 +18,7 @@
 #include "gl_present.h"
 #include "gl_quickmenu.h"
 #include "mod_registry.h"
+#include "mod_watch.h"
 #include "gl_scene.h"
 #include "gl_world_interp.h"
 #include "gl_battle_interp.h"
@@ -64,6 +65,7 @@ static int gl_backend_ready, gl_backend_on, gl_backend_cli, dump_textures_cli, d
 static int quick_menu_open, quick_menu_pinned;
 void psx_cd_mod_reload(void);
 
+static int hot_reload;
 static GlQuickMenuCommand quick_menu_command = {FF9_HOTKEY_COUNT, 0};
 static const char *quick_menu_warp_status;
 static uint32_t inspector_texture_since;
@@ -923,6 +925,7 @@ static void draw_quick_menu(void) {
         for (int action = KEY_SCALE; action <= KEY_FPS; ++action)
             state.graphics[action] = graphics_value((enum FF9Hotkey)action);
         state.dumping_textures = gl_backend_dump_textures();
+        state.hot_reload = hot_reload;
         state.queued_audio_ms = audio ? SDL_GetQueuedAudioSize(audio) * 1000.0 / (RATE * FRAME_BYTES) : 0.0;
         state.underruns = audio_underruns;
         state.queue_resets = audio_queue_resets;
@@ -1207,6 +1210,8 @@ static void present(void) {
     static uint32_t last_tex_log;
     gl_scene_on_present();
     const uint32_t now_ms = SDL_GetTicks();
+    if (hot_reload && gl_backend_on)
+        mod_watch_tick(now_ms);
     if (now_ms - last_tex_log >= 5000u) {
         uint32_t hits = 0, misses = 0, entries = 0;
         tex_hash_stats(&hits, &misses, &entries);
@@ -1411,6 +1416,10 @@ void plat_wait_frame(void) {
                     gl_field_interp_reset();
                     quick_menu_warp_status = "Warp queued.";
                 }
+            } else if (command.action == GL_QUICKMENU_MOD_WATCH) {
+                hot_reload = command.value;
+                mod_watch_reset();
+                persist_launcher_value("hot_reload", hot_reload);
             } else if (command.action >= GL_QUICKMENU_MOD_RELOAD && command.action <= GL_QUICKMENU_MOD_DOWN) {
                 int ok;
                 if (command.action == GL_QUICKMENU_MOD_RELOAD)
@@ -1494,6 +1503,7 @@ static void load_launcher_config(void) {
     gl_backend_cli = launcher_number("opengl", 0, 0, 1);
     config_shader = launcher_number("shader", -1, 0, 2);
     cli_show_fps = launcher_number("show_fps", 0, 0, 1);
+    hot_reload = launcher_number("hot_reload", 0, 0, 1);
 }
 
 int main(int argc, char **argv) {

@@ -66,6 +66,7 @@ struct Settings {
     int world_y = 0;
     int no_movie = 0;
     int show_fps = 0;
+    int hot_reload = 0;
     int pad_index = FF9_PAD_AUTO;
     int deadzone = FF9_DEADZONE_DEFAULT;
     int stick_dpad = 1;
@@ -174,6 +175,7 @@ Settings read_settings(const std::string &ini) {
     s.world_y = number("world_y", s.world_y, -1000000, 1000000);
     s.no_movie = number("no_movie", s.no_movie, 0, 1);
     s.show_fps = number("show_fps", s.show_fps, 0, 1);
+    s.hot_reload = number("hot_reload", s.hot_reload, 0, 1);
     s.pad_index = number("pad_index", s.pad_index, FF9_PAD_AUTO, INT_MAX);
     s.deadzone = number("deadzone", s.deadzone, FF9_DEADZONE_MIN, FF9_DEADZONE_MAX);
     s.stick_dpad = number("stick_dpad", s.stick_dpad, 0, 1);
@@ -183,7 +185,7 @@ Settings read_settings(const std::string &ini) {
 void refresh_hotkey_settings(Settings &s, Settings &baseline, const Settings &disk) {
     int Settings::* const fields[] = {
         &Settings::scale, &Settings::wide, &Settings::authentic, &Settings::interpolation,
-        &Settings::lights, &Settings::opengl, &Settings::shader, &Settings::show_fps
+        &Settings::lights, &Settings::opengl, &Settings::shader, &Settings::show_fps, &Settings::hot_reload
     };
     for (auto field : fields) {
         if (s.*field == baseline.*field) s.*field = disk.*field;
@@ -202,11 +204,11 @@ bool write_settings(const std::string &dir, const std::string &ini, const Settin
             "opengl=%d\r\ninterpolation=%d\r\nlights=%d\r\nshader=%d\r\n"
             "overrides=%d\r\nmodels=%d\r\nscenario=%d\r\nfield=%d\r\nbattle=%d\r\n"
             "disc=%d\r\nworld_pos=%d\r\nworld_x=%d\r\nworld_y=%d\r\nno_movie=%d\r\n"
-            "show_fps=%d\r\npad_index=%d\r\ndeadzone=%d\r\nstick_dpad=%d\r\n",
+            "show_fps=%d\r\nhot_reload=%d\r\npad_index=%d\r\ndeadzone=%d\r\nstick_dpad=%d\r\n",
             s.source.c_str(), s.data.c_str(), s.authentic, s.scale, s.wide, s.opengl,
             s.interpolation, s.lights, s.shader,
             s.overrides, s.models, s.scenario, s.field, s.battle, s.disc, s.world_pos,
-            s.world_x, s.world_y, s.no_movie, s.show_fps, s.pad_index, s.deadzone, s.stick_dpad) >= 0;
+            s.world_x, s.world_y, s.no_movie, s.show_fps, s.hot_reload, s.pad_index, s.deadzone, s.stick_dpad) >= 0;
         if (ok) ok = ff9_write_bindings(file, &s.bindings) != 0;
         ok = std::fclose(file) == 0 && ok;
     }

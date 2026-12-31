@@ -15,7 +15,7 @@ WCOMMON := $(filter-out -I$(GEN)/include -I$(DECOMP)/include -DFF9_BUILD_DIR=%,$
 WDECOMP := $(WDECOMP_SN) $(filter-out -I$(GEN)/include -DFF9_BUILD_DIR=%,$(DECOMP_CFLAGS)) -DFF9_BUILD_DIR='"$(WIN)"'
 WHDRS := $(wildcard port/include/*.h) $(SINGLE)/gen/include/ovl_39.h $(DECOMP_HDRS) mk/win32.mk
 WOBJ := $(addprefix $(WIN)/obj/,$(addsuffix .o,$(DECOMP_SRCS)))
-# The Win32 source glob includes mod_registry.c and the override loaders.
+# The Win32 source glob includes mod_registry.c, mod_watch.c and the override loaders.
 WPORT := $(patsubst port/%.c,$(WIN)/port/%.o,$(SINGLE_SRCS) $(wildcard port/win32/*.c))
 WNS := $(WOBJ:$(WIN)/obj/%=$(WIN)/nsobj/%)
 

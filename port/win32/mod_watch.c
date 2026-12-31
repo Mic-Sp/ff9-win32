@@ -1,0 +1,132 @@
+/* Poll the mod index on the decode worker and debounce before publishing it. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "gl_backend.h"
+#include "gl_model.h"
+#include "gl_present.h"
+#include "mod_registry.h"
+#include "mod_watch.h"
+#include "mod_worker.h"
+#include "psx_runtime.h"
+
+enum { POLL_MS = 750 };
+
+typedef struct {
+    ModJob base;
+    ModRegistryScan *scan;
+    uint32_t generation;
+} WatchJob;
+
+typedef struct {
+    int started;
+    int model_id;
+    int field_id;
+} ChangeBatch;
+
+static ModRegistryScan *previous;
+static WatchJob *pending;
+static uint32_t generation;
+static uint32_t last_poll;
+static int warned;
+
+void mod_watch_report(const char *path, int ok) {
+    if (ok) {
+        char toast[MOD_REGISTRY_PATH_SIZE + 16];
+        snprintf(toast, sizeof(toast), "Hot reloaded: %s", path);
+        gl_present_toast(toast);
+    } else {
+        port_log("hot reload: could not load %s\n", path);
+    }
+}
+
+static void apply_change(const char *path, void *ctx) {
+    ChangeBatch *batch = ctx;
+    if (!batch->started) {
+        gl_backend_prepare_mod_changes();
+        gl_model_update_override_paths();
+        batch->started = 1;
+    }
+
+    if (_strnicmp(path, "models/", 7) == 0) {
+        const char *name = path + 7;
+        char *end;
+        unsigned long id = strtoul(name, &end, 10);
+        if (end != name && id < 0xffff && (!_stricmp(end, ".glb") || !_stricmp(end, ".json")) &&
+            batch->model_id != (int)id) {
+            gl_model_reload_override((uint16_t)id, path);
+            batch->model_id = (int)id;
+        }
+    } else if (_strnicmp(path, "backgrounds/", 12) == 0) {
+        const char *file = strrchr(path, '/') + 1;
+        const char *extension = strrchr(file, '.');
+        if (_stricmp(file, "bg.json") && (!extension || _stricmp(extension, ".png")))
+            return;
+        const char *name = path + 12;
+        char *end;
+        unsigned long id = strtoul(name, &end, 10);
+        if (end != name && *end == '/' && id <= 0xffff && batch->field_id != (int)id) {
+            gl_backend_reload_background((int)id, path);
+            batch->field_id = (int)id;
+        }
+    } else if (_strnicmp(path, "textures/", 9) == 0) {
+        gl_backend_reload_texture(path);
+    }
+}
+
+static void watch_run(ModJob *base) {
+    WatchJob *job = (WatchJob *)base;
+    job->scan = mod_registry_scan_for_watch();
+}
+
+static void watch_discard(ModJob *base) {
+    WatchJob *job = (WatchJob *)base;
+    if (pending == job)
+        pending = NULL;
+    mod_registry_discard_scan(job->scan);
+    free(job);
+}
+
+static void watch_complete(ModJob *base) {
+    WatchJob *job = (WatchJob *)base;
+    if (job->generation == generation) {
+        if (!job->scan && !warned) {
+            port_log("hot reload: could not scan mods; check for an unreadable or invalid mod.json\n");
+            warned = 1;
+        } else if (job->scan) {
+            warned = 0;
+        }
+        if (mod_registry_scans_match(previous, job->scan)) {
+            ChangeBatch batch = {0, -1, -1};
+            if (mod_registry_publish_scan(job->scan, apply_change, &batch) && !batch.started)
+                mod_watch_report("mod registry", 1);
+            job->scan = NULL;
+        }
+        mod_registry_discard_scan(previous);
+        previous = job->scan;
+        job->scan = NULL;
+    }
+    watch_discard(base);
+}
+
+void mod_watch_tick(uint32_t now_ms) {
+    if (pending || now_ms - last_poll < POLL_MS)
+        return;
+    last_poll = now_ms;
+    WatchJob *job = calloc(1, sizeof(*job));
+    if (!job)
+        return;
+    job->base.run = watch_run;
+    job->base.complete = watch_complete;
+    job->base.discard = watch_discard;
+    job->generation = generation;
+    pending = job;
+    mod_worker_submit(&job->base, 0);
+}
+
+void mod_watch_reset(void) {
+    generation++;
+    mod_registry_discard_scan(previous);
+    previous = NULL;
+    warned = 0;
+}

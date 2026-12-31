@@ -11,6 +11,8 @@ void gl_model_init(void);
 void gl_model_start_prewarm(void);
 /* Called with the mod worker stopped. */
 void gl_model_refresh_mods(void);
+void gl_model_update_override_paths(void);
+void gl_model_reload_override(uint16_t model_id, const char *rel);
 void gl_model_shutdown(void);
 void gl_model_set_enabled(int on);
 int gl_model_enabled(void);

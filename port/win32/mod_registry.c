@@ -20,6 +20,8 @@ typedef struct {
 typedef struct {
     char path[MOD_REGISTRY_PATH_SIZE];
     int owner; /* index into Registry.mods, or mod_count for the flat fallback */
+    FILETIME mtime;
+    DWORD size_hi, size_lo;
 } OverrideFile;
 
 typedef struct {
@@ -27,7 +29,7 @@ typedef struct {
     int providers;
 } Conflict;
 
-typedef struct {
+typedef struct ModRegistryScan {
     ModFolder *mods;
     int mod_count;
     size_t mod_capacity;
@@ -116,7 +118,16 @@ static void apply_order(ModFolder *mod, const JVal *order) {
     }
 }
 
-static int scan_manifest(Registry *r, const char *folder, const JVal *order) {
+static int known_folder(const char *folder) {
+    int found = 0;
+    AcquireSRWLockShared(&registry_lock);
+    for (int i = 0; i < registry.mod_count && !found; i++)
+        found = _stricmp(registry.mods[i].folder, folder) == 0;
+    ReleaseSRWLockShared(&registry_lock);
+    return found;
+}
+
+static int scan_manifest(Registry *r, const char *folder, const JVal *order, int watching) {
     char path[MOD_REGISTRY_PATH_SIZE];
     int n = snprintf(path, sizeof(path), MOD_ROOT "/%s/mod.json", folder);
     if (n < 0 || (size_t)n >= sizeof(path))
@@ -129,9 +140,10 @@ static int scan_manifest(Registry *r, const char *folder, const JVal *order) {
     const char *id = j_str(j_get(root, "id"));
     ModFolder mod = {0};
     if (!id || !*id || strlen(id) >= sizeof(mod.info.id)) {
-        port_log("mod_registry: warning: ignoring %s (invalid or missing id)\n", path);
+        if (!watching)
+            port_log("mod_registry: warning: ignoring %s (invalid or missing id)\n", path);
         jval_free(root);
-        return 1;
+        return !watching || !known_folder(folder);
     }
     const char *name = j_str(j_get(root, "name"));
     const char *version = j_str(j_get(root, "version"));
@@ -153,11 +165,11 @@ static int scan_manifest(Registry *r, const char *folder, const JVal *order) {
     if (duplicate >= 0) {
         ModFolder *previous = &r->mods[duplicate];
         if (strcmp(mod.folder, previous->folder) < 0) {
-            port_log("mod_registry: warning: duplicate id %s, ignoring folder %s\n",
+            if (!watching) port_log("mod_registry: warning: duplicate id %s, ignoring folder %s\n",
                      mod.info.id, previous->folder);
             *previous = mod;
         } else {
-            port_log("mod_registry: warning: duplicate id %s, ignoring folder %s\n",
+            if (!watching) port_log("mod_registry: warning: duplicate id %s, ignoring folder %s\n",
                      mod.info.id, mod.folder);
         }
         return 1;
@@ -179,7 +191,7 @@ static int by_priority(const void *a, const void *b) {
     return _stricmp(left->info.id, right->info.id);
 }
 
-static int scan_mods(Registry *r, const JVal *order) {
+static int scan_mods(Registry *r, const JVal *order, int watching) {
     WIN32_FIND_DATAA item;
     HANDLE dir = FindFirstFileA(MOD_ROOT "/*", &item);
     if (dir == INVALID_HANDLE_VALUE) {
@@ -190,7 +202,7 @@ static int scan_mods(Registry *r, const JVal *order) {
     do {
         if ((item.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
             strcmp(item.cFileName, ".") && strcmp(item.cFileName, ".."))
-            ok = scan_manifest(r, item.cFileName, order);
+            ok = scan_manifest(r, item.cFileName, order, watching);
     } while (ok && FindNextFileA(dir, &item));
     ok = ok && GetLastError() == ERROR_NO_MORE_FILES;
     FindClose(dir);
@@ -206,7 +218,7 @@ static int full_path(const Registry *r, int owner, const char *rel, char *out, s
     return n >= 0 && (size_t)n < size;
 }
 
-static int index_file(Registry *r, int owner, const char *rel) {
+static int index_file(Registry *r, int owner, const char *rel, const WIN32_FIND_DATAA *item) {
     OverrideFile *files = grow_array(r->files, &r->file_capacity, r->file_count, sizeof(*files));
     if (!files)
         return 0;
@@ -214,6 +226,9 @@ static int index_file(Registry *r, int owner, const char *rel) {
     OverrideFile *file = &r->files[r->file_count++];
     strcpy(file->path, rel);
     file->owner = owner;
+    file->mtime = item->ftLastWriteTime;
+    file->size_hi = item->nFileSizeHigh;
+    file->size_lo = item->nFileSizeLow;
     return 1;
 }
 
@@ -242,7 +257,7 @@ static int index_directory(Registry *r, int owner, const char *rel, const char *
             if (recursive && !(item.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
                 ok = index_directory(r, owner, child, "*", 1);
         } else {
-            ok = index_file(r, owner, child);
+            ok = index_file(r, owner, child, &item);
         }
     } while (ok && FindNextFileA(dir, &item));
     ok = ok && GetLastError() == ERROR_NO_MORE_FILES;
@@ -358,12 +373,31 @@ static int save_order(const Registry *r, const JVal *previous) {
     return 0;
 }
 
+static Registry publish_registry(Registry next) {
+    AcquireSRWLockExclusive(&registry_lock);
+    Registry old = registry;
+    registry = next;
+    ReleaseSRWLockExclusive(&registry_lock);
+    return old;
+}
+
+static void log_conflicts(const Registry *r) {
+    for (int i = 0; i < r->conflict_count; i++) {
+        Conflict conflict = r->conflicts[i];
+        const OverrideFile *file = &r->files[conflict.first];
+        port_log("mod_registry: warning: %s provided by %d enabled mods, winner: %s\n",
+                 file->path, conflict.providers, r->mods[file->owner].info.id);
+        for (int j = 1; j < conflict.providers; j++)
+            port_log("mod_registry:   overridden mod: %s\n", r->mods[file[j].owner].info.id);
+    }
+}
+
 static int update_registry(int save, int idx, int direction) {
     Registry next = {0};
     JVal *order = read_json(ORDER_PATH);
     int ok;
     if (idx < 0) {
-        ok = scan_mods(&next, order);
+        ok = scan_mods(&next, order, 0);
     } else {
         int count = registry.mod_count;
         int adjacent = idx + direction;
@@ -403,19 +437,9 @@ static int update_registry(int save, int idx, int direction) {
         return 0;
     }
 
-    AcquireSRWLockExclusive(&registry_lock);
-    Registry old = registry;
-    registry = next;
-    ReleaseSRWLockExclusive(&registry_lock);
+    Registry old = publish_registry(next);
     registry_free(&old);
-    for (int i = 0; i < next.conflict_count; i++) {
-        Conflict conflict = next.conflicts[i];
-        const OverrideFile *file = &next.files[conflict.first];
-        port_log("mod_registry: warning: %s provided by %d enabled mods, winner: %s\n",
-                 file->path, conflict.providers, next.mods[file->owner].info.id);
-        for (int j = 1; j < conflict.providers; j++)
-            port_log("mod_registry:   overridden mod: %s\n", next.mods[file[j].owner].info.id);
-    }
+    log_conflicts(&next);
     return 1;
 }
 
@@ -544,4 +568,104 @@ ModRegistryInfo mod_registry_get_conflict_provider(int idx, int provider) {
     }
     ReleaseSRWLockShared(&registry_lock);
     return info;
+}
+
+
+/* Watch scans reuse the indexer's directory enumeration to collect stamps in
+ * bulk. They never save preferences and never publish from the worker thread. */
+ModRegistryScan *mod_registry_scan_for_watch(void) {
+    Registry *scan = calloc(1, sizeof(*scan));
+    if (!scan)
+        return NULL;
+    JVal *order = read_json(ORDER_PATH);
+    int ok = scan_mods(scan, order, 1) && index_overrides(scan);
+    jval_free(order);
+    if (!ok) {
+        mod_registry_discard_scan(scan);
+        return NULL;
+    }
+    return scan;
+}
+
+void mod_registry_discard_scan(ModRegistryScan *scan) {
+    if (scan) {
+        registry_free(scan);
+        free(scan);
+    }
+}
+
+static int watch_asset(const char *path) {
+    return _strnicmp(path, "models/", 7) == 0 ||
+           _strnicmp(path, "backgrounds/", 12) == 0 ||
+           _strnicmp(path, "textures/", 9) == 0;
+}
+
+static int same_stamp(const OverrideFile *a, const OverrideFile *b) {
+    return a->size_hi == b->size_hi && a->size_lo == b->size_lo &&
+           CompareFileTime(&a->mtime, &b->mtime) == 0;
+}
+
+static int scans_match(const Registry *a, const Registry *b, int compare_stamps) {
+    if (!a || !b || a->mod_count != b->mod_count || a->file_count != b->file_count)
+        return 0;
+    for (int i = 0; i < a->mod_count; i++) {
+        if (memcmp(&a->mods[i].info, &b->mods[i].info, sizeof(ModRegistryInfo)) ||
+            strcmp(a->mods[i].folder, b->mods[i].folder))
+            return 0;
+    }
+    for (size_t i = 0; i < a->file_count; i++) {
+        const OverrideFile *left = &a->files[i], *right = &b->files[i];
+        if (left->owner != right->owner || strcmp(left->path, right->path))
+            return 0;
+        if (compare_stamps && watch_asset(left->path) &&
+            (!i || _stricmp(a->files[i - 1].path, left->path)) && !same_stamp(left, right))
+            return 0;
+    }
+    return 1;
+}
+
+int mod_registry_scans_match(const ModRegistryScan *a, const ModRegistryScan *b) {
+    return scans_match(a, b, 1);
+}
+
+static const char *owner_folder(const Registry *r, int owner) {
+    return owner == r->mod_count ? "" : r->mods[owner].folder;
+}
+
+static size_t next_winner(const Registry *r, size_t i) {
+    const char *path = r->files[i++].path;
+    while (i < r->file_count && !_stricmp(path, r->files[i].path))
+        i++;
+    return i;
+}
+
+int mod_registry_publish_scan(ModRegistryScan *scan, void (*changed)(const char *path, void *ctx),
+                              void *ctx) {
+    if (mod_registry_scans_match(&registry, scan)) {
+        mod_registry_discard_scan(scan);
+        return 0;
+    }
+
+    const int layout_changed = !scans_match(&registry, scan, 0);
+    Registry old = publish_registry(*scan);
+    free(scan);
+    if (layout_changed)
+        log_conflicts(&registry);
+    size_t a = 0, b = 0;
+    while (a < old.file_count || b < registry.file_count) {
+        const OverrideFile *left = a < old.file_count ? &old.files[a] : NULL;
+        const OverrideFile *right = b < registry.file_count ? &registry.files[b] : NULL;
+        const int cmp = !left ? 1 : !right ? -1 : _stricmp(left->path, right->path);
+        const char *path = cmp < 0 ? left->path : right->path;
+        if (watch_asset(path) &&
+            (cmp || !same_stamp(left, right) || strcmp(left->path, right->path) ||
+             strcmp(owner_folder(&old, left->owner), owner_folder(&registry, right->owner))))
+            changed(path, ctx);
+        if (cmp <= 0)
+            a = next_winner(&old, a);
+        if (cmp >= 0)
+            b = next_winner(&registry, b);
+    }
+    registry_free(&old);
+    return 1;
 }

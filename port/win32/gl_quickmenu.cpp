@@ -103,7 +103,10 @@ void mod_conflicts(int count, int provider_limit) {
     }
 }
 
-void mods_tab(GlQuickMenuCommand &change) {
+void mods_tab(bool hot_reload, GlQuickMenuCommand &change) {
+    if (ImGui::Checkbox("Hot Reload", &hot_reload))
+        change = {GL_QUICKMENU_MOD_WATCH, hot_reload};
+    ImGui::SetItemTooltip("Watch model, background, and texture overrides for changes.");
     if (ImGui::Button("Reload Mods"))
         change = {GL_QUICKMENU_MOD_RELOAD, 0};
 
@@ -565,7 +568,7 @@ GlQuickMenuCommand gl_quickmenu_draw(const GlQuickMenuState *state, const FF9Bin
                 ImGui::EndTabItem();
             }
             if (ImGui::BeginTabItem("Mods")) {
-                mods_tab(change);
+                mods_tab(state->hot_reload != 0, change);
                 ImGui::EndTabItem();
             }
             ImGui::EndTabBar();

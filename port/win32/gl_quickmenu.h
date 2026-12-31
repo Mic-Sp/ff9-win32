@@ -22,6 +22,7 @@ typedef struct {
 typedef struct {
     int graphics[FF9_HOTKEY_COUNT];
     int dumping_textures;
+    int hot_reload;
     double queued_audio_ms;
     unsigned underruns, queue_resets;
     int pinned;
@@ -35,7 +36,8 @@ enum {
     GL_QUICKMENU_MOD_RELOAD,
     GL_QUICKMENU_MOD_TOGGLE,
     GL_QUICKMENU_MOD_UP,
-    GL_QUICKMENU_MOD_DOWN
+    GL_QUICKMENU_MOD_DOWN,
+    GL_QUICKMENU_MOD_WATCH
 };
 
 typedef struct {

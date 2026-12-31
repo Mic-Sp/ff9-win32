@@ -62,6 +62,9 @@ void gl_backend_draw_scene_debug(int dx, int dy, int dw, int dh);
  * ahead of its first rendered frame, and pump completed worker jobs on the GL thread. */
 /* Apply a newly published mod registry on the GL thread after presentation. */
 void gl_backend_refresh_mods(void);
+void gl_backend_prepare_mod_changes(void);
+void gl_backend_reload_background(int field_id, const char *rel);
+void gl_backend_reload_texture(const char *rel);
 void gl_backend_prewarm_field(int field_id);
 void gl_backend_pump_async(int max_jobs);
 

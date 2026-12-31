@@ -17,6 +17,7 @@
 #include "mod_json.h"
 #include "mod_registry.h"
 #include "mod_worker.h"
+#include "mod_watch.h"
 #include "psx_runtime.h"
 
 enum {
@@ -101,6 +102,7 @@ typedef struct {
 typedef struct {
     uint16_t model_id;
     int8_t state; /* 0 = empty, 1 = loaded, 2 = loading (worker), -1 = miss/error */
+    ModJob *pending;
     GLuint vao;
     GLuint vbo;
     GLuint ebo;
@@ -1829,7 +1831,7 @@ static void parse_animations(const GlbBuild *b, const JVal *anims_arr, uint32_t 
 
 /* ---- Optional ./mods/models/<id>.json sidecar -------------------------- */
 
-static void load_model_sidecar(uint16_t model_id, GlModelSlot *slot) {
+static int load_model_sidecar(uint16_t model_id, GlModelSlot *slot) {
     slot->has_sidecar = 0;
     slot->anim_mode = GL_ANIM_MODE_GLTF;
     slot->anim_speed = 1.0f;
@@ -1846,33 +1848,37 @@ static void load_model_sidecar(uint16_t model_id, GlModelSlot *slot) {
     char rel[48], jpath[MOD_REGISTRY_PATH_SIZE];
     snprintf(rel, sizeof(rel), "models/%u.json", (unsigned)model_id);
     if (!mod_registry_resolve(rel, jpath, sizeof(jpath)))
-        return;
+        return 1;
 
     FILE *fp = fopen(jpath, "rb");
-    if (!fp) return;
-    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return; }
+    if (!fp) return 0;
+    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return 0; }
     const long fsize_l = ftell(fp);
     if (fsize_l <= 0 || fsize_l > 1024 * 1024 || fseek(fp, 0, SEEK_SET) != 0) {
         fclose(fp);
-        return;
+        return 0;
     }
     const size_t fsize = (size_t)fsize_l;
     char *buf = (char *)malloc(fsize + 1u);
-    if (!buf) { fclose(fp); return; }
+    if (!buf) { fclose(fp); return 0; }
     if (fread(buf, 1, fsize, fp) != fsize) {
         free(buf);
         fclose(fp);
-        return;
+        return 0;
     }
     fclose(fp);
     buf[fsize] = '\0';
 
     JParser jp = { buf, buf + fsize, 0 };
+    if (fsize >= 3 && !memcmp(buf, "\xef\xbb\xbf", 3))
+        jp.p += 3;
     JVal *root = j_parse_value(&jp);
+    j_skip_ws(&jp);
+    const int valid = root && root->type == J_OBJ && jp.p == jp.end;
     free(buf);
-    if (!root || root->type != J_OBJ) {
+    if (!valid) {
         jval_free(root);
-        return;
+        return 0;
     }
 
     const float scale = (float)j_num(j_get(root, "scale"), 1.0);
@@ -1971,6 +1977,7 @@ static void load_model_sidecar(uint16_t model_id, GlModelSlot *slot) {
 
     slot->has_sidecar = 1;
     jval_free(root);
+    return 1;
 }
 
 static uint32_t read_u32_le(const uint8_t *p) {
@@ -2273,7 +2280,6 @@ static int upload_glb_cpu(uint16_t model_id, const char *path, GlbCpuModel *cpu,
     slot->cur_time = 0.0f;
     slot->last_tick_ms = SDL_GetTicks();
 
-    load_model_sidecar(model_id, slot);
     loaded_count++;
 
     uint32_t nmap_cnt = 0, emap_cnt = 0;
@@ -2498,13 +2504,13 @@ void gl_model_init(void) {
     port_log("gl_model: ready (models_dir=%s)\n", models_dir_exists ? "enabled" : "none");
 }
 
-static uint32_t model_cache_gen = 1;
+static void release_model_slot(GlModelSlot *s);
 
 typedef struct {
     ModJob base;
     uint16_t model_id;
-    uint32_t gen;
-    char path[260];
+    char path[MOD_REGISTRY_PATH_SIZE];
+    char changed[MOD_REGISTRY_PATH_SIZE];
     GlbCpuModel *cpu;
 } ModelLoadJob;
 
@@ -2521,43 +2527,87 @@ static void model_job_discard(ModJob *base) {
 
 static void model_job_complete(ModJob *base) {
     ModelLoadJob *j = (ModelLoadJob *)base;
-    if (j->gen != model_cache_gen || !gl_ready) {
-        glb_cpu_model_free(j->cpu);
-        free(j);
-        return;
-    }
     GlModelSlot *s = find_slot(j->model_id);
-    if (!s) s = alloc_slot(j->model_id);
-    if (!s || s->state == 1) {
-        glb_cpu_model_free(j->cpu);
-        free(j);
+    if (!gl_ready || !s || s->pending != base) {
+        model_job_discard(base);
         return;
     }
-    if (!j->cpu || !upload_glb_cpu(j->model_id, j->path, j->cpu, s)) {
+    s->pending = NULL;
+    GlModelSlot next = {0};
+    if (j->cpu) {
+        next.anims = j->cpu->anims;
+        next.anim_count = j->cpu->anim_count;
+        const int sidecar_ok = load_model_sidecar(j->model_id, &next);
+        if (sidecar_ok || !j->changed[0]) {
+            release_model_slot(s);
+            upload_glb_cpu(j->model_id, j->path, j->cpu, &next);
+            *s = next;
+            j->cpu = NULL;
+        }
+    }
+    if (j->changed[0])
+        mod_watch_report(j->changed, next.state == 1);
+    if (s->state != 1) {
         port_log("gl_model: failed to load %s\n", j->path);
         s->state = -1;
     }
-    free(j);
+    model_job_discard(base);
 }
 
-static void model_submit_async(uint16_t model_id, const char *path, int urgent) {
-    GlModelSlot *s = find_slot(model_id);
-    if (s) return;
-    s = alloc_slot(model_id);
-    if (!s) return;
+static void model_queue_load(GlModelSlot *s, const char *path, int urgent, const char *changed) {
     ModelLoadJob *j = (ModelLoadJob *)calloc(1, sizeof(ModelLoadJob));
     if (!j) {
-        s->state = -1;
+        if (!s->state)
+            s->state = -1;
         return;
     }
     j->base.run = model_job_run;
     j->base.complete = model_job_complete;
     j->base.discard = model_job_discard;
-    j->model_id = model_id;
-    j->gen = model_cache_gen;
-    snprintf(j->path, sizeof(j->path), "%s", path);
-    s->state = 2; /* loading on worker; gl_model_has() returns 0 (vanilla fallback) until complete */
+    j->model_id = s->model_id;
+    strcpy(j->path, path);
+    if (changed)
+        strcpy(j->changed, changed);
+    s->pending = &j->base;
+    if (s->state != 1)
+        s->state = 2;
     mod_worker_submit(&j->base, urgent);
+}
+
+static void model_submit_async(uint16_t model_id, const char *path, int urgent) {
+    if (find_slot(model_id)) return;
+    GlModelSlot *s = alloc_slot(model_id);
+    if (s)
+        model_queue_load(s, path, urgent, NULL);
+}
+
+void gl_model_reload_override(uint16_t model_id, const char *changed) {
+    GlModelSlot *s = find_slot(model_id);
+    if (!gl_ready || !s)
+        return;
+    const char *extension = strrchr(changed, '.');
+    if (s->state == 1 && !s->pending && extension && !_stricmp(extension, ".json")) {
+        /* Keep the live rig and playback state when only its settings change. */
+        GlModelSlot updated = *s;
+        const int ok = load_model_sidecar(model_id, &updated);
+        if (ok) {
+            free(s->anim_map);
+            *s = updated;
+        }
+        mod_watch_report(changed, ok);
+        return;
+    }
+    char rel[48], path[MOD_REGISTRY_PATH_SIZE];
+    snprintf(rel, sizeof(rel), "models/%u.glb", (unsigned)model_id);
+    if (!mod_registry_resolve(rel, path, sizeof(path)) &&
+        (!extension || _stricmp(extension, ".glb") || !mod_registry_resolve(changed, path, sizeof(path)))) {
+        const int was_loaded = s->state == 1;
+        release_model_slot(s);
+        if (was_loaded)
+            mod_watch_report(changed, 1);
+        return;
+    }
+    model_queue_load(s, path, 1, changed);
 }
 
 void gl_model_start_prewarm(void) {
@@ -2582,50 +2632,56 @@ void gl_model_start_prewarm(void) {
     }
 }
 
-static void clear_model_cache(void) {
-    model_cache_gen++;
-    for (int i = 0; i < MODEL_CACHE_SLOTS; i++) {
-        GlModelSlot *s = &cache[i];
-        if (s->state == 1) {
-            if (s->owned_tex) {
-                for (uint32_t t = 0; t < s->owned_tex_count; t++) {
-                    if (s->owned_tex[t] && p_glDeleteTextures)
-                        p_glDeleteTextures(1, &s->owned_tex[t]);
-                }
-                free(s->owned_tex);
+static void release_model_slot(GlModelSlot *s) {
+    if (s->state == 1) {
+        loaded_count--;
+        if (s->owned_tex) {
+            for (uint32_t t = 0; t < s->owned_tex_count; t++) {
+                if (s->owned_tex[t] && p_glDeleteTextures)
+                    p_glDeleteTextures(1, &s->owned_tex[t]);
             }
-            free(s->prims);
-            free(s->nodes);
-            free(s->node_order);
-            free(s->skins);
-            free_anim_clips(s->anims, s->anim_count);
-            free(s->eval_t);
-            free(s->eval_r);
-            free(s->eval_s);
-            free(s->eval_anim_mask);
-            free(s->eval_local);
-            free(s->eval_global);
-            free(s->anim_map);
-            if (s->ebo && p_glDeleteBuffers) p_glDeleteBuffers(1, &s->ebo);
-            if (s->vbo && p_glDeleteBuffers) p_glDeleteBuffers(1, &s->vbo);
-            if (s->vao && p_glDeleteVertexArrays) p_glDeleteVertexArrays(1, &s->vao);
+            free(s->owned_tex);
         }
+        free(s->prims);
+        free(s->nodes);
+        free(s->node_order);
+        free(s->skins);
+        free_anim_clips(s->anims, s->anim_count);
+        free(s->eval_t);
+        free(s->eval_r);
+        free(s->eval_s);
+        free(s->eval_anim_mask);
+        free(s->eval_local);
+        free(s->eval_global);
+        free(s->anim_map);
+        if (s->ebo && p_glDeleteBuffers) p_glDeleteBuffers(1, &s->ebo);
+        if (s->vbo && p_glDeleteBuffers) p_glDeleteBuffers(1, &s->vbo);
+        if (s->vao && p_glDeleteVertexArrays) p_glDeleteVertexArrays(1, &s->vao);
     }
-    memset(cache, 0, sizeof(cache));
+    memset(s, 0, sizeof(*s));
+}
+
+static void clear_model_cache(void) {
+    for (int i = 0; i < MODEL_CACHE_SLOTS; i++)
+        release_model_slot(&cache[i]);
     memset(pose_cache, 0, sizeof(pose_cache));
     memset(&frame_clock, 0, sizeof(frame_clock));
     pose_lru_clock = 0;
     loaded_count = 0;
 }
 
-void gl_model_refresh_mods(void) {
-    clear_model_cache();
+void gl_model_update_override_paths(void) {
     size_t cursor = 0;
     char rel[MOD_REGISTRY_PATH_SIZE];
     models_dir_exists = mod_registry_next_path("models/", &cursor, rel);
     /* Initialize image decoding on the main thread before queuing GLB jobs. */
     if (gl_ready && models_dir_exists)
         ensure_img_api();
+}
+
+void gl_model_refresh_mods(void) {
+    clear_model_cache();
+    gl_model_update_override_paths();
 }
 
 void gl_model_shutdown(void) {

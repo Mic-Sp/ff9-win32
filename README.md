@@ -179,6 +179,11 @@ The game saves preferences by ID in `./mods/mods_order.json`. Use **Reload Mods*
 after installing or editing files, including newly dumped backgrounds. Disc patches
 apply to subsequent sector reads.
 
+Enable **Hot Reload** in the in-game Mods tab to watch model, background, and
+texture overrides. It defaults to off and saves to `[launcher]` as `hot_reload`
+in `ff9_config.ini`. Live reload waits for two matching file scans. Use
+**Reload Mods** to apply disc patch changes.
+
 ### Custom 3D Models (`.glb`)
 Place glTF 2.0 binary models in `./mods/models/<model_id>.glb` with an optional `./mods/models/<model_id>.json` sidecar.
 

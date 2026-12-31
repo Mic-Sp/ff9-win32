@@ -34,6 +34,14 @@ int mod_registry_get_conflict_count(void);
 int mod_registry_get_conflict(int idx, ModRegistryConflict *out);
 ModRegistryInfo mod_registry_get_conflict_provider(int idx, int provider);
 
+/* Worker-built snapshots for the watcher. Publishing consumes the snapshot and
+ * reports changed winning paths on the game thread, after the index is visible. */
+typedef struct ModRegistryScan ModRegistryScan;
+ModRegistryScan *mod_registry_scan_for_watch(void);
+void mod_registry_discard_scan(ModRegistryScan *scan);
+int mod_registry_scans_match(const ModRegistryScan *a, const ModRegistryScan *b);
+int mod_registry_publish_scan(ModRegistryScan *scan, void (*changed)(const char *path, void *ctx), void *ctx);
+
 /* Walk winning paths under a prefix, for renderer prewarming. Start cursor at 0.
  * Used on the game thread so the index stays stable for the duration of the walk. */
 int mod_registry_next_path(const char *prefix, size_t *cursor, char out[MOD_REGISTRY_PATH_SIZE]);
