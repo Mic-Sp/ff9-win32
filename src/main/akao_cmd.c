@@ -1,4 +1,7 @@
 #include "ff9.h"
+#ifdef _WIN32
+#include "audio_replacement.h"
+#endif
 
 void akao_resetChannel(AkaoChannel *chan, u8 *pc) {
     chan->expression = 0x6E00;
@@ -60,6 +63,9 @@ void akao_startSeq(s32 addr, s32 channelMask) {
     u32 x;
     u8 *tbl;
 
+#ifdef _WIN32
+    audio_replacement_music_start(((AkaoSeqHeader *)addr)->id);
+#endif
     g_akaoSeq->data = (u8 *)addr;
     active = ((AkaoSeqHeader *)addr)->channelMask;
     seq = (AkaoSeqHeader *)addr;
@@ -170,6 +176,9 @@ void akao_startSeq(s32 addr, s32 channelMask) {
 void akao_stopSeq(AkaoSeq *seq, AkaoChannel *chan, s32 id) {
     u32 i;
     if (seq->activeMask != 0 && (id == 0 || id == seq->musicId)) {
+#ifdef _WIN32
+        audio_replacement_music_end(seq == g_akaoSubSeq);
+#endif
         seq->keyOffMask = -1;
         for (i = AKAO_NUM_CHANNELS; i != 0; i--) {
             chan->noteTicks = 3;
@@ -390,6 +399,9 @@ void akao_startSe(VoiceParams *params, u8 *track0, u8 *track1, s32 flag) {
             }
         }
     } while (left == 0);
+#ifdef _WIN32
+    audio_replacement_se_start((u32)params->handle, bit | (track0 && track1 ? bit << 1 : 0), flag);
+#endif
     if (track0 != NULL) {
         akao_startSeChannel(chan, params, bit, track0);
         akao_releaseVoice(g_akaoChannels, chan->voice);
@@ -471,6 +483,9 @@ void akao_resumeSeq(s32 addr, s32 restore) {
     u32 bit;
     u32 active;
 
+#ifdef _WIN32
+    audio_replacement_music_resume(restore);
+#endif
     if (restore == 0) {
         akao_copy(&g_akaoSavedSeq, g_akaoSeq, sizeof(AkaoSeq));
         akao_copy(g_akaoSavedChannels, g_akaoChannels, AKAO_NUM_CHANNELS * sizeof(AkaoChannel));
@@ -575,6 +590,9 @@ void akao_cmdSaveMusic(void) {
     AkaoChannel *chan;
 
     if (g_akaoSeq->activeMask != 0) {
+#ifdef _WIN32
+        audio_replacement_music_save();
+#endif
         akao_copy(g_akaoSeq, &g_akaoSavedSeq, sizeof(AkaoSeq));
         akao_copy(g_akaoChannels, g_akaoSavedChannels, AKAO_NUM_CHANNELS * sizeof(AkaoChannel));
         for (i = 0, chan = g_akaoSavedChannels; i < AKAO_NUM_CHANNELS; i++, chan++) {
@@ -588,6 +606,9 @@ void akao_cmdPushMusic(AkaoArgs *args) {
     if (g_akaoSeq->activeMask != 0 && (g_akaoSubSeq == NULL || g_akaoSubSeq->musicId == 0)) {
         g_akaoSubSeq = &g_akaoSavedSeq;
         g_akaoSubChannels = g_akaoSavedChannels;
+#ifdef _WIN32
+        audio_replacement_music_push();
+#endif
         akao_copy(g_akaoSeq, &g_akaoSavedSeq, sizeof(AkaoSeq));
         akao_copy(g_akaoChannels, g_akaoSubChannels, AKAO_NUM_CHANNELS * sizeof(AkaoChannel));
     }
@@ -610,6 +631,9 @@ void akao_cmdCrossfadeMusic(AkaoArgs *args) {
         if (g_akaoSeq->activeMask != 0 && (g_akaoSubSeq == NULL || g_akaoSubSeq->musicId == 0)) {
             g_akaoSubSeq = &g_akaoSavedSeq;
             g_akaoSubChannels = g_akaoSavedChannels;
+#ifdef _WIN32
+            audio_replacement_music_push();
+#endif
             akao_copy(g_akaoSeq, &g_akaoSavedSeq, sizeof(AkaoSeq));
             akao_copy(g_akaoChannels, g_akaoSubChannels, AKAO_NUM_CHANNELS * sizeof(AkaoChannel));
         }

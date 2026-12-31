@@ -232,9 +232,16 @@ static int index_file(Registry *r, int owner, const char *rel, const WIN32_FIND_
     return 1;
 }
 
-/* Only background packs have nested asset paths. The model and texture scans
- * are shallow, so dumps do not become part of the override index. */
-static int index_directory(Registry *r, int owner, const char *rel, const char *pattern, int recursive) {
+/* The model and texture scans stay shallow so dumps stay out of the index. */
+static int is_audio_asset(const char *path) {
+    const size_t n = strlen(path);
+    return (n >= 4 && !_stricmp(path + n - 4, ".ogg"))
+        || (n >= 10 && !_stricmp(path + n - 10, ".loop.json"));
+}
+
+enum IndexDepth { INDEX_SHALLOW, INDEX_RECURSIVE, INDEX_AUDIO };
+
+static int index_directory(Registry *r, int owner, const char *rel, const char *pattern, enum IndexDepth recursive) {
     char search[MOD_REGISTRY_PATH_SIZE], spec[MOD_REGISTRY_PATH_SIZE];
     int n = snprintf(spec, sizeof(spec), "%s/%s", rel, pattern);
     if (n < 0 || (size_t)n >= sizeof(spec) || !full_path(r, owner, spec, search, sizeof(search)))
@@ -255,8 +262,8 @@ static int index_directory(Registry *r, int owner, const char *rel, const char *
             continue;
         if (item.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
             if (recursive && !(item.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
-                ok = index_directory(r, owner, child, "*", 1);
-        } else {
+                ok = index_directory(r, owner, child, "*", recursive);
+        } else if (recursive != INDEX_AUDIO || is_audio_asset(child)) {
             ok = index_file(r, owner, child, &item);
         }
     } while (ok && FindNextFileA(dir, &item));
@@ -279,15 +286,17 @@ static int index_overrides(Registry *r) {
     for (int i = 0; i <= r->mod_count; i++) {
         if (i < r->mod_count && !r->mods[i].info.enabled)
             continue;
-        if (!index_directory(r, i, "models", "*.glb", 0) ||
-            !index_directory(r, i, "models", "*.json", 0) ||
-            !index_directory(r, i, "textures", "*.png", 0) ||
-            !index_directory(r, i, "backgrounds", "*", 1))
+        if (!index_directory(r, i, "models", "*.glb", INDEX_SHALLOW) ||
+            !index_directory(r, i, "models", "*.json", INDEX_SHALLOW) ||
+            !index_directory(r, i, "textures", "*.png", INDEX_SHALLOW) ||
+            !index_directory(r, i, "backgrounds", "*", INDEX_RECURSIVE) ||
+            !index_directory(r, i, "audio", "*", INDEX_AUDIO) ||
+            !index_directory(r, i, "sounds", "*", INDEX_AUDIO))
             return 0;
         for (int disc = 1; disc <= 4; disc++) {
             char rel[16];
             snprintf(rel, sizeof(rel), "disc%d", disc);
-            if (!index_directory(r, i, rel, "patch.bin", 0))
+            if (!index_directory(r, i, rel, "patch.bin", INDEX_SHALLOW))
                 return 0;
         }
     }
@@ -594,10 +603,14 @@ void mod_registry_discard_scan(ModRegistryScan *scan) {
     }
 }
 
+static int watch_audio(const char *path) {
+    return _strnicmp(path, "audio/", 6) == 0 || _strnicmp(path, "sounds/", 7) == 0;
+}
+
 static int watch_asset(const char *path) {
     return _strnicmp(path, "models/", 7) == 0 ||
            _strnicmp(path, "backgrounds/", 12) == 0 ||
-           _strnicmp(path, "textures/", 9) == 0;
+           _strnicmp(path, "textures/", 9) == 0 || watch_audio(path);
 }
 
 static int same_stamp(const OverrideFile *a, const OverrideFile *b) {
@@ -618,7 +631,8 @@ static int scans_match(const Registry *a, const Registry *b, int compare_stamps)
         if (left->owner != right->owner || strcmp(left->path, right->path))
             return 0;
         if (compare_stamps && watch_asset(left->path) &&
-            (!i || _stricmp(a->files[i - 1].path, left->path)) && !same_stamp(left, right))
+            (watch_audio(left->path) || !i || _stricmp(a->files[i - 1].path, left->path)) &&
+            !same_stamp(left, right))
             return 0;
     }
     return 1;
@@ -637,6 +651,21 @@ static size_t next_winner(const Registry *r, size_t i) {
     while (i < r->file_count && !_stricmp(path, r->files[i].path))
         i++;
     return i;
+}
+
+/* An OGG and its sidecar come from one provider. A sidecar shadowed by a
+ * standalone sidecar in another mod can still be the one in active use. */
+static int audio_providers_changed(const Registry *old, size_t a, size_t b) {
+    const size_t end_a = next_winner(old, a), end_b = next_winner(&registry, b);
+    if (end_a - a != end_b - b)
+        return 1;
+    for (; a < end_a; ++a, ++b) {
+        const OverrideFile *left = &old->files[a], *right = &registry.files[b];
+        if (!same_stamp(left, right) || strcmp(left->path, right->path) ||
+            strcmp(owner_folder(old, left->owner), owner_folder(&registry, right->owner)))
+            return 1;
+    }
+    return 0;
 }
 
 int mod_registry_publish_scan(ModRegistryScan *scan, void (*changed)(const char *path, void *ctx),
@@ -659,7 +688,8 @@ int mod_registry_publish_scan(ModRegistryScan *scan, void (*changed)(const char 
         const char *path = cmp < 0 ? left->path : right->path;
         if (watch_asset(path) &&
             (cmp || !same_stamp(left, right) || strcmp(left->path, right->path) ||
-             strcmp(owner_folder(&old, left->owner), owner_folder(&registry, right->owner))))
+             strcmp(owner_folder(&old, left->owner), owner_folder(&registry, right->owner)) ||
+             (watch_audio(path) && audio_providers_changed(&old, a, b))))
             changed(path, ctx);
         if (cmp <= 0)
             a = next_winner(&old, a);

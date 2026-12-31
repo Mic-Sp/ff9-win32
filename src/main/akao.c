@@ -1,4 +1,7 @@
 #include "ff9.h"
+#ifdef _WIN32
+#include "audio_replacement.h"
+#endif
 
 void akao_applyCdVolume(void) {
     s32 vol = g_akaoCdVolumeHi;
@@ -316,8 +319,14 @@ s32 akao_tick(void) {
         }
         if (g_akaoSubSeq != NULL) {
             if (g_akaoSubSeq->activeMask == 0) {
+#ifdef _WIN32
+                audio_replacement_music_end(1);
+#endif
                 g_akaoSubSeq = NULL;
             } else if ((g_akaoSeq->activeMask | g_akaoSeq->pausedMask) == 0) {
+#ifdef _WIN32
+                audio_replacement_music_resume(0);
+#endif
                 akao_copy(g_akaoSubSeq, g_akaoSeq, sizeof(AkaoSeq));
                 akao_copy(g_akaoSubChannels, g_akaoChannels, AKAO_NUM_CHANNELS * sizeof(AkaoChannel));
                 sub = g_akaoSubSeq;

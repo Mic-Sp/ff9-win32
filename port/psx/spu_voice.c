@@ -1,5 +1,8 @@
 #include "psx_spu_voice.h"
 #include "spu_hot.h"
+#ifdef _WIN32
+#include "audio_replacement.h"
+#endif
 #include "spu_inline.h"
 #include "psx_spu_gauss.h"
 #include "profile.h"
@@ -76,6 +79,9 @@ SPU_HOT void psx_spu_mix_voices(PsxSpuVoice voices[PSX_SPU_VOICES], const uint8_
             int32_t value = (sample * voice->volume[channel].level) >> 15;
 #ifdef PORT_SPU_SOLO /* (debug: only these voices heard) */
             if (!(PORT_SPU_SOLO & bit)) value = 0;
+#endif
+#ifdef _WIN32
+            if (audio_replacement_muted_voices & bit) value = 0;
 #endif
             mix->dry[channel] += value;
             if (reverb_mask & bit) mix->reverb_send[channel] += value;
@@ -413,6 +419,9 @@ SPU_HOT void psx_spu_mix_voices_block(PsxSpuVoice voices[PSX_SPU_VOICES], const 
                                       uint32_t reverb_mask, int fetch_off_voices, PsxSpuVoiceBlock *out) {
     static int32_t previous_buffer[2][PSX_SPU_BLOCK_SPAN]; /* static: the DS stack is the small DTCM */
     int32_t *previous = previous_buffer[0], *current = previous_buffer[1];
+#ifdef _WIN32
+    int32_t discarded[PSX_SPU_BLOCK_SPAN][2] = {{0}};
+#endif
     if (!gauss4_ready) gauss4_init();
     memset(out, 0, sizeof *out);
     modulation_mask &= ~1u; /* voice 0 is never modulated, so nothing reads a buffer before voice 0's */
@@ -425,7 +434,14 @@ SPU_HOT void psx_spu_mix_voices_block(PsxSpuVoice voices[PSX_SPU_VOICES], const 
             if (keep) memset(current, 0, n * sizeof *current);
         } else {
             const int noisy = !!(noise_mask & bit), modulated = !!(modulation_mask & bit);
-            const int reverb = !!(reverb_mask & bit);
+            int reverb = !!(reverb_mask & bit);
+            int32_t (*dry)[2] = out->dry;
+#ifdef _WIN32
+            if (audio_replacement_muted_voices & bit) {
+                dry = discarded;
+                reverb = 0;
+            }
+#endif
             int32_t sample = 0;
             for (unsigned s = 0; s < n; ++s) {
                 if (voice->adsr.phase == PSX_SPU_ADSR_OFF && !fetch_off_voices) {
@@ -435,7 +451,7 @@ SPU_HOT void psx_spu_mix_voices_block(PsxSpuVoice voices[PSX_SPU_VOICES], const 
                 }
                 if (!noisy && modulated && psx_spu_ticks == 2 && !voice->volume[0].active && !voice->volume[1].active) {
                     unsigned profile_steady = voice_profile_begin();
-                    unsigned next = fast_span2_modulated(voice, s, n, ram, out->dry, reverb ? out->reverb_send : NULL,
+                    unsigned next = fast_span2_modulated(voice, s, n, ram, dry, reverb ? out->reverb_send : NULL,
                                                          keep ? current : NULL, (i == 1 || i == 3) ? out->capture : NULL,
                                                          i >> 1, fetch_off_voices, bit, &out->ended, &sample, previous);
                     voice_profile_end(PORT_PROFILE_SPU_STEADY, profile_steady);
@@ -444,7 +460,7 @@ SPU_HOT void psx_spu_mix_voices_block(PsxSpuVoice voices[PSX_SPU_VOICES], const 
                 }
                 if (!noisy && !modulated && !voice->volume[0].active && !voice->volume[1].active) {
                     unsigned profile_steady = voice_profile_begin();
-                    unsigned next = (psx_spu_ticks == 2 ? fast_span2 : fast_span)(voice, s, n, ram, out->dry, reverb ? out->reverb_send : NULL,
+                    unsigned next = (psx_spu_ticks == 2 ? fast_span2 : fast_span)(voice, s, n, ram, dry, reverb ? out->reverb_send : NULL,
                                               keep ? current : NULL, (i == 1 || i == 3) ? out->capture : NULL,
                                               i >> 1, fetch_off_voices, bit, &out->ended, &sample);
                     voice_profile_end(PORT_PROFILE_SPU_STEADY, profile_steady);
@@ -468,7 +484,7 @@ SPU_HOT void psx_spu_mix_voices_block(PsxSpuVoice voices[PSX_SPU_VOICES], const 
                 current[s] = sample;
                 for (unsigned channel = 0; channel < 2; ++channel) {
                     int32_t value = (sample * voice->volume[channel].level) >> 15;
-                    out->dry[s][channel] += value;
+                    dry[s][channel] += value;
                     if (reverb) out->reverb_send[s][channel] += value;
                 }
                 for (unsigned t = 0; t < psx_spu_ticks; ++t) { /* (each tick's steps, the sample mixed once) */

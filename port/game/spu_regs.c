@@ -192,3 +192,47 @@ void akao_initState(void) {
     g_akaoVsyncs[0] = 0;
     g_akaoTickPhase = 0;
 }
+
+#ifdef _WIN32
+#include "audio_replacement.h"
+
+static float music_gain(s32 volume) {
+    float normalized = (float)volume / (127.0f * 65536.0f);
+    return normalized < 0 ? 0 : normalized > 1 ? 1 : normalized;
+}
+
+void audio_replacement_akao_state(AudioAkaoState *state) {
+    if (!g_akaoInitDone)
+        return;
+    state->mono = !!(g_akaoFlags.mode & AKAO_MODE_MONO);
+    state->se_active = g_akaoSeState.activeMask & ~g_akaoStreamVoices;
+    state->se_paused = g_akaoSeState.pausedMask & ~g_akaoStreamVoices;
+    state->stream_voices = g_akaoStreamVoices;
+    const u32 se_voices = state->se_active | state->se_paused | state->stream_voices;
+    for (unsigned i = 0; i < 24; ++i) {
+        u32 bit = 1u << i;
+        if (se_voices & bit)
+            continue;
+        if (g_akaoVoiceOwner[i] == &g_akaoMainSeq)
+            state->main.voices |= bit;
+        else if (g_akaoSubSeq && g_akaoVoiceOwner[i] == g_akaoSubSeq)
+            state->sub.voices |= bit;
+    }
+    const float music = port_setting_get(SET_MUSIC) / 100.0f;
+    state->main.active = !!g_akaoMainSeq.activeMask;
+    state->main.volume = music_gain(g_akaoMainSeq.volume) * music;
+    state->main.pan = (float)g_akaoMainSeq.pan / (64.0f * 65536.0f) - 1;
+    if (g_akaoSubSeq) {
+        state->sub.active = !!g_akaoSubSeq->activeMask;
+        state->sub.volume = music_gain(g_akaoSubSeq->volume) * music;
+        if (g_akaoFlags.mode & AKAO_MODE_CROSSFADE)
+            state->sub.volume *= music_gain(g_akaoCrossfade.volume);
+        state->sub.pan = (float)g_akaoSubSeq->pan / (64.0f * 65536.0f) - 1;
+    }
+    const float sound = port_setting_get(SET_SOUND) / 100.0f;
+    for (unsigned i = 0; i < 16; ++i) {
+        state->se_volume[i] = (float)g_akaoSeChannels[i].seVolume * sound / (127.0f * 256.0f);
+        state->se_pan[i] = (float)g_akaoSeChannels[i].sePan / (128.0f * 256.0f) - 1;
+    }
+}
+#endif

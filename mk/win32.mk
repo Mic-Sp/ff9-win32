@@ -31,6 +31,7 @@ $(WIN)/port/%.o: port/%.c $(WHDRS)
 	@$(WCC) $(WFLAGS) $(PORT_CFLAGS) -I$(SDL_DIR)/include -DPORT_DISC_PACK $(if $(filter game/%,$*),$(GAME_CFLAGS)) -c $< -o $@
 
 $(filter $(WIN)/port/win32/%,$(WPORT)): $(wildcard port/win32/*.h)
+$(WIN)/port/win32/audio_vorbis.o: third_party/stb/stb_vorbis.c
 
 $(WG)/fxmods.list: FORCE
 	@mkdir -p $(WG)

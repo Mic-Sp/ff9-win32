@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "audio_replacement.h"
 #include "gl_backend.h"
 #include "gl_model.h"
 #include "gl_present.h"
@@ -43,6 +44,10 @@ void mod_watch_report(const char *path, int ok) {
 }
 
 static void apply_change(const char *path, void *ctx) {
+    if (!_strnicmp(path, "audio/", 6) || !_strnicmp(path, "sounds/", 7)) {
+        audio_replacement_reload(path);
+        return;
+    }
     ChangeBatch *batch = ctx;
     if (!batch->started) {
         gl_backend_prepare_mod_changes();

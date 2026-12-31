@@ -21,6 +21,9 @@
 #endif
 #include "psx_spu.h"
 #include "spu_hot.h"
+#ifdef _WIN32
+#include "audio_replacement.h"
+#endif
 #include "psx_spu_voice.h"
 #include "psx_spu_reverb.h"
 #include "psx_spu_trace.h"
@@ -359,6 +362,9 @@ SPU_HOT void psx_spu_advance(unsigned ticks) {
     static int16_t output[256 * 2]; /* static: the DS stack is the small DTCM, and this runs inside VSync */
     while (frames) {
         unsigned count = frames > 256 ? 256 : frames;
+#ifdef _WIN32
+        audio_replacement_prepare(count, key_on);
+#endif
         unsigned i = 0;
         if (key_on || key_off) sample_frame(output), i = 1; /* key events apply after this sample */
         while (i < count) {
@@ -373,6 +379,9 @@ SPU_HOT void psx_spu_advance(unsigned ticks) {
             i += n;
         }
         unsigned profile_sink = port_profile_begin();
+#ifdef _WIN32
+        audio_replacement_mix(output, count);
+#endif
         plat_audio_samples(output, count);
         port_profile_detail_end(PORT_PROFILE_AUDIO_SINK, profile_sink);
         frames -= count;

@@ -19,6 +19,7 @@
 #include "gl_quickmenu.h"
 #include "mod_registry.h"
 #include "mod_watch.h"
+#include "audio_replacement.h"
 #include "gl_scene.h"
 #include "gl_world_interp.h"
 #include "gl_battle_interp.h"
@@ -301,6 +302,7 @@ static void set_gl_backend(int enable) {
 }
 
 static void shutdown_sdl(void) {
+    audio_replacement_stop();
     movie_fv_stop();
     gl_quickmenu_close();
     if (gl_backend_on) {
@@ -1210,7 +1212,7 @@ static void present(void) {
     static uint32_t last_tex_log;
     gl_scene_on_present();
     const uint32_t now_ms = SDL_GetTicks();
-    if (hot_reload && gl_backend_on)
+    if (hot_reload && gl_backend_ready)
         mod_watch_tick(now_ms);
     if (now_ms - last_tex_log >= 5000u) {
         uint32_t hits = 0, misses = 0, entries = 0;
@@ -1429,6 +1431,7 @@ void plat_wait_frame(void) {
                 else
                     ok = mod_registry_move(command.value, command.action == GL_QUICKMENU_MOD_UP ? -1 : 1);
                 if (ok) {
+                    audio_replacement_reload(NULL);
                     psx_cd_mod_reload();
                     gl_backend_refresh_mods();
                     gl_present_toast("Mods updated");
@@ -1459,6 +1462,7 @@ void plat_wait_frame(void) {
         const double queued_ms = (double)SDL_GetQueuedAudioSize(audio) * 1000.0 / (RATE * FRAME_BYTES);
         port_log("Audio: %.1f ms queued, %u underruns, %u queue resets%s\n",
                  queued_ms, audio_underruns, audio_queue_resets, ff ? " (fast-forward)" : "");
+        audio_replacement_log();
         next_audio_log = now + hz;
     }
     deadline += hz * scale / (ff ? 60.0 * FF_SCALE : 60.0);
@@ -1666,6 +1670,7 @@ int main(int argc, char **argv) {
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_TIMER) < 0) port_fatal("SDL init: %s", SDL_GetError());
     install_crash_handler();
     atexit(shutdown_sdl);
+    if (!audio_replacement_start()) port_log("Audio replacement worker unavailable\n");
     psx_softgpu_enable(1);
     psx_spu_set_rendering(1);
     psx_run_game();
