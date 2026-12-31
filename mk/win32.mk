@@ -10,10 +10,7 @@ WFLAGS := -O2 -mno-ms-bitfields -DPORT_SINGLE_SCREEN -iquote$(SINGLE)/gen/includ
 # in game code, its irq.c implementation and the native pointer table.
 WDECOMP_SN := -D__main=psx_sn_main
 $(WIN)/port/psx/irq.o: private WFLAGS += $(WDECOMP_SN)
-# The decomp's headers are external to the Win32 port and keep PS1 declarations.
-WCOMMON := $(filter-out -I$(GEN)/include -I$(DECOMP)/include -DFF9_BUILD_DIR=%,$(PORT_CFLAGS)) -isystem $(DECOMP)/include -DFF9_BUILD_DIR='"$(WIN)"'
-WDECOMP := $(WDECOMP_SN) $(filter-out -I$(GEN)/include -DFF9_BUILD_DIR=%,$(DECOMP_CFLAGS)) -DFF9_BUILD_DIR='"$(WIN)"'
-WHDRS := $(wildcard port/include/*.h) $(SINGLE)/gen/include/ovl_39.h $(DECOMP_HDRS) mk/win32.mk
+WHDRS := $(PORT_HDRS) $(DECOMP_HDRS) mk/win32.mk
 WOBJ := $(addprefix $(WIN)/obj/,$(addsuffix .o,$(DECOMP_SRCS)))
 # The Win32 source glob includes mod_registry.c, mod_watch.c and the override loaders.
 WPORT := $(patsubst port/%.c,$(WIN)/port/%.o,$(SINGLE_SRCS) $(wildcard port/win32/*.c))
@@ -27,11 +24,11 @@ $(WIN)/portified/%.c: $(SINGLE)/portified/%.c tools/portify.py
 
 $(WIN)/obj/%.o: $(WIN)/portified/%.c $(WHDRS)
 	@mkdir -p $(dir $@)
-	@$(WCC) $(WFLAGS) $(WDECOMP) -DPORT_HEADER='"$(call header_of,$(call bin_of,$*))"' -DPORT_BIN_$(call bin_of,$*) -c $< -o $@
+	@$(WCC) $(WFLAGS) $(WDECOMP_SN) $(DECOMP_CFLAGS) -DPORT_HEADER='"$(call header_of,$(call bin_of,$*))"' -DPORT_BIN_$(call bin_of,$*) -c $< -o $@
 
 $(WIN)/port/%.o: port/%.c $(WHDRS)
 	@mkdir -p $(dir $@)
-	@$(WCC) $(WFLAGS) $(WCOMMON) -I$(SDL_DIR)/include -DPORT_DISC_PACK $(if $(filter game/%,$*),$(GAME_CFLAGS)) -c $< -o $@
+	@$(WCC) $(WFLAGS) $(PORT_CFLAGS) -I$(SDL_DIR)/include -DPORT_DISC_PACK $(if $(filter game/%,$*),$(GAME_CFLAGS)) -c $< -o $@
 
 $(filter $(WIN)/port/win32/%,$(WPORT)): $(wildcard port/win32/*.h)
 
