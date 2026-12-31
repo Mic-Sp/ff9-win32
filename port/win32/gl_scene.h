@@ -61,7 +61,37 @@ typedef struct {
 
 enum { GL_SCENE_WARP_FIELD = 1, GL_SCENE_WARP_BATTLE = 2 };
 
+enum {
+    GL_BG_MAX_OVERLAYS = 256,
+    GL_BG_SCREEN = 0x01,
+    GL_BG_VISIBLE = 0x02,
+    GL_BG_LOOP = 0x04,
+    GL_BG_PARALLAX = 0x08,
+    GL_BG_SKEW_LOOP = 0x80
+};
+
 typedef struct {
+    int x, y;           /* Live overlay origin, including BgFile.screenX/Y */
+    int width, height;
+    int depth;          /* BgFile.baseDepth + BgOverlay.depth */
+    int scroll_x, scroll_y, frac_x, frac_y;
+    int viewport_x, viewport_y, viewport_w, viewport_h;
+    uint8_t flags, camera, raw, r, g, b;
+    uint16_t tile_count;
+    uintptr_t packets;  /* First BgSprt (24 bytes each) in this draw buffer */
+} GlBgOverlayState;
+
+typedef struct {
+    const uint8_t *data;
+    int camera, count;
+    int screen_x, screen_y, base_depth;
+    int packet_count;
+    uint8_t packet_overlays[GL_BG_MAX_OVERLAYS];
+    GlBgOverlayState overlays[GL_BG_MAX_OVERLAYS];
+} GlBgOverlayFrame;
+
+typedef struct {
+    int overlay;
     int wx, wy;          /* scroll-invariant world-space top-left (px) */
     uint32_t ot_slot;    /* main OT slot (8..0xFF8) */
     int semi, abr, raw;
@@ -91,7 +121,10 @@ int gl_scene_current_bg_camera_id(void);
 /* 64-byte buffer covers any field/camera ID and keeps legacy camera 0 at the root. */
 void gl_scene_bg_override_dir(char dir[64], int field_id, int camera_id);
 int gl_scene_live_bg_offset(int *out_ofx, int *out_ofy);
-int gl_scene_iter_field_bg_tiles(GlBgTileCb cb, void *userdata, int cur_ofx, int cur_ofy, int *out_cam_id);
+int gl_scene_snapshot_bg(const uint32_t *ot, GlBgOverlayFrame *out);
+int gl_scene_bg_packet_overlay(const GlBgOverlayFrame *frame, const void *packet);
+int gl_scene_iter_field_bg_tiles(GlBgTileCb cb, void *userdata, int cur_ofx, int cur_ofy,
+                                 const GlBgOverlayFrame *frame);
 int gl_scene_current_fade(int *out_subtract, uint8_t *out_r, uint8_t *out_g, uint8_t *out_b, int *out_hidden);
 int gl_scene_request_world_map_warp(void);
 /* Returns an error message, or NULL if the warp was queued. */

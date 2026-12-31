@@ -796,8 +796,8 @@ _Static_assert(offsetof(BGOVERLAY_DEF, camera) == 0x24 &&
 enum {
     BG_TILE_PSX = 16,
     BG_VISIBLE = 0x02,
-    BG_RUNTIME_MOTION = 0x01 | 0x04 | 0x08 | 0x80,
-    BG_MAX_OT = 0xFF9,
+    BG_RUNTIME_MOTION = 0x01 | 0x04 | 0x08 | 0x20 | 0x40,
+    BG_SKEW_LOOP = 0x80,
     BG_MAX_PNG_DIM = 4096,
     BG_MAX_OVERLAYS = 256,
     BG_LOADER_LAYER_LIMIT = 1024,
@@ -808,13 +808,19 @@ enum {
 typedef struct {
     int x, y, ot, semi, abr;
     uint32_t atlas_index;
-    int native_only;
+    unsigned overlay;
 } BgSliceTile;
 
 typedef struct {
     size_t first, count;
     int x, y, w, h;
 } BgSliceLayer;
+
+typedef struct {
+    int world_x, world_y, depth;
+    unsigned tiles;
+    int dynamic;
+} BgSliceOverlay;
 
 static const uint8_t *bgs_array(const uint8_t *data, size_t size, size_t offset,
                                 size_t count, size_t item_size) {
@@ -869,8 +875,6 @@ static int layer_bounds(const BgSliceTile *tiles, size_t count, BgSliceLayer *la
     int min_x = tiles[0].x, min_y = tiles[0].y, max_x = min_x, max_y = min_y;
     for (size_t i = 0; i < count; i++) {
         const BgSliceTile *t = tiles + i;
-        /* The game suppresses native sprites by this entire layer key. */
-        if (t->native_only) return 0;
         if (t->x < min_x) min_x = t->x;
         if (t->y < min_y) min_y = t->y;
         if (t->x > max_x) max_x = t->x;
@@ -1133,7 +1137,8 @@ static int write_field_atlases(const char *dir, const BgSliceTile *tiles, const 
 }
 
 static int write_field_layers(const ImportContext *ctx, unsigned id, const BgSliceTile *tiles,
-                              const BgSliceLayer *layers, size_t layer_count, int scale, int ofx, int ofy,
+                              const BgSliceLayer *layers, const BgSliceOverlay *overlays,
+                              size_t layer_count, int scale, int ofx, int ofy,
                               const uint8_t *atlas, unsigned aw, unsigned camera) {
     char dir[560], path[600];
     if (camera)
@@ -1152,7 +1157,7 @@ static int write_field_layers(const ImportContext *ctx, unsigned id, const BgSli
         }
     }
 
-    size_t capacity = 256 + layer_count * 320 + BG_MAX_CAMERA_ATLASES * 120;
+    size_t capacity = 256 + layer_count * 448 + BG_MAX_CAMERA_ATLASES * 120;
     char *json = malloc(capacity);
     if (!json) {
         free(rects);
@@ -1160,7 +1165,7 @@ static int write_field_layers(const ImportContext *ctx, unsigned id, const BgSli
     }
     /* Reserve room for each line's fixed maximum length. */
     size_t len = snprintf(json, capacity,
-        "{\n  \"field_id\": %u,\n  \"camera_id\": %u,\n  \"dump_ofx\": %d,\n  \"dump_ofy\": %d,\n",
+        "{\n  \"field_id\": %u,\n  \"camera_id\": %u,\n  \"dump_ofx\": %d,\n  \"dump_ofy\": %d,\n  \"has_overlay_mask\": true,\n",
         id, camera, ofx, ofy);
     if (rects) {
         len += snprintf(json + len, capacity - len, "  \"atlases\": [\n");
@@ -1175,6 +1180,7 @@ static int write_field_layers(const ImportContext *ctx, unsigned id, const BgSli
     for (size_t i = 0; i < layer_count && ok; i++) {
         const BgSliceLayer *layer = &layers[i];
         const BgSliceTile *first = tiles + layer->first;
+        const BgSliceOverlay *overlay = &overlays[first->overlay];
         char image[112];
         if (rects) {
             const BgPackedRect *r = &rects[i];
@@ -1194,10 +1200,12 @@ static int write_field_layers(const ImportContext *ctx, unsigned id, const BgSli
         }
         len += snprintf(json + len, capacity - len,
             "    {\"index\": %u, %s, \"ot_slot\": %d, \"semi\": %d, \"abr\": %d, "
-            "\"origin_x\": %d, \"origin_y\": %d, \"width\": %d, \"height\": %d, \"tiles\": %u}%s\n",
-            (unsigned)i, image, first->ot, first->semi, first->abr,
-            layer->x, layer->y, layer->w, layer->h, (unsigned)layer->count,
-            i + 1 == layer_count ? "" : ",");
+            "\"origin_x\": %d, \"origin_y\": %d, \"width\": %d, \"height\": %d, \"tiles\": %u, "
+            "\"overlay\": %u, \"overlay_tiles\": %u, \"rel_x\": %d, \"rel_y\": %d, \"rel_ot\": %d%s}%s\n",
+            (unsigned)i, image, overlay->depth + first->ot, first->semi, first->abr,
+            overlay->world_x + layer->x, overlay->world_y + layer->y, layer->w, layer->h,
+            (unsigned)layer->count, first->overlay, overlay->tiles, layer->x, layer->y, first->ot,
+            overlay->dynamic ? ", \"dynamic\": true" : "", i + 1 == layer_count ? "" : ",");
     }
     if (ok) {
         static const char end[] = "  ]\n}\n";
@@ -1247,72 +1255,95 @@ static int slice_camera(ImportContext *ctx, const char *field, const uint8_t *bg
     if (!total || total > capacity) return -1;
     BgSliceTile *tiles = malloc(total * sizeof(*tiles));
     BgSliceLayer *layers = malloc(total * sizeof(*layers));
-    size_t count = 0, layer_count = 0, baked = 0;
+    BgSliceOverlay sources[BG_MAX_OVERLAYS] = {0};
+    size_t layer_count = 0, baked = 0, camera_tiles = 0, dynamic_tiles = 0;
     int ok = tiles && layers;
     uint32_t ordinal = 0;
     for (unsigned i = 0; ok && i < scene.overlay_count; i++) {
         BGOVERLAY_DEF o;
         memcpy(&o, overlays + i * sizeof(o), sizeof(o));
+        const uint32_t first_tile = ordinal;
+        ordinal += o.sprite_count;
+        if (o.camera != camera || !o.sprite_count) continue;
+        camera_tiles += o.sprite_count;
+        const unsigned flags = o.flags_depth & 0xff;
+        if (flags & BG_SKEW_LOOP) continue;
         const uint8_t *loc = bgs_array(bgs, scene.length, o.loc_offset, o.sprite_count, sizeof(BGSPRITE_LOC_DEF));
         const uint8_t *params = bgs_array(bgs, scene.length, o.prm_offset, o.sprite_count, sizeof(BGSPRITE_DEF));
         if (!loc || !params) {
             ok = 0;
             break;
         }
-        unsigned flags = o.flags_depth & 0xff;
-        int base_z = (uint16_t)scene.cur_z + (int)((o.flags_depth >> 8) & 0xfff);
-        int native_only = animated[i] || !(flags & BG_VISIBLE) || (flags & BG_RUNTIME_MOTION);
-        for (unsigned j = 0; j < o.sprite_count; j++, ordinal++) {
-            if (o.camera != camera) continue;
-            uint32_t pos = rd_u32_le(loc + j * sizeof(BGSPRITE_LOC_DEF));
-            int ot = base_z + (int)(pos & 0xfff);
-            if (ot < 8 || ot >= BG_MAX_OT) continue;
+        sources[i] = (BgSliceOverlay){
+            o.cur_x + scene.scr_x - ofx, o.cur_y + scene.scr_y - ofy,
+            (uint16_t)scene.cur_z + (int)((o.flags_depth >> 8) & 0xfff), o.sprite_count,
+            animated[i] || !(flags & BG_VISIBLE) || (flags & BG_RUNTIME_MOTION)
+        };
+
+        /* Keep ownership by overlay so scripts can change visibility, depth
+         * or tint even on layers with no authored animation flags. */
+        for (unsigned j = 0; j < o.sprite_count; j++) {
+            const uint32_t pos = rd_u32_le(loc + j * sizeof(BGSPRITE_LOC_DEF));
             BGSPRITE_DEF sprite;
             memcpy(&sprite, params + j * sizeof(sprite), sizeof(sprite));
-            tiles[count++] = (BgSliceTile){
-                o.cur_x + scene.scr_x + (int)(pos >> 22) - ofx,
-                o.cur_y + scene.scr_y + (int)((pos >> 12) & 0x3ff) - ofy,
-                ot, (int)((sprite.sprite >> 28) & 1), (int)((sprite.page >> 22) & 3),
-                ordinal, native_only
+            tiles[baked + j] = (BgSliceTile){
+                (int)(pos >> 22), (int)((pos >> 12) & 0x3ff), (int)(pos & 0xfff),
+                (int)((sprite.sprite >> 28) & 1), (int)((sprite.page >> 22) & 3), first_tile + j, i
             };
         }
-    }
 
-    if (ok) qsort(tiles, count, sizeof(*tiles), tile_sort);
-    for (size_t i = 0; ok && i < count;) {
-        size_t end = i + 1;
-        while (end < count && !tile_key_cmp(tiles + i, tiles + end)) end++;
-        BgSliceLayer layer = {0};
-        layer.first = i;
-        if (layer_bounds(tiles + i, end - i, &layer)) {
+        const size_t start_layer = layer_count, end_overlay = baked + o.sprite_count;
+        qsort(tiles + baked, o.sprite_count, sizeof(*tiles), tile_sort);
+        size_t first = baked;
+        while (ok && first < end_overlay) {
+            size_t end = first + 1;
+            while (end < end_overlay && !tile_key_cmp(tiles + first, tiles + end)) end++;
+            BgSliceLayer layer = {.first = first};
+            if (!layer_bounds(tiles + first, end - first, &layer))
+                break;
+
+            /* Loop wrapping and viewport culling operate on 16px tile anchors.
+             * Irregularly aligned tiles need their own atlas rects. */
+            int grid_aligned = 1;
+            for (size_t j = first; j < end; j++)
+                if (((tiles[j].x - layer.x) | (tiles[j].y - layer.y)) & (BG_TILE_PSX - 1))
+                    grid_aligned = 0;
+
             const size_t before = layer_count;
             const int pad = ctx->loose_layers ? 0 : BG_ATLAS_PAD;
             const int fits = layer_fits(&layer, scale, pad);
             const size_t cells = (size_t)(layer.w / BG_TILE_PSX) * (layer.h / BG_TILE_PSX);
-            if (!ctx->loose_layers && (!fits ||
-                (layer.count > 1 && cells > 4 && layer.count * 100 < cells * 35))) {
+            if (!grid_aligned) {
+                for (size_t j = first; j < end; j++)
+                    layers[layer_count++] = (BgSliceLayer){j, 1, tiles[j].x, tiles[j].y, BG_TILE_PSX, BG_TILE_PSX};
+            } else if (!ctx->loose_layers && (!fits ||
+                       (layer.count > 1 && cells > 4 && layer.count * 100 < cells * 35))) {
                 ok = split_layer(tiles, &layer, scale, layers, &layer_count);
             } else if (fits) {
                 layers[layer_count++] = layer;
             }
-            if (layer_count > BG_LOADER_LAYER_LIMIT) {
-                import_logf(ctx, 1, "  %s camera %u: leaving OT %d native (layer limit %d)",
-                            field, camera, tiles[i].ot, BG_LOADER_LAYER_LIMIT);
-                layer_count = before;
-            }
-            if (layer_count != before)
-                baked += layer.count;
+            if (layer_count == before || layer_count > BG_LOADER_LAYER_LIMIT)
+                break;
+            first = end;
         }
-        i = end;
+        if (first == end_overlay) {
+            baked += o.sprite_count;
+            if (sources[i].dynamic) dynamic_tiles += o.sprite_count;
+        } else {
+            /* Partial replacement would drop native tiles from this overlay. */
+            layer_count = start_layer;
+            import_logf(ctx, 0, "  %s camera %u: leaving overlay %u native", field, camera, i);
+        }
     }
     for (size_t i = first_id; ok && layer_count && i < id_count && !_stricmp(ff9_field_map_table[i].name, field); i++) {
         unsigned id = ff9_field_map_table[i].id;
-        ok = write_field_layers(ctx, id, tiles, layers, layer_count, scale, ofx, ofy, atlas, aw, camera);
+        ok = write_field_layers(ctx, id, tiles, layers, sources, layer_count, scale, ofx, ofy, atlas, aw, camera);
         if (ok) {
             ctx->stat_fields_ok++;
             snprintf(ctx->current_item, sizeof(ctx->current_item), "Field %u (Camera %u)", id, camera);
-            import_logf(ctx, 0, "  Field %u (camera %u): %u layers, %u/%u atlas tiles, %dx",
-                        id, camera, (unsigned)layer_count, (unsigned)baked, (unsigned)total, scale);
+            import_logf(ctx, 0, "  Field %u (camera %u): %u layers, %u/%u atlas tiles (%u dynamic), %dx",
+                        id, camera, (unsigned)layer_count, (unsigned)baked,
+                        (unsigned)camera_tiles, (unsigned)dynamic_tiles, scale);
         }
     }
     free(layers);
@@ -1335,7 +1366,7 @@ static int slice_field(ImportContext *ctx, const char *field, const uint8_t *bgs
         if (result < 0)
             return 0;
         if (!result)
-            import_logf(ctx, 0, "  %s camera %u: no static layers, keeping native background", field, camera);
+            import_logf(ctx, 0, "  %s camera %u: no replaceable layers, keeping native background", field, camera);
         wrote |= result;
     }
     return wrote;

@@ -861,7 +861,108 @@ int gl_scene_live_bg_offset(int *out_ofx, int *out_ofy) {
     return gl_scene_current_field_offset(out_ofx, out_ofy);
 }
 
-int gl_scene_iter_field_bg_tiles(GlBgTileCb cb, void *userdata, int cur_ofx, int cur_ofy, int *out_cam_id) {
+/* FieldBgCtx, BgFile and BgOverlay offsets match the PS1 layouts in ovl_0a.h.
+ * Read at the OT walk, after fldbg_draw has advanced animation and scroll. */
+int gl_scene_snapshot_bg(const uint32_t *ot, GlBgOverlayFrame *out) {
+    out->count = 0;
+    out->packet_count = 0;
+    out->camera = gl_scene_current_bg_camera_id();
+    if (out->camera < 0)
+        return 0;
+
+    const uint8_t *bg = *(const uint8_t *const *)(g_fieldBgCtx + 0x10);
+    if (bg != g_fieldBgData || !is_valid_psx_ptr(bg, 0x34u))
+        return 0;
+    int count = *(const uint16_t *)(bg + 6);
+    int offset = *(const int32_t *)(bg + 0x10);
+    if (count <= 0 || count > GL_BG_MAX_OVERLAYS || offset < 0x34 ||
+        !is_valid_psx_ptr(bg + offset, count * 0x38u))
+        return 0;
+
+    int buffer;
+    for (buffer = 0; buffer < 2; buffer++) {
+        uintptr_t first = *(const uintptr_t *)(g_fieldBgCtx + 8 + buffer * 4);
+        if ((uintptr_t)ot - first < 4096u * sizeof(*ot))
+            break;
+    }
+    if (buffer == 2)
+        return 0;
+
+    out->data = bg;
+    out->count = count;
+    out->base_depth = *(const uint16_t *)(bg + 0x1e);
+    out->screen_x = *(const int16_t *)(bg + 0x30);
+    out->screen_y = *(const int16_t *)(bg + 0x32);
+    const int scroll_x = *(const int16_t *)(g_fieldBgState + 4);
+    const int scroll_y = *(const int16_t *)(g_fieldBgState + 6);
+    for (int i = 0; i < count; i++) {
+        const uint8_t *ovl = bg + offset + i * 0x38;
+        const uint32_t flags_depth = *(const uint32_t *)ovl;
+        const unsigned viewport = ovl[0x25] >> 1;
+        GlBgOverlayState *state = &out->overlays[i];
+        *state = (GlBgOverlayState){
+            .flags = (uint8_t)flags_depth,
+            .camera = ovl[0x24],
+            .x = (int16_t)(*(const int16_t *)(ovl + 0x0c) + out->screen_x),
+            .y = (int16_t)(*(const int16_t *)(ovl + 0x0e) + out->screen_y),
+            .width = *(const uint16_t *)(ovl + 4),
+            .height = *(const uint16_t *)(ovl + 6),
+            .depth = (int16_t)(out->base_depth + ((flags_depth >> 8) & 0xfff)),
+            .scroll_x = *(const int16_t *)(ovl + 0x1c),
+            .scroll_y = *(const int16_t *)(ovl + 0x1e),
+            .frac_x = *(const uint8_t *)(ovl + 0x20),
+            .frac_y = *(const uint8_t *)(ovl + 0x22),
+            .tile_count = *(const uint16_t *)(ovl + 0x26)
+        };
+        if (viewport < 4) {
+            state->viewport_x = *(const int16_t *)(g_fieldBgState + 0xa8 + 4 * viewport);
+            state->viewport_y = *(const int16_t *)(g_fieldBgState + 0xaa + 4 * viewport);
+            state->viewport_w = *(const int16_t *)(g_fieldBgState + 0xb8 + 4 * viewport);
+            state->viewport_h = *(const int16_t *)(g_fieldBgState + 0xba + 4 * viewport);
+            if (!(state->flags & GL_BG_SCREEN)) {
+                state->viewport_x = (int16_t)(state->viewport_x + SCREEN_W / 2 - scroll_x);
+                state->viewport_y = (int16_t)(state->viewport_y + SCREEN_H / 2 - scroll_y);
+            }
+        }
+
+        const uint8_t *sprites = *(const uint8_t *const *)(ovl + 0x30);
+        if (state->tile_count && is_valid_psx_ptr(sprites, state->tile_count * 48u)) {
+            sprites += buffer * state->tile_count * 24u;
+            state->packets = (uintptr_t)sprites;
+            /* The draw function never writes RGB. The actual SPRT_16 command
+             * captures setOverlayColor, toggleOverlayColor and the two-buffer
+             * sprite-color setter, including toggle-off's caller-supplied RGB. */
+            state->r = sprites[12];
+            state->g = sprites[13];
+            state->b = sprites[14];
+            state->raw = (sprites[15] & 1) ||
+                         (state->r == 128 && state->g == 128 && state->b == 128);
+            out->packet_overlays[out->packet_count++] = (uint8_t)i;
+        }
+    }
+    return 1;
+}
+
+int gl_scene_bg_packet_overlay(const GlBgOverlayFrame *frame, const void *packet) {
+    const uintptr_t addr = (uintptr_t)packet;
+    int lo = 0, hi = frame->packet_count;
+    /* fldbg_initOverlays allocates both arrays for each overlay in order. */
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        int overlay = frame->packet_overlays[mid];
+        const GlBgOverlayState *state = &frame->overlays[overlay];
+        if (addr < state->packets)
+            hi = mid;
+        else if (addr - state->packets >= state->tile_count * 24u)
+            lo = mid + 1;
+        else
+            return (addr - state->packets) % 24u == 0 ? overlay : -1;
+    }
+    return -1;
+}
+
+int gl_scene_iter_field_bg_tiles(GlBgTileCb cb, void *userdata, int cur_ofx, int cur_ofy,
+                                 const GlBgOverlayFrame *frame) {
     if (!cb || !g_gameState || !g_gameState->gameData || g_gameState->mode != GS_MODE_FIELD)
         return 0;
 
@@ -882,7 +983,9 @@ int gl_scene_iter_field_bg_tiles(GlBgTileCb cb, void *userdata, int cur_ofx, int
         return 0;
 
     const uint8_t cam_id = g_fieldBgState[0x75]; /* FieldBgState.cameraId */
-    if (out_cam_id) *out_cam_id = (int)cam_id;
+    if (frame && (frame->data != bg || frame->count != ovl_count))
+        return 0;
+    const int camera = frame ? frame->camera : cam_id;
 
     const uint8_t *ovl_rgb = *(const uint8_t *const *)(g_fieldBgCtx + 0x1C); /* FieldBgCtx.overlayRgb */
     if (!is_valid_psx_ptr(ovl_rgb, (uint32_t)ovl_count * 3u))
@@ -892,14 +995,17 @@ int gl_scene_iter_field_bg_tiles(GlBgTileCb cb, void *userdata, int cur_ofx, int
     for (uint16_t j = 0; j < ovl_count; j++) {
         const uint8_t *ovl = ovls + (uint32_t)j * 0x38u;
         const uint32_t word0 = *(const uint32_t *)(ovl + 0x00);
-        const uint32_t flags = word0 & 0xFFu;
+        const GlBgOverlayState *state = frame ? &frame->overlays[j] : NULL;
+        const uint32_t flags = state ? state->flags : word0 & 0xFFu;
         const uint32_t ovl_depth = (word0 >> 8) & 0xFFFu;
         if (!(flags & 0x02u)) /* FLDBG_OVL_VISIBLE */
             continue;
-        if (ovl[0x24] != cam_id)
+        if (ovl[0x24] != camera)
             continue;
-        /* Keep screen-space, looping, parallax, and skew-loop overlays on native SPRT_16. */
-        if (flags & (0x01u | 0x04u | 0x08u | 0x80u))
+        /* Native special-placement sprites are already in the center FBO.
+         * The border iterator handles normal tiles and buffered parallax. */
+        if (flags & (GL_BG_SCREEN | GL_BG_LOOP | GL_BG_SKEW_LOOP |
+                     (frame ? 0 : GL_BG_PARALLAX)))
             continue;
 
         const int ovl_x = (int)*(const int16_t *)(ovl + 0x0C);
@@ -916,9 +1022,9 @@ int gl_scene_iter_field_bg_tiles(GlBgTileCb cb, void *userdata, int cur_ofx, int
             !is_valid_psx_ptr(tile_arr, (uint32_t)tile_count * 8u))
             continue;
 
-        const int ox = ovl_x + screen_x;
-        const int oy = ovl_y + screen_y;
-        const int z_base = (int)base_depth + (int)ovl_depth;
+        const int ox = state ? state->x : ovl_x + screen_x;
+        const int oy = state ? state->y : ovl_y + screen_y;
+        const int z_base = state ? state->depth : (int)base_depth + (int)ovl_depth;
 
         for (uint16_t i = 0; i < tile_count; i++) {
             const uint32_t pw = *(const uint32_t *)(pos_arr + (uint32_t)i * 4u);
@@ -932,6 +1038,7 @@ int gl_scene_iter_field_bg_tiles(GlBgTileCb cb, void *userdata, int cur_ofx, int
             const uint32_t w0 = *(const uint32_t *)(tile_arr + (uint32_t)i * 8u);
             const uint32_t w1 = *(const uint32_t *)(tile_arr + (uint32_t)i * 8u + 4u);
             GlBgTile t;
+            t.overlay = j;
             t.wx = (ox + px) - cur_ofx;
             t.wy = (oy + py) - cur_ofy;
             t.ot_slot = (uint32_t)otz;
@@ -944,10 +1051,11 @@ int gl_scene_iter_field_bg_tiles(GlBgTileCb cb, void *userdata, int cur_ofx, int
             t.v = (int)((w0 >> 24) & 0xFFu);
             t.u = (int)(w1 & 0xFFu);
             t.semi = (int)((w1 >> 28) & 1u);
-            t.raw = 0;
-            t.r = ovl_rgb ? (int)ovl_rgb[(uint32_t)j * 3u + 0u] : 128;
-            t.g = ovl_rgb ? (int)ovl_rgb[(uint32_t)j * 3u + 1u] : 128;
-            t.b = ovl_rgb ? (int)ovl_rgb[(uint32_t)j * 3u + 2u] : 128;
+            t.raw = state ? state->raw : 0;
+            const uint8_t *rgb = ovl_rgb ? ovl_rgb + j * 3 : NULL;
+            t.r = state ? state->r : rgb ? rgb[0] : 128;
+            t.g = state ? state->g : rgb ? rgb[1] : 128;
+            t.b = state ? state->b : rgb ? rgb[2] : 128;
             cb(&t, userdata);
             total_tiles++;
         }

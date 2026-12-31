@@ -27,10 +27,12 @@
 #include "tex_hash.h"
 #include "vram_dirty.h"
 #include "psx_wide.h"
+#include "psx_display.h"
 #include "psx_runtime.h"
 
 extern unsigned short *psx_vram;
 extern int psx_ot_side;
+extern const unsigned int *psx_gpu_packet;
 
 static const float OT_DEPTH_SCALE = 4112.0f;
 
@@ -111,6 +113,13 @@ typedef struct {
 } BgEmissiveMeta;
 
 typedef struct {
+    int overlay;
+    int x, y, ot;
+    int tiles, overlay_tiles;
+    int dynamic;
+} BgOverlaySource;
+
+typedef struct {
     int index;
     uint32_t ot_slot;
     int semi;
@@ -124,6 +133,7 @@ typedef struct {
     float u0, v0, u1, v1;
     int owns_tex;
     BgEmissiveMeta emissive;
+    BgOverlaySource source;
 } BgOverrideLayer;
 
 typedef struct {
@@ -139,6 +149,18 @@ typedef struct {
 } BgFadeQuad;
 
 typedef struct {
+    const BgOverrideLayer *layer;
+    uint32_t ot_slot;
+} BgFrameLayer;
+
+typedef struct {
+    GlBgOverlayFrame scene;
+    uint8_t replaced[GL_BG_MAX_OVERLAYS];
+    int layer_count;
+    BgFrameLayer layers[BG_OV_MAX_LAYERS];
+} BgOverlayPass;
+
+typedef struct {
     int valid;
     int dx, dy;
     int field_id;
@@ -149,6 +171,8 @@ typedef struct {
     int fade_count;
     int bg_hidden;
     BgFadeQuad fades[4];
+    BgOverlayPass overlays;
+    int subframe;
 } BgPassSlot;
 
 typedef struct {
@@ -411,6 +435,9 @@ static int ot_skip_soft_fallback;
 /* Borrows the pinned field/camera cache entry. */
 static const BgOverrideLayer *bg_ov_layers;
 static const uint8_t *bg_ov_keys;
+static const uint16_t *bg_ov_overlay_tiles;
+static BgPassSlot *ot_bg_pass;
+static GlBgOverlayFrame bg_subframe_source;
 /* Async mod-asset cache (end of file). */
 static const uint32_t *tex_ov_get(uint64_t hash, int *out_w, int *out_h);
 static void async_start(void);
@@ -1690,6 +1717,7 @@ static void bg_dump_clear_layers(void) {
 static void bg_ov_clear_layers(void) {
     bg_ov_layers = NULL;
     bg_ov_keys = NULL;
+    bg_ov_overlay_tiles = NULL;
     bg_ov_layer_count = 0;
     bg_ov_field = -1;
     bg_ov_camera_id = -1;
@@ -1724,7 +1752,7 @@ static int bg_cmp_ov_layer(const void *a, const void *b) {
 }
 
 static int bg_override_has_layer(uint32_t ot_slot, int semi, int abr) {
-    if (bg_ov_layer_count <= 0 || bg_ov_field < 0 ||
+    if (bg_ov_overlay_tiles || bg_ov_layer_count <= 0 || bg_ov_field < 0 ||
         gl_scene_current_field_id() != bg_ov_field)
         return 0;
     if (bg_ov_camera_id >= 0 && gl_scene_current_bg_camera_id() != bg_ov_camera_id)
@@ -1910,12 +1938,14 @@ typedef struct {
     float light_color[3];
     float light_radius;
     int light_flicker;
+    BgOverlaySource source;
 } BgCpuLayer;
 
 typedef struct {
     char manifest[MOD_REGISTRY_PATH_SIZE];
     int has_dump_ofs, dump_ofx, dump_ofy;
     int skipped_untouched;
+    int has_overlay_mask;
     int atlas_count;
     BgCpuAtlas atlases[BG_OV_MAX_ATLASES];
     int layer_count;
@@ -1942,8 +1972,11 @@ typedef struct {
     int texture_count;
     int atlas_count;
     GLuint atlas_tex[BG_OV_MAX_ATLASES];
-    /* A sprite is replaced only by an uploaded base layer with the same OT and blend. */
+    /* Legacy manifests replace a whole OT/blend key. Stage D requires
+     * a complete set of uploaded layers for each replaced overlay. */
+    int has_overlay_mask;
     uint8_t keys[4096];
+    uint16_t overlay_tiles[GL_BG_MAX_OVERLAYS];
     BgOverrideLayer layers[];
 } BgGpuField;
 
@@ -1957,6 +1990,18 @@ static int bg_json_int(const JVal *v, int max, int *out) {
         return 0;
     *out = value;
     return 1;
+}
+
+static int bg_read_overlay_source(const JVal *obj, BgOverlaySource *source) {
+    const JVal *dynamic = j_get(obj, "dynamic");
+    source->dynamic = j_bool(dynamic, 0);
+    return bg_json_int(j_get(obj, "overlay"), GL_BG_MAX_OVERLAYS - 1, &source->overlay) &&
+           bg_json_int(j_get(obj, "rel_x"), 0x3ff, &source->x) &&
+           bg_json_int(j_get(obj, "rel_y"), 0x3ff, &source->y) &&
+           bg_json_int(j_get(obj, "rel_ot"), 0xfff, &source->ot) &&
+           bg_json_int(j_get(obj, "tiles"), UINT16_MAX, &source->tiles) && source->tiles &&
+           bg_json_int(j_get(obj, "overlay_tiles"), UINT16_MAX, &source->overlay_tiles) &&
+           source->overlay_tiles >= source->tiles;
 }
 
 static int bg_atlas_slot(const BgCpuField *f, int id) {
@@ -2084,7 +2129,7 @@ static int bg_parse_field_cpu(int field_id, int camera_id, BgCpuField *out, int 
             out->has_dump_ofs = 1;
     }
 
-    if (hot || atlases_key) {
+    if (hot || atlases_key || strstr(buf, "\"has_overlay_mask\"")) {
         JParser parser = {buf, buf + rd, 0};
         if (rd >= 3 && !memcmp(buf, "\xef\xbb\xbf", 3))
             parser.p += 3;
@@ -2092,9 +2137,13 @@ static int bg_parse_field_cpu(int field_id, int camera_id, BgCpuField *out, int 
         j_skip_ws(&parser);
         const JVal *layers = j_get(json, "layers");
         const JVal *atlases = j_get(json, "atlases");
+        const JVal *mask = j_get(json, "has_overlay_mask");
+        out->has_overlay_mask = j_bool(mask, 0);
         int valid = rd == (size_t)fsz && json && json->type == J_OBJ &&
                     parser.p == parser.end && (!layers || layers->type == J_ARR) &&
                     (!atlases || atlases->type == J_ARR);
+        if (valid && out->has_overlay_mask)
+            valid = layers && layers->u.arr.count <= BG_OV_MAX_LAYERS;
         if (valid && atlases) {
             valid = layers && layers->u.arr.count <= BG_OV_MAX_LAYERS &&
                     bg_decode_atlases(out, atlases, dir);
@@ -2266,6 +2315,20 @@ static int bg_parse_field_cpu(int field_id, int camera_id, BgCpuField *out, int 
             }
         }
 
+        BgOverlaySource source = {.overlay = -1};
+        if (out->has_overlay_mask) {
+            JParser parser = {obj, end + 1, 0};
+            JVal *layer = j_parse_value(&parser);
+            int valid = bg_read_overlay_source(layer, &source) && has_ox && has_oy &&
+                        base_w >= 16 && base_w <= 1040 && !(base_w % 16) &&
+                        base_h >= 16 && base_h <= 1040 && !(base_h % 16);
+            jval_free(layer);
+            if (!valid) {
+                free(buf);
+                return 0;
+            }
+        }
+
         int atlas_slot = -1, rect[4] = {0};
         const char *katlas = strstr(obj, "\"atlas\"");
         if (katlas && katlas < end && (!has_ot || !bg_read_atlas_rect(out, obj, end, &atlas_slot, rect))) {
@@ -2330,6 +2393,7 @@ static int bg_parse_field_cpu(int field_id, int camera_id, BgCpuField *out, int 
                     out->bytes += bytes;
                     BgCpuLayer *ol = &out->layers[out->layer_count++];
                     ol->index = layer_index;
+                    ol->source = source;
                     ol->ot_slot = ot_slot;
                     ol->semi = semi ? 1 : 0;
                     ol->abr = abr & 3;
@@ -2376,6 +2440,9 @@ static BgGpuField *bg_upload_field(const BgCpuField *f) {
     pack->has_dump_ofs = f->has_dump_ofs;
     pack->dump_ofx = f->dump_ofx;
     pack->dump_ofy = f->dump_ofy;
+    pack->has_overlay_mask = f->has_overlay_mask;
+    int covered[GL_BG_MAX_OVERLAYS] = {0};
+    int expected[GL_BG_MAX_OVERLAYS] = {0};
     for (int i = 0; i < f->atlas_count; i++) {
         const BgCpuAtlas *a = &f->atlases[i];
         GLuint tex = upload_bg_rgba(a->rgba, a->w, a->h, a->mipmapped);
@@ -2399,6 +2466,7 @@ static BgGpuField *bg_upload_field(const BgCpuField *f) {
             continue;
         BgOverrideLayer *ol = &pack->layers[pack->layer_count++];
         ol->index = src->index;
+        ol->source = src->source;
         ol->ot_slot = src->ot_slot;
         ol->semi = src->semi;
         ol->abr = src->abr;
@@ -2431,8 +2499,17 @@ static BgGpuField *bg_upload_field(const BgCpuField *f) {
         ol->emissive.light_color[2] = src->light_color[2];
         ol->emissive.light_radius = src->light_radius;
         ol->emissive.light_flicker = src->light_flicker;
-        if (tex && src->ot_slot < sizeof(pack->keys))
+        if (tex && pack->has_overlay_mask) {
+            const BgOverlaySource *source = &ol->source;
+            int i = source->overlay;
+            if (!expected[i])
+                expected[i] = source->overlay_tiles;
+            else if (expected[i] != source->overlay_tiles)
+                expected[i] = -1;
+            covered[i] += source->tiles;
+        } else if (tex && src->ot_slot < sizeof(pack->keys)) {
             pack->keys[src->ot_slot] |= (uint8_t)(1u << (src->semi * 4 + src->abr));
+        }
         if (ol->owns_tex) {
             pack->bytes += (size_t)src->w * src->h * 4;
             if (p_glGenerateMipmap)
@@ -2442,6 +2519,9 @@ static BgGpuField *bg_upload_field(const BgCpuField *f) {
             pack->bytes += (size_t)src->ew * src->eh * 4;
         pack->texture_count += ol->owns_tex + (em_tex != 0);
     }
+    for (int i = 0; i < GL_BG_MAX_OVERLAYS; i++)
+        if (expected[i] > 0 && covered[i] == expected[i])
+            pack->overlay_tiles[i] = (uint16_t)expected[i];
     qsort(pack->layers, pack->layer_count, sizeof(*pack->layers), bg_cmp_ov_layer);
     return pack;
 }
@@ -2451,6 +2531,7 @@ static void bg_activate_field(const BgGpuField *pack) {
         return;
     bg_ov_layers = pack->layers;
     bg_ov_keys = pack->keys;
+    bg_ov_overlay_tiles = pack->has_overlay_mask ? pack->overlay_tiles : NULL;
     bg_ov_layer_count = pack->layer_count;
     bg_ov_has_dump_ofs = pack->has_dump_ofs;
     bg_ov_dump_ofx = pack->dump_ofx;
@@ -2699,7 +2780,8 @@ static void bg_dump_flush(void) {
 
     bg_dump_layer_count = 0;
     bg_dump_overflow_tiles = 0;
-    world_tiles = gl_scene_iter_field_bg_tiles(bg_dump_bounds_cb, NULL, live_ofx, live_ofy, &cam_id);
+    cam_id = gl_scene_current_bg_camera_id();
+    world_tiles = gl_scene_iter_field_bg_tiles(bg_dump_bounds_cb, NULL, live_ofx, live_ofy, NULL);
 
     char dir[260];
     int saved = 0;
@@ -3378,44 +3460,128 @@ static void tile_batch_push(TileBatch *tb, const Gp0Mode *m,
     stat_wing_tiles++;
 }
 
+static BgPassSlot *bg_find_pass(int dx, int dy) {
+    for (int i = 0; i < 2; i++)
+        if (bg_pass_done[i].valid && bg_pass_done[i].dx == dx && bg_pass_done[i].dy == dy)
+            return &bg_pass_done[i];
+    return NULL;
+}
+
+static BgPassSlot *bg_pass_for_draw(int dx, int dy) {
+    BgPassSlot *slot = bg_find_pass(dx, dy);
+    if (slot)
+        return slot;
+    for (int i = 0; i < 2; i++)
+        if (!bg_pass_done[i].valid)
+            return &bg_pass_done[i];
+    return &bg_pass_done[dx != 0];
+}
+
+static int bg_cmp_frame_layer(const void *a, const void *b) {
+    const BgFrameLayer *left = a, *right = b;
+    if (left->ot_slot != right->ot_slot)
+        return left->ot_slot < right->ot_slot ? 1 : -1;
+    /* fldbg_draw adds overlays in index order and the OT walks LIFO. */
+    if (left->layer->source.overlay != right->layer->source.overlay)
+        return right->layer->source.overlay - left->layer->source.overlay;
+    return bg_cmp_ov_layer(left->layer, right->layer);
+}
+
+static void bg_rebase_subframe_overlay(GlBgOverlayState *state, int index,
+                                       const GlBgOverlayFrame *scene) {
+    const GlBgOverlayFrame *base = &bg_subframe_source;
+    if (!interp_subframe_on || base->count != scene->count ||
+        base->data != scene->data || base->camera != scene->camera)
+        return;
+    const GlBgOverlayState *prev = &base->overlays[index];
+    if ((state->flags | prev->flags) & GL_BG_SKEW_LOOP)
+        return;
+
+    /* Keep the displayed tick's visibility, tint and loop phase when the
+     * interpolation pass rebuilds the OT with a midpoint camera. Its native
+     * packets still belong to the idle draw buffer used by this OT walk. */
+    const uintptr_t packets = state->packets;
+    *state = *prev;
+    state->packets = packets;
+    const int dx = scene->screen_x - base->screen_x;
+    const int dy = scene->screen_y - base->screen_y;
+    state->x = (int16_t)(state->x + dx);
+    state->y = (int16_t)(state->y + dy);
+    if (!(state->flags & GL_BG_SCREEN)) {
+        state->viewport_x = (int16_t)(state->viewport_x + dx);
+        state->viewport_y = (int16_t)(state->viewport_y + dy);
+    }
+    if (state->flags & GL_BG_PARALLAX) {
+        const int fx = state->frac_x - dx * state->scroll_x;
+        const int fy = state->frac_y - dy * state->scroll_y;
+        state->x = (int16_t)(state->x + (fx >> 8));
+        state->y = (int16_t)(state->y + (fy >> 8));
+        state->frac_x = fx & 0xff;
+        state->frac_y = fy & 0xff;
+    }
+}
+
+static void bg_prepare_overlay_pass(BgOverlayPass *pass, const uint32_t *ot) {
+    pass->layer_count = 0;
+    pass->scene.count = 0;
+    pass->scene.packet_count = 0;
+    memset(pass->replaced, 0, sizeof(pass->replaced));
+    if (!bg_ov_overlay_tiles || bg_dump_state || ot_bg_hidden ||
+        !gl_scene_snapshot_bg(ot, &pass->scene) || pass->scene.camera != bg_ov_camera_id)
+        return;
+
+    for (int i = 0; i < pass->scene.count; i++) {
+        GlBgOverlayState *state = &pass->scene.overlays[i];
+        if (!state->packets || state->tile_count != bg_ov_overlay_tiles[i] ||
+            state->camera != pass->scene.camera || (state->flags & GL_BG_SKEW_LOOP))
+            continue;
+        bg_rebase_subframe_overlay(state, i, &pass->scene);
+        if ((state->flags & GL_BG_LOOP) &&
+            (state->viewport_w <= 0 || state->viewport_h <= 0 ||
+             (state->scroll_x && !state->width) || (state->scroll_y && !state->height)))
+            continue;
+        pass->replaced[i] = 1;
+    }
+
+    for (int i = 0; i < bg_ov_layer_count; i++) {
+        const BgOverrideLayer *layer = &bg_ov_layers[i];
+        int overlay = layer->source.overlay;
+        const GlBgOverlayState *state = &pass->scene.overlays[overlay];
+        if (!layer->tex || !pass->replaced[overlay] || !(state->flags & GL_BG_VISIBLE))
+            continue;
+        int depth = (int16_t)(state->depth + layer->source.ot);
+        if (depth >= 8 && depth <= 0xff8)
+            pass->layers[pass->layer_count++] = (BgFrameLayer){layer, (uint32_t)depth};
+    }
+    qsort(pass->layers, pass->layer_count, sizeof(*pass->layers), bg_cmp_frame_layer);
+}
+
 static void bg_ov_mark_done(int dx, int dy, int field_id, int saw_bg,
                             int has_ofs, int ofx, int ofy, int ofs_x, int ofs_y,
                             int fade_count, const BgFadeQuad *fades,
                             int bg_hidden) {
-    int match_slot = -1;
-    for (int i = 0; i < 2; i++) {
-        if (bg_pass_done[i].valid &&
-            bg_pass_done[i].dx == dx &&
-            bg_pass_done[i].dy == dy) {
-            match_slot = i;
-            break;
-        }
-    }
-    if (match_slot < 0) {
-        if (!bg_pass_done[0].valid) match_slot = 0;
-        else if (!bg_pass_done[1].valid) match_slot = 1;
-        else match_slot = (dx == 0) ? 0 : 1;
-    }
-    bg_pass_done[match_slot].valid = 1;
-    bg_pass_done[match_slot].dx = dx;
-    bg_pass_done[match_slot].dy = dy;
-    bg_pass_done[match_slot].field_id = field_id;
-    bg_pass_done[match_slot].saw_bg = saw_bg;
-    bg_pass_done[match_slot].has_ofs = has_ofs;
-    bg_pass_done[match_slot].ofx = ofx;
-    bg_pass_done[match_slot].ofy = ofy;
-    bg_pass_done[match_slot].ofs_x = ofs_x;
-    bg_pass_done[match_slot].ofs_y = ofs_y;
-    bg_pass_done[match_slot].bg_hidden = bg_hidden;
+    BgPassSlot *slot = ot_bg_pass;
+    slot->valid = 1;
+    slot->dx = dx;
+    slot->dy = dy;
+    slot->field_id = field_id;
+    slot->saw_bg = saw_bg;
+    slot->has_ofs = has_ofs;
+    slot->ofx = ofx;
+    slot->ofy = ofy;
+    slot->ofs_x = ofs_x;
+    slot->ofs_y = ofs_y;
+    slot->bg_hidden = bg_hidden;
+    slot->subframe = interp_subframe_on;
     if (fade_count < 0) fade_count = 0;
     if (fade_count > 4) fade_count = 4;
-    bg_pass_done[match_slot].fade_count = fade_count;
+    slot->fade_count = fade_count;
     if (fade_count > 0 && fades) {
-        memcpy(bg_pass_done[match_slot].fades, fades, (size_t)fade_count * sizeof(BgFadeQuad));
+        memcpy(slot->fades, fades, (size_t)fade_count * sizeof(BgFadeQuad));
     }
 }
 
-static void draw_bg_override_quad(const BgOverrideLayer *ol, const GlVtx q[6]) {
+static void draw_bg_override_quad(const BgOverrideLayer *ol, const GlVtx q[6], int raw) {
     if (!ol)
         return;
 
@@ -3424,7 +3590,7 @@ static void draw_bg_override_quad(const BgOverrideLayer *ol, const GlVtx q[6]) {
     if (!draw_base && !draw_em)
         return;
 
-    p_glUniform1i(loc_raw, 1);
+    p_glUniform1i(loc_raw, raw);
 
     if (draw_base) {
         p_glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)(sizeof(GlVtx) * 6u), q);
@@ -3465,50 +3631,192 @@ static void draw_bg_override_quad(const BgOverrideLayer *ol, const GlVtx q[6]) {
     }
 }
 
-static void bg_ov_draw_single_layer(const BgOverrideLayer *ol,
-                                    int ax0, int ay0, int aw, int ah,
-                                    int ofs_x, int ofs_y,
-                                    int has_ofs, int cur_ofx, int cur_ofy) {
-    if (!ol || (!ol->tex && !ol->emissive.tex) || aw <= 0 || ah <= 0)
-        return;
+typedef struct {
+    float origin_x, origin_y;  /* GPU coordinates of the PS1 screen origin */
+    float left, top, right, bottom; /* target bounds in PS1 screen coordinates */
+    int dw, dh;
+    int has_ofs, ofx, ofy;
+} BgLayerView;
 
+typedef struct {
+    float pos, start, end; /* screen position and source interval in PS1 pixels */
+} BgAxisSpan;
+
+static int bg_clip_span(BgAxisSpan *span, float lo, float hi) {
+    if (span->pos < lo) {
+        span->start += lo - span->pos;
+        span->pos = lo;
+    }
+    if (span->pos + span->end - span->start > hi)
+        span->end = span->start + hi - span->pos;
+    return span->end > span->start;
+}
+
+static void bg_draw_layer_spans(const BgOverrideLayer *layer, uint32_t depth,
+                                const GlBgOverlayState *state, const BgLayerView *view,
+                                BgAxisSpan x, BgAxisSpan y) {
+    const float du = (layer->u1 - layer->u0) / layer->base_w;
+    const float dv = (layer->v1 - layer->v0) / layer->base_h;
+    const float u0 = layer->u0 + du * x.start, u1 = layer->u0 + du * x.end;
+    const float v0 = layer->v0 + dv * y.start, v1 = layer->v0 + dv * y.end;
+    const float x0 = view->origin_x + x.pos, x1 = x0 + x.end - x.start;
+    const float y0 = view->origin_y + y.pos, y1 = y0 + y.end - y.start;
+    const float z = 2.0f * fminf((float)depth / OT_DEPTH_SCALE, 1.0f) - 1.0f;
+    const uint8_t r = state ? state->r : 128;
+    const uint8_t g = state ? state->g : 128;
+    const uint8_t b = state ? state->b : 128;
+    const GlVtx q[6] = {
+        {x0, y0, z, u0, v0, r, g, b, 255}, {x1, y0, z, u1, v0, r, g, b, 255},
+        {x0, y1, z, u0, v1, r, g, b, 255}, {x1, y0, z, u1, v0, r, g, b, 255},
+        {x1, y1, z, u1, v1, r, g, b, 255}, {x0, y1, z, u0, v1, r, g, b, 255}
+    };
+    draw_bg_override_quad(layer, q, !state || state->raw);
+}
+
+typedef struct {
+    int origin, offset, size, period;
+    int anchored, horizontal;
+} BgLoopAxis;
+
+/* Match fldbg_drawOverlay, including signed remainder, the 16px boundary
+ * branch and the original negative-Y correction using scrollX. */
+static BgLoopAxis bg_loop_axis(const GlBgOverlayState *state, int horizontal) {
+    const int scroll = horizontal ? state->scroll_x : state->scroll_y;
+    const int frac = horizontal ? state->frac_x : state->frac_y;
+    BgLoopAxis axis = {
+        .origin = horizontal ? state->x : state->y,
+        .offset = horizontal ? state->viewport_x : state->viewport_y,
+        .size = horizontal ? state->viewport_w : state->viewport_h,
+        .period = scroll ? (horizontal ? state->width : state->height) : 0,
+        .anchored = (state->flags & GL_BG_SCREEN) != 0,
+        .horizontal = horizontal
+    };
+    if (scroll < 0)
+        axis.origin = (int16_t)(axis.origin + ((frac + 0x100 - state->scroll_x) >> 8));
+    if (axis.period) {
+        int edge = axis.size - axis.period;
+        axis.origin = (int16_t)((axis.origin - edge) % axis.period + edge);
+    }
+    return axis;
+}
+
+static int bg_loop_anchor(const BgLoopAxis *axis, int local, int *screen) {
+    int pos = (int16_t)(axis->origin + local);
+    if (axis->period) {
+        if (pos + 16 >= axis->period)
+            pos = (int16_t)(pos - axis->period);
+        else if (pos < -15)
+            pos = (int16_t)(pos + axis->period);
+    }
+    if (axis->anchored || axis->period) {
+        *screen = (int16_t)(pos + axis->offset);
+        return pos + axis->offset >= -15 &&
+               pos < axis->size + (axis->anchored && axis->horizontal);
+    }
+    *screen = pos;
+    return pos >= -15 && pos < axis->offset + axis->size;
+}
+
+enum { BG_LOOP_SPANS = 160 };
+
+static void bg_add_loop_span(BgAxisSpan spans[BG_LOOP_SPANS], int *count,
+                             int position, int source, float lo, float hi) {
+    BgAxisSpan span = {(float)position, (float)source, (float)(source + 16)};
+    if (!bg_clip_span(&span, lo, hi))
+        return;
+    if (*count) {
+        BgAxisSpan *prev = &spans[*count - 1];
+        if (prev->end == span.start && prev->pos - prev->start == span.pos - span.start) {
+            prev->end = span.end;
+            return;
+        }
+    }
+    if (*count < BG_LOOP_SPANS)
+        spans[(*count)++] = span;
+}
+
+static int bg_loop_spans(const BgLoopAxis *axis, int rel, int length, int center,
+                         float lo, float hi, BgAxisSpan spans[BG_LOOP_SPANS]) {
+    int count = 0;
+    /* Extend world loops and screen loops whose viewport covers the center.
+     * A smaller screen viewport retains its authored tile culling. */
+    const int full_axis = !axis->anchored || (axis->offset <= 0 && axis->offset + axis->size >= center);
+    const int repeat = full_axis && axis->period >= 16 && rel + length <= axis->period;
+    const float native_lo = (axis->anchored || repeat) ? fmaxf(lo, 0.0f) : lo;
+    const float native_hi = (axis->anchored || repeat) ? fminf(hi, (float)center) : hi;
+    for (int src = 0; src < length; src += 16) {
+        int position;
+        if (bg_loop_anchor(axis, rel + src, &position))
+            bg_add_loop_span(spans, &count, position, src, native_lo, native_hi);
+    }
+    if (repeat) {
+        const float limits[2][2] = {{lo, fminf(hi, 0.0f)}, {fmaxf(lo, (float)center), hi}};
+        for (int side = 0; side < 2; side++) {
+            const float start = limits[side][0], end = limits[side][1];
+            if (end <= start)
+                continue;
+            const int origin = axis->origin + axis->offset + rel;
+            int position = origin + (int)floorf((start - origin - length) / axis->period) * axis->period;
+            for (; position < end; position += axis->period)
+                for (int src = 0; src < length; src += 16)
+                    bg_add_loop_span(spans, &count, position + src, src, start, end);
+        }
+    }
+    return count;
+}
+
+static void bg_draw_layer(const BgOverrideLayer *layer, uint32_t depth,
+                          const GlBgOverlayState *state, const BgLayerView *view) {
+    if (state && (state->flags & GL_BG_LOOP)) {
+        BgLoopAxis x = bg_loop_axis(state, 1), y = bg_loop_axis(state, 0);
+        BgAxisSpan xs[BG_LOOP_SPANS], ys[BG_LOOP_SPANS];
+        int nx = bg_loop_spans(&x, layer->source.x, layer->base_w, view->dw, view->left, view->right, xs);
+        int ny = bg_loop_spans(&y, layer->source.y, layer->base_h, view->dh, view->top, view->bottom, ys);
+        for (int j = 0; j < ny; j++)
+            for (int i = 0; i < nx; i++)
+                bg_draw_layer_spans(layer, depth, state, view, xs[i], ys[j]);
+        return;
+    }
+    float x, y;
+    if (state) {
+        x = (float)(state->x + layer->source.x);
+        y = (float)(state->y + layer->source.y);
+    } else if (layer->has_origin) {
+        if (!view->has_ofs)
+            return;
+        x = (float)(layer->origin_x + view->ofx);
+        y = (float)(layer->origin_y + view->ofy);
+    } else {
+        x = (float)((view->has_ofs && bg_ov_has_dump_ofs) ? view->ofx - bg_ov_dump_ofx : 0);
+        y = (float)((view->has_ofs && bg_ov_has_dump_ofs) ? view->ofy - bg_ov_dump_ofy : 0);
+    }
+    BgAxisSpan xs = {x, 0, (float)layer->base_w};
+    BgAxisSpan ys = {y, 0, (float)layer->base_h};
+    /* A lone SCREEN bit takes the ordinary PS1 branch. Its pixels still
+     * belong to the center view, so it contributes no room-sized wings. */
+    if (state && (state->flags & GL_BG_SCREEN) &&
+        (!bg_clip_span(&xs, 0, (float)view->dw) || !bg_clip_span(&ys, 0, (float)view->dh)))
+        return;
+    bg_draw_layer_spans(layer, depth, state, view, xs, ys);
+}
+
+static void bg_ov_draw_single_layer(const BgOverrideLayer *layer, uint32_t depth,
+                                    const GlBgOverlayState *state) {
+    if (ot_bg_aw <= 0 || ot_bg_ah <= 0)
+        return;
     const float sub_ox = interp_subframe_on ? interp_subframe_ofs_x : 0.0f;
     const float sub_oy = interp_subframe_on ? interp_subframe_ofs_y : 0.0f;
-    float x0, y0, x1, y1;
-    if (ol->has_origin) {
-        if (!has_ofs)
-            return;
-        x0 = (float)(ofs_x + ol->origin_x + cur_ofx) + sub_ox;
-        y0 = (float)(ofs_y + ol->origin_y + cur_ofy) + sub_oy;
-        x1 = x0 + (float)ol->base_w;
-        y1 = y0 + (float)ol->base_h;
-    } else {
-        const int sdx = (has_ofs && bg_ov_has_dump_ofs) ? (cur_ofx - bg_ov_dump_ofx) : 0;
-        const int sdy = (has_ofs && bg_ov_has_dump_ofs) ? (cur_ofy - bg_ov_dump_ofy) : 0;
-        x0 = (float)(ofs_x + sdx) + sub_ox;
-        y0 = (float)(ofs_y + sdy) + sub_oy;
-        x1 = x0 + (float)ol->base_w;
-        y1 = y0 + (float)ol->base_h;
-    }
-
-    float d = (float)ol->ot_slot / OT_DEPTH_SCALE;
-    if (d < 0.0f) d = 0.0f;
-    if (d > 1.0f) d = 1.0f;
-    const float z = 2.0f * d - 1.0f;
-
-    GlVtx q[6] = {
-        { x0, y0, z, ol->u0, ol->v0, 128, 128, 128, 255 },
-        { x1, y0, z, ol->u1, ol->v0, 128, 128, 128, 255 },
-        { x0, y1, z, ol->u0, ol->v1, 128, 128, 128, 255 },
-        { x1, y0, z, ol->u1, ol->v0, 128, 128, 128, 255 },
-        { x1, y1, z, ol->u1, ol->v1, 128, 128, 128, 255 },
-        { x0, y1, z, ol->u0, ol->v1, 128, 128, 128, 255 }
+    const BgLayerView view = {
+        .origin_x = ot_bg_ofs_x + sub_ox, .origin_y = ot_bg_ofs_y + sub_oy,
+        .right = (float)ot_bg_aw, .bottom = (float)ot_bg_ah,
+        .dw = ot_bg_aw, .dh = ot_bg_ah,
+        .has_ofs = ot_bg_has_ofs, .ofx = ot_bg_ofx, .ofy = ot_bg_ofy
     };
 
     p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
     p_glViewport(0, 0, VRAM_W * fbo_scale, VRAM_H * fbo_scale);
     p_glEnable(GL_SCISSOR_TEST);
-    p_glScissor(ax0 * fbo_scale, ay0 * fbo_scale, aw * fbo_scale, ah * fbo_scale);
+    p_glScissor(ot_bg_ax0 * fbo_scale, ot_bg_ay0 * fbo_scale, ot_bg_aw * fbo_scale, ot_bg_ah * fbo_scale);
     p_glDisable(GL_STENCIL_TEST);
     p_glEnable(GL_DEPTH_TEST);
     p_glDepthFunc(GL_LEQUAL);
@@ -3522,7 +3830,7 @@ static void bg_ov_draw_single_layer(const BgOverrideLayer *ol,
     p_glBindVertexArray(vao);
     p_glBindBuffer(GL_ARRAY_BUFFER, vbo);
 
-    draw_bg_override_quad(ol, q);
+    bg_draw_layer(layer, depth, state, &view);
 
     p_glDepthMask(GL_TRUE);
     p_glDisable(GL_DEPTH_TEST);
@@ -3536,40 +3844,36 @@ static void bg_ov_draw_single_layer(const BgOverrideLayer *ol,
     fbo_draw_gen++;
 }
 
-static void bg_ov_emit_up_to(uint32_t target_ot_slot) {
-    if (!ot_bg_active || !ot_bg_saw_bg || ot_bg_hidden ||
-        ot_bg_field_id < 0 || bg_ov_field != ot_bg_field_id ||
-        ot_bg_next_idx >= bg_ov_layer_count)
-        return;
-    if (bg_ov_camera_id >= 0 && gl_scene_current_bg_camera_id() != bg_ov_camera_id)
+static void bg_ov_emit_up_to(uint32_t target_ot_slot, int native_overlay) {
+    if (!ot_bg_active || !ot_bg_saw_bg || ot_bg_hidden || (psx_ot_side && native_overlay >= 0) ||
+        ot_bg_field_id < 0 || bg_ov_field != ot_bg_field_id)
         return;
 
+    const BgOverlayPass *pass = &ot_bg_pass->overlays;
+    const int count = bg_ov_overlay_tiles ? pass->layer_count : bg_ov_layer_count;
     int flushed = 0;
-    while (ot_bg_next_idx < bg_ov_layer_count) {
-        const BgOverrideLayer *ol = &bg_ov_layers[ot_bg_next_idx];
-        const int ready = (ol->tex != 0 || target_ot_slot == 0u)
-            ? (ol->ot_slot >= target_ot_slot)
-            : (ol->ot_slot > target_ot_slot);
-        if (!ready)
+    while (ot_bg_next_idx < count) {
+        const BgFrameLayer *item = bg_ov_overlay_tiles ? &pass->layers[ot_bg_next_idx] : NULL;
+        const BgOverrideLayer *layer = item ? item->layer : &bg_ov_layers[ot_bg_next_idx];
+        const uint32_t depth = item ? item->ot_slot : layer->ot_slot;
+        if (depth < target_ot_slot)
+            break;
+        if (depth == target_ot_slot &&
+            (item ? layer->source.overlay < native_overlay : !layer->tex && target_ot_slot != 0))
             break;
         if (!flushed) {
             gl_backend_flush();
             flushed = 1;
         }
-        bg_ov_draw_single_layer(ol,
-                                ot_bg_ax0, ot_bg_ay0, ot_bg_aw, ot_bg_ah,
-                                ot_bg_ofs_x, ot_bg_ofs_y,
-                                ot_bg_has_ofs, ot_bg_ofx, ot_bg_ofy);
+        const GlBgOverlayState *state = item ? &pass->scene.overlays[layer->source.overlay] : NULL;
+        bg_ov_draw_single_layer(layer, depth, state);
         ot_bg_next_idx++;
     }
 }
 
 static void emit_rect_gl(const Gp0Mode *m, const Gp0Vtx *v, int w, int h,
                          int is_ov, GLuint tex, int is_field_bg, int tex_layer) {
-    if (ot_bg_active && ot_bg_next_idx < bg_ov_layer_count && !psx_ot_side &&
-        psx_ot_slot <= bg_ov_layers[ot_bg_next_idx].ot_slot) {
-        bg_ov_emit_up_to(psx_ot_slot);
-    }
+    bg_ov_emit_up_to(psx_ot_slot, GL_BG_MAX_OVERLAYS);
     int wd = 0;
     const float z = current_ot_depth(&wd);
     const int use_array = (m->textured && tex_layer >= 0);
@@ -3751,10 +4055,7 @@ static void gl_poly(const Gp0Mode *m, const Gp0Vtx *v, int n) {
         }
     }
 
-    if (ot_bg_active && ot_bg_next_idx < bg_ov_layer_count && !psx_ot_side &&
-        psx_ot_slot <= bg_ov_layers[ot_bg_next_idx].ot_slot) {
-        bg_ov_emit_up_to(psx_ot_slot);
-    }
+    bg_ov_emit_up_to(psx_ot_slot, GL_BG_MAX_OVERLAYS);
 
     const int nverts = (n == 4) ? 6 : 3;
     int wd = 0;
@@ -3917,10 +4218,7 @@ static void gl_line(const Gp0Mode *m, const Gp0Vtx *a, const Gp0Vtx *b) {
     if (!initialized || psx_wide_pass != 0)
         return;
 
-    if (ot_bg_active && ot_bg_next_idx < bg_ov_layer_count && !psx_ot_side &&
-        psx_ot_slot <= bg_ov_layers[ot_bg_next_idx].ot_slot) {
-        bg_ov_emit_up_to(psx_ot_slot);
-    }
+    bg_ov_emit_up_to(psx_ot_slot, GL_BG_MAX_OVERLAYS);
 
     int wd = 0;
     const float z = current_ot_depth(&wd);
@@ -4011,14 +4309,24 @@ static int gl_sprite16(unsigned int tp, unsigned int cmd, unsigned int xy, unsig
         bg_dump_capture_tile(&m, &v, psx_ot_slot);
     }
     if (is_field_bg && backend_active && ot_bg_active && !ot_bg_hidden &&
-        bg_ov_field == ot_bg_field_id &&
-        bg_override_has_layer(psx_ot_slot, m.semi, m.abr)) {
-        if (ot_bg_next_idx < bg_ov_layer_count &&
-            psx_ot_slot <= bg_ov_layers[ot_bg_next_idx].ot_slot) {
-            bg_ov_emit_up_to(psx_ot_slot);
+        bg_ov_field == ot_bg_field_id) {
+        if (bg_ov_overlay_tiles) {
+            const BgOverlayPass *pass = &ot_bg_pass->overlays;
+            int overlay = gl_scene_bg_packet_overlay(&pass->scene, psx_gpu_packet);
+            if (overlay >= 0) {
+                bg_ov_emit_up_to(psx_ot_slot, overlay);
+                if (pass->replaced[overlay]) {
+                    if (!ot_skip_soft_fallback && fallback_ops && fallback_ops->rect)
+                        fallback_ops->rect(&m, &v, 16, 16);
+                    stat_sprite16++;
+                    return 1;
+                }
+            }
+        } else if (bg_override_has_layer(psx_ot_slot, m.semi, m.abr)) {
+            bg_ov_emit_up_to(psx_ot_slot, GL_BG_MAX_OVERLAYS);
+            stat_sprite16++;
+            return 1;
         }
-        stat_sprite16++;
-        return 1;
     }
 
     int is_ov = 0;
@@ -4357,6 +4665,7 @@ void psx_gpu_ot_begin(const unsigned int *ot) {
              (interp_subframe_on && (cur_mode == 1 || cur_mode == 2 || cur_mode == 3)))) ? 1 : 0;
     }
     ot_bg_active = 1;
+    ot_bg_pass = bg_pass_for_draw(ax0, ay0);
     ot_bg_next_idx = 0;
     ot_bg_ax0 = ax0;
     ot_bg_ay0 = ay0;
@@ -4407,14 +4716,16 @@ void psx_gpu_ot_begin(const unsigned int *ot) {
         bg_dump_ofy = ot_bg_ofy;
         bg_dump_state = 2;
     }
+
+    bg_prepare_overlay_pass(&ot_bg_pass->overlays, ot);
+    if (ot_bg_pass->overlays.layer_count > 0)
+        ot_bg_saw_bg = 1;
 }
 
 void psx_gpu_ot_done(void) {
     if (!ot_bg_active)
         return;
-    if (ot_bg_saw_bg && !ot_bg_hidden && ot_bg_next_idx < bg_ov_layer_count) {
-        bg_ov_emit_up_to(0u);
-    }
+    bg_ov_emit_up_to(0u, -1);
     bg_ov_mark_done(ot_bg_ax0, ot_bg_ay0, ot_bg_field_id, ot_bg_saw_bg,
                     ot_bg_has_ofs, ot_bg_ofx, ot_bg_ofy,
                     ot_bg_ofs_x, ot_bg_ofs_y,
@@ -4918,6 +5229,15 @@ void gl_backend_set_interp_subframe(int on) {
         if (!fast_forward_on)
             ot_skip_soft_fallback = 0;
     }
+    bg_subframe_source.count = 0;
+    if (on && bg_ov_overlay_tiles && gl_scene_current_field_id() >= 0) {
+        /* PutDrawEnv can clear the displayed buffer before OT begin. */
+        PsxDisplayInfo display;
+        psx_gpu_display_info(&display);
+        const BgPassSlot *prior = bg_find_pass(display.x, display.y);
+        if (prior && !prior->subframe && prior->field_id == bg_ov_field)
+            bg_subframe_source = prior->overlays.scene;
+    }
 }
 
 void gl_backend_set_interp_subframe_offset(float ox, float oy) {
@@ -4950,7 +5270,9 @@ static int cmp_wide16_wing_tile(const void *pa, const void *pb) {
     /* Exact PS1 back-to-front OT order: larger ot_slot first. */
     if (a->tile.ot_slot != b->tile.ot_slot)
         return (a->tile.ot_slot > b->tile.ot_slot) ? -1 : 1;
-    /* At equal ot_slot, draw opaque tiles before semi-transparent glow/lighting tiles. */
+    if (bg_ov_overlay_tiles && a->tile.overlay != b->tile.overlay)
+        return b->tile.overlay - a->tile.overlay;
+    /* Legacy layer ordering draws opaque tiles before semi-transparent lighting. */
     if (a->tile.semi != b->tile.semi)
         return (a->tile.semi < b->tile.semi) ? -1 : 1;
     /* PS1 addPrim LIFO order within an OT bucket. */
@@ -4963,7 +5285,41 @@ typedef struct {
     int dx, dy, dw, dh;
     int ofs_x, ofs_y;
     int cur_ofx, cur_ofy;
+    const BgOverlayPass *pass;
 } OverscanTileCtx;
+
+static int bg_replaces_border_tile(const BgOverlayPass *pass, const GlBgTile *tile) {
+    if (bg_ov_overlay_tiles)
+        return pass && pass->replaced[tile->overlay];
+    return bg_ov_field == scene_last_field_id &&
+           bg_override_has_layer(tile->ot_slot, tile->semi, tile->abr);
+}
+
+static int bg_border_layer_count(const BgOverlayPass *pass, int field) {
+    if (bg_ov_field != field)
+        return 0;
+    if (bg_ov_overlay_tiles)
+        return pass ? pass->layer_count : 0;
+    return (bg_ov_camera_id < 0 || gl_scene_current_bg_camera_id() == bg_ov_camera_id)
+        ? bg_ov_layer_count : 0;
+}
+
+static int bg_border_layer_first(const BgFrameLayer *layer, int tile_index) {
+    if (tile_index >= wide16_wing_tile_count)
+        return 1;
+    const GlBgTile *tile = &wide16_wing_tiles[tile_index].tile;
+    if (layer->ot_slot != tile->ot_slot)
+        return layer->ot_slot > tile->ot_slot;
+    if (bg_ov_overlay_tiles)
+        return layer->layer->source.overlay > tile->overlay;
+    return layer->layer->tex && !layer->layer->semi && tile->semi;
+}
+
+static BgFrameLayer bg_border_layer(const BgOverlayPass *pass, int index) {
+    if (bg_ov_overlay_tiles)
+        return pass->layers[index];
+    return (BgFrameLayer){&bg_ov_layers[index], bg_ov_layers[index].ot_slot};
+}
 
 static void overscan_collect_border_tile_cb(const GlBgTile *tile, void *userdata) {
     const OverscanTileCtx *ctx = (const OverscanTileCtx *)userdata;
@@ -4975,8 +5331,7 @@ static void overscan_collect_border_tile_cb(const GlBgTile *tile, void *userdata
         return;
     if (sx >= 0 && sx + 16 <= ctx->dw && sy >= 0 && sy + 16 <= ctx->dh)
         return;
-    if (bg_ov_field == scene_last_field_id &&
-        bg_override_has_layer(tile->ot_slot, tile->semi, tile->abr))
+    if (bg_replaces_border_tile(ctx->pass, tile))
         return;
     if (wide16_wing_tile_count < WIDE16_MAX_WING_TILES) {
         Wide16WingTile *dst = &wide16_wing_tiles[wide16_wing_tile_count];
@@ -5018,6 +5373,7 @@ typedef struct {
     int fully_black;
     int field_ready;
     int in_holdoff;
+    const BgOverlayPass *overlays;
     int fade_count;
     BgFadeQuad fades[4];
 } ScenePresentState;
@@ -5201,57 +5557,33 @@ static int snapshot_model_bg_overscan(int dx, int dy, int dw, int dh,
         octx.ofs_y = ofs_y;
         octx.cur_ofx = cur_ofx;
         octx.cur_ofy = cur_ofy;
+        octx.pass = ps ? ps->overlays : NULL;
+        const GlBgOverlayFrame *scene = octx.pass && octx.pass->scene.count ? &octx.pass->scene : NULL;
         wide16_wing_tile_count = 0;
-        gl_scene_iter_field_bg_tiles(overscan_collect_border_tile_cb, &octx, live_ofx, live_ofy, NULL);
+        gl_scene_iter_field_bg_tiles(overscan_collect_border_tile_cb, &octx,
+                                     scene ? cur_ofx : live_ofx, scene ? cur_ofy : live_ofy, scene);
         if (wide16_wing_tile_count > 1) {
             qsort(wide16_wing_tiles, (size_t)wide16_wing_tile_count,
                   sizeof(Wide16WingTile), cmp_wide16_wing_tile);
         }
 
-        const int has_bg_ov = (bg_ov_layer_count > 0 && bg_ov_field == scene_last_field_id &&
-                               (bg_ov_camera_id < 0 || gl_scene_current_bg_camera_id() == bg_ov_camera_id));
-        TileBatch tb;
-        memset(&tb, 0, sizeof(tb));
+        const BgLayerView view = {
+            .origin_x = (float)(ofs_x + BG_OVERSCAN_PX), .origin_y = (float)(ofs_y + BG_OVERSCAN_PX),
+            .left = -BG_OVERSCAN_PX, .top = -BG_OVERSCAN_PX,
+            .right = (float)(dw + BG_OVERSCAN_PX), .bottom = (float)(dh + BG_OVERSCAN_PX),
+            .dw = dw, .dh = dh, .has_ofs = has_bg_ofs, .ofx = cur_ofx, .ofy = cur_ofy
+        };
+        const int layers = bg_border_layer_count(octx.pass, scene_last_field_id);
+        TileBatch tb = {0};
         active_tile_batch = &tb;
-        int ov_i = 0;
-        int tile_i = 0;
-        while ((has_bg_ov && ov_i < bg_ov_layer_count) || tile_i < wide16_wing_tile_count) {
-            const int take_ov = (has_bg_ov && ov_i < bg_ov_layer_count) &&
-                                (tile_i >= wide16_wing_tile_count ||
-                                 bg_ov_layers[ov_i].ot_slot > wide16_wing_tiles[tile_i].tile.ot_slot ||
-                                 (bg_ov_layers[ov_i].ot_slot == wide16_wing_tiles[tile_i].tile.ot_slot &&
-                                  bg_ov_layers[ov_i].tex != 0 &&
-                                  !bg_ov_layers[ov_i].semi && wide16_wing_tiles[tile_i].tile.semi));
-            if (take_ov) {
+        int ov_i = 0, tile_i = 0;
+        while (ov_i < layers || tile_i < wide16_wing_tile_count) {
+            const BgFrameLayer item = ov_i < layers ? bg_border_layer(octx.pass, ov_i) : (BgFrameLayer){0};
+            if (item.layer && bg_border_layer_first(&item, tile_i)) {
                 tile_batch_flush(&tb);
-                const BgOverrideLayer *ol = &bg_ov_layers[ov_i++];
-                if (!ol->tex && !ol->emissive.tex) continue;
-                float x0, y0;
-                if (ol->has_origin) {
-                    x0 = (float)(ofs_x + ol->origin_x + cur_ofx + BG_OVERSCAN_PX);
-                    y0 = (float)(ofs_y + ol->origin_y + cur_ofy + BG_OVERSCAN_PX);
-                } else {
-                    const int sdx = bg_ov_has_dump_ofs ? (cur_ofx - bg_ov_dump_ofx) : 0;
-                    const int sdy = bg_ov_has_dump_ofs ? (cur_ofy - bg_ov_dump_ofy) : 0;
-                    x0 = (float)(ofs_x + sdx + BG_OVERSCAN_PX);
-                    y0 = (float)(ofs_y + sdy + BG_OVERSCAN_PX);
-                }
-                const float x1 = x0 + (float)ol->base_w;
-                const float y1 = y0 + (float)ol->base_h;
-                float d = (float)ol->ot_slot / OT_DEPTH_SCALE;
-                if (d < 0.0f) d = 0.0f;
-                if (d > 1.0f) d = 1.0f;
-                const float z = 2.0f * d - 1.0f;
-
-                GlVtx q[6] = {
-                    { x0, y0, z, ol->u0, ol->v0, 128, 128, 128, 255 },
-                    { x1, y0, z, ol->u1, ol->v0, 128, 128, 128, 255 },
-                    { x0, y1, z, ol->u0, ol->v1, 128, 128, 128, 255 },
-                    { x1, y0, z, ol->u1, ol->v0, 128, 128, 128, 255 },
-                    { x1, y1, z, ol->u1, ol->v1, 128, 128, 128, 255 },
-                    { x0, y1, z, ol->u0, ol->v1, 128, 128, 128, 255 }
-                };
-                draw_bg_override_quad(ol, q);
+                const GlBgOverlayState *state = scene ? &scene->overlays[item.layer->source.overlay] : NULL;
+                bg_draw_layer(item.layer, item.ot_slot, state, &view);
+                ov_i++;
             } else {
                 overscan_draw_border_tile(&wide16_wing_tiles[tile_i++].tile, &octx, &tb);
             }
@@ -5409,15 +5741,7 @@ static void eval_scene_present_state(int dx, int dy, int fid, int is_field,
                                      ScenePresentState *out) {
     memset(out, 0, sizeof(*out));
 
-    const BgPassSlot *buf_slot = NULL;
-    for (int i = 0; i < 2; i++) {
-        if (bg_pass_done[i].valid &&
-            bg_pass_done[i].dx == dx &&
-            bg_pass_done[i].dy == dy) {
-            buf_slot = &bg_pass_done[i];
-            break;
-        }
-    }
+    const BgPassSlot *buf_slot = bg_find_pass(dx, dy);
 
     int live_sub = 0, live_hidden = 0;
     uint8_t live_fr = 0, live_fg = 0, live_fb = 0;
@@ -5486,6 +5810,9 @@ static void eval_scene_present_state(int dx, int dy, int fid, int is_field,
                         buf_slot->field_id == fid &&
                         buf_slot->field_id == scene_last_field_id &&
                         bg_ov_ok && !fully_black);
+
+    if (out->field_ready && bg_ov_overlay_tiles)
+        out->overlays = &buf_slot->overlays;
 
     if (scene_field_holdoff > 0) {
         out->in_holdoff = 1;
@@ -5771,6 +6098,7 @@ typedef struct {
     int cur_ofx, cur_ofy;
     float cam_shift_x, cam_shift_y;
     float wide_pan_x;
+    const BgOverlayPass *pass;
 } Wide16TileCtx;
 
 static void wide16_room_bounds_cb(const GlBgTile *tile, void *userdata) {
@@ -5780,7 +6108,7 @@ static void wide16_room_bounds_cb(const GlBgTile *tile, void *userdata) {
 }
 
 static int wide16_get_room_bounds_x(int fid, int cam_id, int live_ofx, int live_ofy,
-                                    int *out_min_x, int *out_max_x) {
+                                    const BgOverlayPass *pass, int *out_min_x, int *out_max_x) {
     if (bg_ov_layer_count > 0 && bg_ov_field == fid &&
         (bg_ov_camera_id < 0 || bg_ov_camera_id == cam_id)) {
         int found = 0;
@@ -5789,6 +6117,14 @@ static int wide16_get_room_bounds_x(int fid, int cam_id, int live_ofx, int live_
             const BgOverrideLayer *ol = &bg_ov_layers[i];
             if (!ol->tex || !ol->has_origin || ol->base_w <= 0)
                 continue;
+            if (bg_ov_overlay_tiles) {
+                if (ol->source.dynamic || !bg_ov_overlay_tiles[ol->source.overlay])
+                    continue;
+                if (pass && ol->source.overlay < pass->scene.count &&
+                    (pass->scene.overlays[ol->source.overlay].flags &
+                     (GL_BG_SCREEN | GL_BG_LOOP | GL_BG_PARALLAX | GL_BG_SKEW_LOOP)))
+                    continue;
+            }
             if (ol->origin_x < lo) lo = ol->origin_x;
             if (ol->origin_x + ol->base_w > hi) hi = ol->origin_x + ol->base_w;
             found = 1;
@@ -5839,8 +6175,7 @@ static void wide16_collect_border_tile_cb(const GlBgTile *tile, void *userdata) 
      * cover the strip exposed when the first tile shifts into the center. */
     if (base_sx >= 2 && base_sx + 16 <= ctx->dw - 2)
         return;
-    if (bg_ov_field == scene_last_field_id &&
-        bg_override_has_layer(tile->ot_slot, tile->semi, tile->abr))
+    if (bg_replaces_border_tile(ctx->pass, tile))
         return;
     if (wide16_wing_tile_count < WIDE16_MAX_WING_TILES) {
         Wide16WingTile *dst = &wide16_wing_tiles[wide16_wing_tile_count];
@@ -5878,41 +6213,6 @@ static void wide16_draw_border_tile(const GlBgTile *tile, const Wide16TileCtx *c
     const float y0 = (float)ctx->ofs_y + sy;
     tile_batch_push(tb, &m, x0, y0, z, (float)tile->u, (float)tile->v,
                     clamp_u8(tile->r), clamp_u8(tile->g), clamp_u8(tile->b));
-}
-
-static void wide16_draw_bg_override_layer(const BgOverrideLayer *ol,
-                                          int ofs_x, int ofs_y, int margin_x,
-                                          int cur_ofx, int cur_ofy,
-                                          float cam_shift_x, float cam_shift_y,
-                                          float wide_pan_x) {
-    if (!ol || (!ol->tex && !ol->emissive.tex))
-        return;
-    float x0, y0;
-    if (ol->has_origin) {
-        x0 = (float)(ofs_x + ol->origin_x + cur_ofx + margin_x) + cam_shift_x + wide_pan_x;
-        y0 = (float)(ofs_y + ol->origin_y + cur_ofy) + cam_shift_y;
-    } else {
-        const int sdx = bg_ov_has_dump_ofs ? (cur_ofx - bg_ov_dump_ofx) : 0;
-        const int sdy = bg_ov_has_dump_ofs ? (cur_ofy - bg_ov_dump_ofy) : 0;
-        x0 = (float)(ofs_x + sdx + margin_x) + cam_shift_x + wide_pan_x;
-        y0 = (float)(ofs_y + sdy) + cam_shift_y;
-    }
-    const float x1 = x0 + (float)ol->base_w;
-    const float y1 = y0 + (float)ol->base_h;
-    float d = (float)ol->ot_slot / OT_DEPTH_SCALE;
-    if (d < 0.0f) d = 0.0f;
-    if (d > 1.0f) d = 1.0f;
-    const float z = 2.0f * d - 1.0f;
-
-    GlVtx q[6] = {
-        { x0, y0, z, ol->u0, ol->v0, 128, 128, 128, 255 },
-        { x1, y0, z, ol->u1, ol->v0, 128, 128, 128, 255 },
-        { x0, y1, z, ol->u0, ol->v1, 128, 128, 128, 255 },
-        { x1, y0, z, ol->u1, ol->v0, 128, 128, 128, 255 },
-        { x1, y1, z, ol->u1, ol->v1, 128, 128, 128, 255 },
-        { x0, y1, z, ol->u0, ol->v1, 128, 128, 128, 255 }
-    };
-    draw_bg_override_quad(ol, q);
 }
 
 int gl_backend_present_wide(int dx, int dy, int dw, int dh,
@@ -6094,8 +6394,7 @@ int gl_backend_present_wide(int dx, int dy, int dw, int dh,
     int room_min_x = 0, room_max_x = 0;
     if (is_field && has_bg_ofs) {
         gl_scene_live_bg_offset(&live_ofx, &live_ofy);
-        const int cam_id = gl_scene_current_bg_camera_id();
-        if (wide16_get_room_bounds_x(fid, cam_id, live_ofx, live_ofy, &room_min_x, &room_max_x)) {
+        if (wide16_get_room_bounds_x(fid, cam_id, live_ofx, live_ofy, ps.overlays, &room_min_x, &room_max_x)) {
             have_room_bounds = 1;
             const float eff_ofx = (float)cur_ofx + cam_shift_x + present_shift_x;
             const int room_w = room_max_x - room_min_x;
@@ -6163,34 +6462,35 @@ int gl_backend_present_wide(int dx, int dy, int dw, int dh,
         wctx.cam_shift_x = cam_shift_x;
         wctx.cam_shift_y = cam_shift_y;
         wctx.wide_pan_x = wide_pan_x;
+        wctx.pass = ps.overlays;
+        const GlBgOverlayFrame *scene = wctx.pass && wctx.pass->scene.count ? &wctx.pass->scene : NULL;
 
         wide16_wing_tile_count = 0;
-        gl_scene_iter_field_bg_tiles(wide16_collect_border_tile_cb, &wctx, live_ofx, live_ofy, NULL);
+        gl_scene_iter_field_bg_tiles(wide16_collect_border_tile_cb, &wctx,
+                                     scene ? cur_ofx : live_ofx, scene ? cur_ofy : live_ofy, scene);
         if (wide16_wing_tile_count > 1) {
             qsort(wide16_wing_tiles, (size_t)wide16_wing_tile_count,
                   sizeof(Wide16WingTile), cmp_wide16_wing_tile);
         }
 
-        const int has_bg_ov = (bg_ov_layer_count > 0 && bg_ov_field == fid &&
-                               (bg_ov_camera_id < 0 || gl_scene_current_bg_camera_id() == bg_ov_camera_id));
-        TileBatch tb;
-        memset(&tb, 0, sizeof(tb));
+        const float shift = (float)margin_x + cam_shift_x + wide_pan_x;
+        const BgLayerView view = {
+            .origin_x = ofs_x + shift, .origin_y = ofs_y + cam_shift_y,
+            .left = -shift, .top = -cam_shift_y,
+            .right = dw + 2.0f * margin_x - shift, .bottom = dh - cam_shift_y,
+            .dw = dw, .dh = dh, .has_ofs = has_bg_ofs, .ofx = cur_ofx, .ofy = cur_ofy
+        };
+        const int layers = bg_border_layer_count(wctx.pass, fid);
+        TileBatch tb = {0};
         active_tile_batch = &tb;
-        int ov_i = 0;
-        int tile_i = 0;
-        while ((has_bg_ov && ov_i < bg_ov_layer_count) || tile_i < wide16_wing_tile_count) {
-            const int take_ov = (has_bg_ov && ov_i < bg_ov_layer_count) &&
-                                (tile_i >= wide16_wing_tile_count ||
-                                 bg_ov_layers[ov_i].ot_slot > wide16_wing_tiles[tile_i].tile.ot_slot ||
-                                 (bg_ov_layers[ov_i].ot_slot == wide16_wing_tiles[tile_i].tile.ot_slot &&
-                                  bg_ov_layers[ov_i].tex != 0 &&
-                                  !bg_ov_layers[ov_i].semi && wide16_wing_tiles[tile_i].tile.semi));
-            if (take_ov) {
+        int ov_i = 0, tile_i = 0;
+        while (ov_i < layers || tile_i < wide16_wing_tile_count) {
+            const BgFrameLayer item = ov_i < layers ? bg_border_layer(wctx.pass, ov_i) : (BgFrameLayer){0};
+            if (item.layer && bg_border_layer_first(&item, tile_i)) {
                 tile_batch_flush(&tb);
-                wide16_draw_bg_override_layer(&bg_ov_layers[ov_i++],
-                                              ofs_x, ofs_y, margin_x,
-                                              cur_ofx, cur_ofy,
-                                              cam_shift_x, cam_shift_y, wide_pan_x);
+                const GlBgOverlayState *state = scene ? &scene->overlays[item.layer->source.overlay] : NULL;
+                bg_draw_layer(item.layer, item.ot_slot, state, &view);
+                ov_i++;
             } else {
                 wide16_draw_border_tile(&wide16_wing_tiles[tile_i++].tile, &wctx, &tb);
             }
