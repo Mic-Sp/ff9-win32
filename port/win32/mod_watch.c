@@ -22,6 +22,8 @@ typedef struct {
     int started;
     int model_id;
     int field_id;
+    unsigned char cameras[256];
+    int root_seen;
 } ChangeBatch;
 
 static ModRegistryScan *previous;
@@ -65,9 +67,24 @@ static void apply_change(const char *path, void *ctx) {
         const char *name = path + 12;
         char *end;
         unsigned long id = strtoul(name, &end, 10);
-        if (end != name && *end == '/' && id <= 0xffff && batch->field_id != (int)id) {
-            gl_backend_reload_background((int)id, path);
+        if (end == name || *end != '/' || id > 0xffff)
+            return;
+        if (batch->field_id != (int)id) {
             batch->field_id = (int)id;
+            batch->root_seen = 0;
+            memset(batch->cameras, 0, sizeof(batch->cameras));
+        }
+        const char *dir = end + 1;
+        if (!_strnicmp(dir, "cam_", 4)) {
+            const char *number = dir + 4;
+            unsigned long camera = strtoul(number, &end, 10);
+            if (end != number && *end == '/' && camera <= 255 && !batch->root_seen && !batch->cameras[camera]) {
+                batch->cameras[camera] = 1;
+                gl_backend_reload_background((int)id, (int)camera, path);
+            }
+        } else if (!batch->root_seen) {
+            batch->root_seen = 1;
+            gl_backend_reload_background((int)id, -1, path);
         }
     } else if (_strnicmp(path, "textures/", 9) == 0) {
         gl_backend_reload_texture(path);
@@ -97,7 +114,7 @@ static void watch_complete(ModJob *base) {
             warned = 0;
         }
         if (mod_registry_scans_match(previous, job->scan)) {
-            ChangeBatch batch = {0, -1, -1};
+            ChangeBatch batch = {.model_id = -1, .field_id = -1};
             if (mod_registry_publish_scan(job->scan, apply_change, &batch) && !batch.started)
                 mod_watch_report("mod registry", 1);
             job->scan = NULL;

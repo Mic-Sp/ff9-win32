@@ -9,6 +9,7 @@
 #include <GL/glcorearb.h>
 #include <SDL2/SDL.h>
 #include <direct.h>
+#include <limits.h>
 #include <math.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -44,7 +45,9 @@ enum {
     DUMP_DEDUP_SLOTS = 4096,
     DUMP_DEDUP_MASK = DUMP_DEDUP_SLOTS - 1,
     DUMP_DEDUP_MAX_PROBE = 32,
-    BG_OV_MAX_LAYERS = 64,
+    BG_OV_MAX_LAYERS = 1024,
+    BG_OV_MAX_ATLASES = 16,
+    BG_CACHE_MAX_BYTES = 256 * 1024 * 1024,
     BG_DUMP_MAX_LAYERS = 1024,
     BG_DUMP_BATCH_SIZE = 32,
     BG_OVERSCAN_PX = 8,
@@ -118,6 +121,8 @@ typedef struct {
     int width;
     int height;
     GLuint tex;
+    float u0, v0, u1, v1;
+    int owns_tex;
     BgEmissiveMeta emissive;
 } BgOverrideLayer;
 
@@ -239,6 +244,7 @@ static PFNGLACTIVETEXTUREPROC p_glActiveTexture;
 static PFNGLBINDTEXTUREPROC p_glBindTexture;
 static PFNGLTEXIMAGE2DPROC p_glTexImage2D;
 static PFNGLTEXSUBIMAGE2DPROC p_glTexSubImage2D;
+static PFNGLGENERATEMIPMAPPROC p_glGenerateMipmap;
 static PFNGLTEXIMAGE3DPROC p_glTexImage3D;
 static PFNGLTEXSUBIMAGE3DPROC p_glTexSubImage3D;
 static PFNGLTEXPARAMETERIPROC p_glTexParameteri;
@@ -402,7 +408,9 @@ static int interp_subframe_on;
 static float interp_subframe_ofs_x;
 static float interp_subframe_ofs_y;
 static int ot_skip_soft_fallback;
-static BgOverrideLayer bg_ov_layers[BG_OV_MAX_LAYERS];
+/* Borrows the pinned field/camera cache entry. */
+static const BgOverrideLayer *bg_ov_layers;
+static const uint8_t *bg_ov_keys;
 /* Async mod-asset cache (end of file). */
 static const uint32_t *tex_ov_get(uint64_t hash, int *out_w, int *out_h);
 static void async_start(void);
@@ -507,6 +515,7 @@ static int load_procs(void) {
     LOAD(glTexSubImage2D);
     LOAD(glTexParameteri);
     LOAD(glPixelStorei);
+    load_sym("glGenerateMipmap", &p_glGenerateMipmap);
     /* Optional 3D/array texture entry points for unified page atlas batching. */
     load_sym("glTexImage3D", &p_glTexImage3D);
     load_sym("glTexSubImage3D", &p_glTexSubImage3D);
@@ -823,7 +832,7 @@ static GLuint create_program(void) {
         "            texel = vec4(texture(u_tex, v_uv).rgb, 1.0);\n"
         "        } else if (u_is_override == 5) {\n"
         "            texel = texelFetch(u_page_array, ivec3(tc & 255, v_layer), 0);\n"
-        "        } else if (u_is_override == 2) {\n"
+        "        } else if (u_is_override == 2 || u_is_override == 6) {\n"
         "            texel = texture(u_tex, v_uv);\n"
         "        } else if (u_is_override != 0) {\n"
         "            vec2 uv = (vec2(tc & 255) + fract(v_uv)) / 256.0;\n"
@@ -835,6 +844,7 @@ static GLuint create_program(void) {
         "        if (u_stp_pass == 1 && texel.a > 0.75) discard;\n"
         "        if (u_stp_pass == 2 && texel.a <= 0.75) discard;\n"
         "        if (u_stp_pass == 3 && texel.a < 0.5) discard;\n"
+        "        if (u_is_override == 6) texel.rgb = clamp(texel.rgb / texel.a, 0.0, 1.0);\n"
         "        col = (u_raw != 0) ? texel.rgb : clamp(texel.rgb * v_color.rgb * (255.0 / 128.0), 0.0, 1.0);\n"
         "    } else {\n"
         "        col = v_color.rgb;\n"
@@ -1678,19 +1688,8 @@ static void bg_dump_clear_layers(void) {
 }
 
 static void bg_ov_clear_layers(void) {
-    if (p_glDeleteTextures) {
-        for (int i = 0; i < bg_ov_layer_count; i++) {
-            if (bg_ov_layers[i].tex) {
-                p_glDeleteTextures(1, &bg_ov_layers[i].tex);
-                bg_ov_layers[i].tex = 0;
-            }
-            if (bg_ov_layers[i].emissive.tex) {
-                p_glDeleteTextures(1, &bg_ov_layers[i].emissive.tex);
-                bg_ov_layers[i].emissive.tex = 0;
-            }
-        }
-    }
-    memset(bg_ov_layers, 0, sizeof(bg_ov_layers));
+    bg_ov_layers = NULL;
+    bg_ov_keys = NULL;
     bg_ov_layer_count = 0;
     bg_ov_field = -1;
     bg_ov_camera_id = -1;
@@ -1719,7 +1718,9 @@ static int bg_cmp_ov_layer(const void *a, const void *b) {
         return (la->tex != 0) ? -1 : 1; /* base-textured before emissive-only */
     if (la->semi != lb->semi)
         return la->semi - lb->semi;
-    return la->abr - lb->abr;
+    if (la->abr != lb->abr)
+        return la->abr - lb->abr;
+    return (la->index > lb->index) - (la->index < lb->index);
 }
 
 static int bg_override_has_layer(uint32_t ot_slot, int semi, int abr) {
@@ -1728,18 +1729,11 @@ static int bg_override_has_layer(uint32_t ot_slot, int semi, int abr) {
         return 0;
     if (bg_ov_camera_id >= 0 && gl_scene_current_bg_camera_id() != bg_ov_camera_id)
         return 0;
-    for (int i = 0; i < bg_ov_layer_count; i++) {
-        if (bg_ov_layers[i].ot_slot == ot_slot &&
-            bg_ov_layers[i].semi == semi &&
-            bg_ov_layers[i].abr == abr &&
-            bg_ov_layers[i].tex != 0)
-            return 1;
-    }
-    return 0;
+    return ot_slot < 4096 && (bg_ov_keys[ot_slot] & (1u << (semi * 4 + abr)));
 }
 
 /* Mod worker thread: disk read + GDI+ decode + BGRA->RGBA swizzle. Returns heap RGBA8 (caller frees) or NULL. */
-static uint8_t *decode_bg_png(const char *path, int skip_w, int skip_h,
+static uint8_t *decode_bg_png(const char *path, int skip_w, int skip_h, int premultiply,
                               int *out_w, int *out_h, int *out_skipped) {
     if (out_skipped) *out_skipped = 0;
     DWORD attr = GetFileAttributesA(path);
@@ -1789,10 +1783,20 @@ static uint8_t *decode_bg_png(const char *path, int skip_w, int skip_h,
         const uint8_t *srow = (const uint8_t *)bd.Scan0 + (ptrdiff_t)y * (ptrdiff_t)bd.Stride;
         uint8_t *drow = rgba + (size_t)y * (size_t)w * 4u;
         for (UINT x = 0; x < w; x++) {
-            drow[x * 4u + 0u] = srow[x * 4u + 2u];
-            drow[x * 4u + 1u] = srow[x * 4u + 1u];
-            drow[x * 4u + 2u] = srow[x * 4u + 0u];
-            drow[x * 4u + 3u] = srow[x * 4u + 3u];
+            const uint8_t *src = srow + x * 4u;
+            uint8_t *dst = drow + x * 4u;
+            const unsigned a = src[3];
+            if (premultiply && a != 255) {
+                /* Filter coverage and color together; the shader recovers straight RGB. */
+                dst[0] = (uint8_t)((src[2] * a + 127) / 255);
+                dst[1] = (uint8_t)((src[1] * a + 127) / 255);
+                dst[2] = (uint8_t)((src[0] * a + 127) / 255);
+            } else {
+                dst[0] = src[2];
+                dst[1] = src[1];
+                dst[2] = src[0];
+            }
+            dst[3] = (uint8_t)a;
         }
     }
 
@@ -1804,7 +1808,19 @@ static uint8_t *decode_bg_png(const char *path, int skip_w, int skip_h,
 }
 
 /* Main thread: the only GL work left for a decoded background layer. */
-static GLuint upload_bg_rgba(const uint8_t *rgba, int w, int h) {
+enum { BG_MIP_LEVELS = 2, BG_MIP_ATLAS_PAD = 1 << BG_MIP_LEVELS };
+
+static size_t bg_mip_bytes(int w, int h) {
+    size_t bytes = 0;
+    for (int level = 0; level < BG_MIP_LEVELS && (w > 1 || h > 1); level++) {
+        if (w > 1) w /= 2;
+        if (h > 1) h /= 2;
+        bytes += (size_t)w * h * 4;
+    }
+    return bytes;
+}
+
+static GLuint upload_bg_rgba(const uint8_t *rgba, int w, int h, int mipmapped) {
     if (!rgba || w <= 0 || h <= 0)
         return 0;
     GLuint tex = 0;
@@ -1815,10 +1831,15 @@ static GLuint upload_bg_rgba(const uint8_t *rgba, int w, int h) {
     p_glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
     p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    const int mipmaps = mipmapped && p_glGenerateMipmap;
+    p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, mipmaps ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR);
     p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)w, (GLsizei)h, 0,
                    GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    if (mipmaps) {
+        p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, BG_MIP_LEVELS);
+        p_glGenerateMipmap(GL_TEXTURE_2D);
+    }
     p_glBindTexture(GL_TEXTURE_2D, 0);
     return tex;
 }
@@ -1866,15 +1887,23 @@ int gl_backend_write_bgra_png(const char *path, int w, int h, uint32_t *bgra) {
     return status == 0;
 }
 
-/* One field's background overrides, decoded on the mod worker and kept in the CPU cache (bg_cache). */
+typedef struct {
+    int id, w, h;
+    int mipmapped;
+    uint8_t *rgba;
+} BgCpuAtlas;
+
+/* The worker owns this decode result until the main thread consumes it. */
 typedef struct {
     int index;
     uint32_t ot_slot;
     int semi, abr;
     int has_origin, origin_x, origin_y;
     int base_w, base_h;
-    uint8_t *rgba;    /* NULL: emissive-only layer */
+    uint8_t *rgba;    /* NULL for packed or emissive-only layers */
     int w, h;
+    int atlas_slot;
+    int rect_x, rect_y, rect_w, rect_h;
     uint8_t *em_rgba; /* NULL: no emissive map */
     int ew, eh;
     float em_strength, em_offset_x, em_offset_y;
@@ -1884,10 +1913,11 @@ typedef struct {
 } BgCpuLayer;
 
 typedef struct {
-    int field_id;
-    int camera_id;
+    char manifest[MOD_REGISTRY_PATH_SIZE];
     int has_dump_ofs, dump_ofx, dump_ofy;
     int skipped_untouched;
+    int atlas_count;
+    BgCpuAtlas atlases[BG_OV_MAX_ATLASES];
     int layer_count;
     size_t bytes;
     BgCpuLayer layers[BG_OV_MAX_LAYERS];
@@ -1895,6 +1925,8 @@ typedef struct {
 
 static void bg_cpu_field_free(BgCpuField *f) {
     if (!f) return;
+    for (int i = 0; i < f->atlas_count; i++)
+        free(f->atlases[i].rgba);
     for (int i = 0; i < f->layer_count; i++) {
         free(f->layers[i].rgba);
         free(f->layers[i].em_rgba);
@@ -1902,24 +1934,116 @@ static void bg_cpu_field_free(BgCpuField *f) {
     free(f);
 }
 
-static const BgCpuField *bg_cache_get(int field_id, int urgent);
+typedef struct {
+    char manifest[MOD_REGISTRY_PATH_SIZE];
+    int has_dump_ofs, dump_ofx, dump_ofy;
+    int layer_count;
+    size_t bytes;
+    int texture_count;
+    int atlas_count;
+    GLuint atlas_tex[BG_OV_MAX_ATLASES];
+    /* A sprite is replaced only by an uploaded base layer with the same OT and blend. */
+    uint8_t keys[4096];
+    BgOverrideLayer layers[];
+} BgGpuField;
 
-/* Mod worker thread: bg.json parse, missing-file probes and every PNG decode for one field. No GL. */
-static int bg_parse_field_cpu(int field_id, BgCpuField *out, int hot) {
-    out->field_id = field_id;
-    out->camera_id = -1;
+static const BgGpuField *bg_cache_get(int field_id, int camera_id, int urgent);
 
-    char rel[MOD_REGISTRY_PATH_SIZE], jpath[MOD_REGISTRY_PATH_SIZE];
-    snprintf(rel, sizeof(rel), "backgrounds/%d/bg.json", field_id);
-    if (!mod_registry_resolve(rel, jpath, sizeof(jpath)))
-        return 1;
+static int bg_json_int(const JVal *v, int max, int *out) {
+    if (!v || v->type != J_NUM || !(v->u.num >= 0 && v->u.num <= max))
+        return 0;
+    int value = (int)v->u.num;
+    if (value != v->u.num)
+        return 0;
+    *out = value;
+    return 1;
+}
+
+static int bg_atlas_slot(const BgCpuField *f, int id) {
+    for (int i = 0; i < f->atlas_count; i++)
+        if (f->atlases[i].id == id) return i;
+    return -1;
+}
+
+static int bg_decode_atlases(BgCpuField *out, const JVal *atlases, const char *dir) {
+    if (atlases->u.arr.count > BG_OV_MAX_ATLASES)
+        return 0;
+    for (size_t i = 0; i < atlases->u.arr.count; i++) {
+        const JVal *atlas = j_at(atlases, i);
+        const char *file = j_str(j_get(atlas, "file"));
+        int id, w, h, padding;
+        if (!file || !*file || !bg_json_int(j_get(atlas, "id"), INT_MAX, &id) ||
+            !bg_json_int(j_get(atlas, "width"), 4096, &w) ||
+            !bg_json_int(j_get(atlas, "height"), 4096, &h) || !w || !h ||
+            bg_atlas_slot(out, id) >= 0)
+            return 0;
+        const size_t bytes = (size_t)w * h * 4;
+        if (bytes > BG_CACHE_MAX_BYTES - out->bytes)
+            return 0;
+        char rel[MOD_REGISTRY_PATH_SIZE], path[MOD_REGISTRY_PATH_SIZE];
+        int n = snprintf(rel, sizeof(rel), "%s/%s", dir, file);
+        if (n < 0 || (size_t)n >= sizeof(rel) || !mod_registry_resolve(rel, path, sizeof(path)))
+            return 0;
+        BgCpuAtlas *a = &out->atlases[out->atlas_count++];
+        a->id = id;
+        a->mipmapped = bg_json_int(j_get(atlas, "padding"), 4096, &padding) &&
+                       padding >= BG_MIP_ATLAS_PAD;
+        a->rgba = decode_bg_png(path, 0, 0, 1, &a->w, &a->h, NULL);
+        if (!a->rgba || a->w != w || a->h != h)
+            return 0;
+        out->bytes += bytes;
+    }
+    return 1;
+}
+
+static int bg_read_atlas_rect(const BgCpuField *f, const char *obj, const char *end,
+                              int *slot, int rect[4]) {
+    JParser parser = {obj, end + 1, 0};
+    JVal *layer = j_parse_value(&parser);
+    int id;
+    int ok = bg_json_int(j_get(layer, "atlas"), INT_MAX, &id);
+    const JVal *r = j_get(layer, "rect");
+    *slot = ok ? bg_atlas_slot(f, id) : -1;
+    ok = *slot >= 0 && r && r->type == J_ARR && r->u.arr.count == 4;
+    for (int i = 0; ok && i < 4; i++)
+        ok = bg_json_int(j_at(r, i), 4096, &rect[i]);
+    if (ok) {
+        const BgCpuAtlas *a = &f->atlases[*slot];
+        ok = rect[2] > 0 && rect[3] > 0 && rect[0] + rect[2] <= a->w && rect[1] + rect[3] <= a->h;
+        if (a->mipmapped) {
+            const int pad = BG_MIP_ATLAS_PAD;
+            ok = ok && rect[0] >= pad && rect[1] >= pad &&
+                 rect[0] % pad == 0 && rect[1] % pad == 0 &&
+                 rect[0] + rect[2] + pad <= a->w && rect[1] + rect[3] + pad <= a->h;
+        }
+    }
+    jval_free(layer);
+    return ok;
+}
+
+/* Resolve each camera's manifest and layer paths through the same mod registry.
+ * A legacy root manifest can still target one camera or omit camera_id. */
+static int bg_parse_field_cpu(int field_id, int camera_id, BgCpuField *out, int hot) {
+    char dir[64], rel[MOD_REGISTRY_PATH_SIZE], jpath[MOD_REGISTRY_PATH_SIZE];
+    int scoped = 0;
+    if (camera_id > 0) {
+        gl_scene_bg_override_dir(dir, field_id, camera_id);
+        snprintf(rel, sizeof(rel), "%s/bg.json", dir);
+        scoped = mod_registry_resolve(rel, jpath, sizeof(jpath));
+    }
+    if (!scoped) {
+        gl_scene_bg_override_dir(dir, field_id, 0);
+        snprintf(rel, sizeof(rel), "%s/bg.json", dir);
+        if (!mod_registry_resolve(rel, jpath, sizeof(jpath)))
+            return 1;
+    }
     FILE *fp = fopen(jpath, "rb");
     if (!fp)
         return 0;
 
     fseek(fp, 0, SEEK_END);
     const long fsz = ftell(fp);
-    if (fsz <= 0 || fsz > 1024 * 1024 || fseek(fp, 0, SEEK_SET) != 0) {
+    if (fsz <= 0 || fsz > 2 * 1024 * 1024 || fseek(fp, 0, SEEK_SET) != 0) {
         fclose(fp);
         return 0;
     }
@@ -1931,39 +2055,55 @@ static int bg_parse_field_cpu(int field_id, BgCpuField *out, int hot) {
     const size_t rd = fread(buf, 1, (size_t)fsz, fp);
     fclose(fp);
     buf[rd] = '\0';
-    if (hot) {
+    const char *layers_key = strstr(buf, "\"layers\"");
+    const char *atlases_key = strstr(buf, "\"atlases\"");
+    const char *header_end = layers_key;
+    if (atlases_key && (!header_end || atlases_key < header_end))
+        header_end = atlases_key;
+    const char *kcam = strstr(buf, "\"camera_id\"");
+    const char *kdox = strstr(buf, "\"dump_ofx\"");
+    const char *kdoy = strstr(buf, "\"dump_ofy\"");
+    int manifest_camera = -1;
+    if (kcam && (!header_end || kcam < header_end)) {
+        const char *col = strchr(kcam + 11, ':');
+        if (col) sscanf(col + 1, "%d", &manifest_camera);
+    }
+    if (manifest_camera >= 0 && manifest_camera != camera_id) {
+        free(buf);
+        return !scoped;
+    }
+    strcpy(out->manifest, jpath);
+    if (kdox && (!header_end || kdox < header_end)) {
+        const char *col = strchr(kdox + 10, ':');
+        if (col && sscanf(col + 1, "%d", &out->dump_ofx) == 1)
+            out->has_dump_ofs = 1;
+    }
+    if (kdoy && (!header_end || kdoy < header_end)) {
+        const char *col = strchr(kdoy + 10, ':');
+        if (col && sscanf(col + 1, "%d", &out->dump_ofy) == 1)
+            out->has_dump_ofs = 1;
+    }
+
+    if (hot || atlases_key) {
         JParser parser = {buf, buf + rd, 0};
         if (rd >= 3 && !memcmp(buf, "\xef\xbb\xbf", 3))
             parser.p += 3;
         JVal *json = j_parse_value(&parser);
         j_skip_ws(&parser);
         const JVal *layers = j_get(json, "layers");
-        const int valid = rd == (size_t)fsz && json && json->type == J_OBJ &&
-                          parser.p == parser.end && (!layers || layers->type == J_ARR);
+        const JVal *atlases = j_get(json, "atlases");
+        int valid = rd == (size_t)fsz && json && json->type == J_OBJ &&
+                    parser.p == parser.end && (!layers || layers->type == J_ARR) &&
+                    (!atlases || atlases->type == J_ARR);
+        if (valid && atlases) {
+            valid = layers && layers->u.arr.count <= BG_OV_MAX_LAYERS &&
+                    bg_decode_atlases(out, atlases, dir);
+        }
         jval_free(json);
         if (!valid) {
             free(buf);
             return 0;
         }
-    }
-
-    const char *layers_key = strstr(buf, "\"layers\"");
-    const char *kcam = strstr(buf, "\"camera_id\"");
-    const char *kdox = strstr(buf, "\"dump_ofx\"");
-    const char *kdoy = strstr(buf, "\"dump_ofy\"");
-    if (kcam && (!layers_key || kcam < layers_key)) {
-        const char *col = strchr(kcam + 11, ':');
-        if (col) sscanf(col + 1, "%d", &out->camera_id);
-    }
-    if (kdox && (!layers_key || kdox < layers_key)) {
-        const char *col = strchr(kdox + 10, ':');
-        if (col && sscanf(col + 1, "%d", &out->dump_ofx) == 1)
-            out->has_dump_ofs = 1;
-    }
-    if (kdoy && (!layers_key || kdoy < layers_key)) {
-        const char *col = strchr(kdoy + 10, ':');
-        if (col && sscanf(col + 1, "%d", &out->dump_ofy) == 1)
-            out->has_dump_ofs = 1;
     }
 
     const char *p = layers_key;
@@ -2126,16 +2266,22 @@ static int bg_parse_field_cpu(int field_id, BgCpuField *out, int hot) {
             }
         }
 
-        if (has_file && has_ot && fname[0] != '\0') {
+        int atlas_slot = -1, rect[4] = {0};
+        const char *katlas = strstr(obj, "\"atlas\"");
+        if (katlas && katlas < end && (!has_ot || !bg_read_atlas_rect(out, obj, end, &atlas_slot, rect))) {
+            free(buf);
+            return 0;
+        }
+        if (has_ot && (atlas_slot >= 0 || (has_file && fname[0]))) {
             char path[MOD_REGISTRY_PATH_SIZE];
-            int n = snprintf(rel, sizeof(rel), "backgrounds/%d/%s", field_id, fname);
-            if (n > 0 && (size_t)n < sizeof(rel)) {
-                int tw = 0, th = 0, skipped = 0;
+            int n = atlas_slot < 0 ? snprintf(rel, sizeof(rel), "%s/%s", dir, fname) : 0;
+            if (atlas_slot >= 0 || (n > 0 && (size_t)n < sizeof(rel))) {
+                int tw = rect[2], th = rect[3], skipped = 0;
                 const int skip_w = explicit_override ? 0 : base_w;
                 const int skip_h = explicit_override ? 0 : base_h;
                 uint8_t *tex = NULL;
-                if (mod_registry_resolve(rel, path, sizeof(path))) {
-                    tex = decode_bg_png(path, skip_w, skip_h, &tw, &th, &skipped);
+                if (atlas_slot < 0 && mod_registry_resolve(rel, path, sizeof(path))) {
+                    tex = decode_bg_png(path, skip_w, skip_h, 1, &tw, &th, &skipped);
                     if (hot && !tex && !skipped) {
                         free(buf);
                         return 0;
@@ -2143,8 +2289,8 @@ static int bg_parse_field_cpu(int field_id, BgCpuField *out, int hot) {
                 }
 
                 if (emissive_fname[0] != '\0') {
-                    n = snprintf(rel, sizeof(rel), "backgrounds/%d/%s", field_id, emissive_fname);
-                } else {
+                    n = snprintf(rel, sizeof(rel), "%s/%s", dir, emissive_fname);
+                } else if (atlas_slot < 0) {
                     const char *slash1 = strrchr(fname, '/');
                     const char *slash2 = strrchr(fname, '\\');
                     const char *last_slash = (slash1 && slash2) ? ((slash1 > slash2) ? slash1 : slash2)
@@ -2152,16 +2298,16 @@ static int bg_parse_field_cpu(int field_id, BgCpuField *out, int hot) {
                     const char *dot = strrchr(fname, '.');
                     if (dot && (!last_slash || dot > last_slash)) {
                         const int stem_len = (int)(dot - fname);
-                        n = snprintf(rel, sizeof(rel), "backgrounds/%d/%.*s_emissive%s",
-                                     field_id, stem_len, fname, dot);
+                        n = snprintf(rel, sizeof(rel), "%s/%.*s_emissive%s",
+                                     dir, stem_len, fname, dot);
                     } else {
-                        n = snprintf(rel, sizeof(rel), "backgrounds/%d/%s_emissive.png", field_id, fname);
+                        n = snprintf(rel, sizeof(rel), "%s/%s_emissive.png", dir, fname);
                     }
                 }
                 int ew = 0, eh = 0;
                 uint8_t *em_tex = NULL;
                 if (n > 0 && (size_t)n < sizeof(rel) && mod_registry_resolve(rel, path, sizeof(path))) {
-                    em_tex = decode_bg_png(path, 0, 0, &ew, &eh, NULL);
+                    em_tex = decode_bg_png(path, 0, 0, 0, &ew, &eh, NULL);
                     if (hot && !em_tex) {
                         free(tex);
                         free(buf);
@@ -2171,7 +2317,17 @@ static int bg_parse_field_cpu(int field_id, BgCpuField *out, int hot) {
                 if (skipped && !em_tex) {
                     out->skipped_untouched++;
                     free(tex);
-                } else if (tex || em_tex) {
+                } else if (atlas_slot >= 0 || tex || em_tex) {
+                    const size_t bytes = (size_t)(tex ? tw * th * 4 : 0) + (size_t)(em_tex ? ew * eh * 4 : 0);
+                    if (bytes > BG_CACHE_MAX_BYTES - out->bytes) {
+                        port_log("gl_bg: field %d camera %d exceeds the background texture budget\n",
+                                 field_id, camera_id);
+                        free(tex);
+                        free(em_tex);
+                        free(buf);
+                        return 0;
+                    }
+                    out->bytes += bytes;
                     BgCpuLayer *ol = &out->layers[out->layer_count++];
                     ol->index = layer_index;
                     ol->ot_slot = ot_slot;
@@ -2183,6 +2339,11 @@ static int bg_parse_field_cpu(int field_id, BgCpuField *out, int hot) {
                     ol->base_w = (base_w > 0) ? base_w : 320;
                     ol->base_h = (base_h > 0) ? base_h : 224;
                     ol->rgba = tex;
+                    ol->atlas_slot = atlas_slot;
+                    ol->rect_x = rect[0];
+                    ol->rect_y = rect[1];
+                    ol->rect_w = rect[2];
+                    ol->rect_h = rect[3];
                     ol->w = tw;
                     ol->h = th;
                     ol->em_rgba = em_tex;
@@ -2196,7 +2357,6 @@ static int bg_parse_field_cpu(int field_id, BgCpuField *out, int hot) {
                     ol->light_color[2] = light_color[2];
                     ol->light_radius = light_radius;
                     ol->light_flicker = light_flicker;
-                    out->bytes += (size_t)(tex ? tw * th * 4 : 0) + (size_t)(em_tex ? ew * eh * 4 : 0);
                 }
             }
         }
@@ -2207,20 +2367,37 @@ static int bg_parse_field_cpu(int field_id, BgCpuField *out, int hot) {
     return 1;
 }
 
-/* Main thread: GL upload of a cached, already-decoded field (bg_ov_clear_layers ran for this field). */
-static void bg_upload_field(const BgCpuField *f) {
-    bg_ov_camera_id = f->camera_id;
-    bg_ov_has_dump_ofs = f->has_dump_ofs;
-    bg_ov_dump_ofx = f->dump_ofx;
-    bg_ov_dump_ofy = f->dump_ofy;
-    int emissive_loaded = 0;
-    for (int i = 0; i < f->layer_count && bg_ov_layer_count < BG_OV_MAX_LAYERS; i++) {
+/* Main thread only. Ownership of textures stays with the cache entry. */
+static BgGpuField *bg_upload_field(const BgCpuField *f) {
+    BgGpuField *pack = calloc(1, sizeof(*pack) + f->layer_count * sizeof(*pack->layers));
+    if (!pack)
+        return NULL;
+    strcpy(pack->manifest, f->manifest);
+    pack->has_dump_ofs = f->has_dump_ofs;
+    pack->dump_ofx = f->dump_ofx;
+    pack->dump_ofy = f->dump_ofy;
+    for (int i = 0; i < f->atlas_count; i++) {
+        const BgCpuAtlas *a = &f->atlases[i];
+        GLuint tex = upload_bg_rgba(a->rgba, a->w, a->h, a->mipmapped);
+        if (!tex) {
+            p_glDeleteTextures(pack->atlas_count, pack->atlas_tex);
+            free(pack);
+            return NULL;
+        }
+        pack->atlas_tex[pack->atlas_count++] = tex;
+        pack->texture_count++;
+        pack->bytes += (size_t)a->w * a->h * 4;
+        if (a->mipmapped && p_glGenerateMipmap)
+            pack->bytes += bg_mip_bytes(a->w, a->h);
+    }
+    for (int i = 0; i < f->layer_count; i++) {
         const BgCpuLayer *src = &f->layers[i];
-        const GLuint tex = upload_bg_rgba(src->rgba, src->w, src->h);
-        const GLuint em_tex = upload_bg_rgba(src->em_rgba, src->ew, src->eh);
+        const GLuint tex = src->atlas_slot >= 0 ? pack->atlas_tex[src->atlas_slot]
+                                               : upload_bg_rgba(src->rgba, src->w, src->h, 1);
+        const GLuint em_tex = upload_bg_rgba(src->em_rgba, src->ew, src->eh, 0);
         if (!tex && !em_tex)
             continue;
-        BgOverrideLayer *ol = &bg_ov_layers[bg_ov_layer_count++];
+        BgOverrideLayer *ol = &pack->layers[pack->layer_count++];
         ol->index = src->index;
         ol->ot_slot = src->ot_slot;
         ol->semi = src->semi;
@@ -2233,6 +2410,16 @@ static void bg_upload_field(const BgCpuField *f) {
         ol->width = tex ? src->w : src->ew;
         ol->height = tex ? src->h : src->eh;
         ol->tex = tex;
+        if (src->atlas_slot >= 0) {
+            const BgCpuAtlas *a = &f->atlases[src->atlas_slot];
+            ol->u0 = src->rect_x / (float)a->w;
+            ol->v0 = src->rect_y / (float)a->h;
+            ol->u1 = (src->rect_x + src->rect_w) / (float)a->w;
+            ol->v1 = (src->rect_y + src->rect_h) / (float)a->h;
+        } else {
+            ol->owns_tex = tex != 0;
+            ol->u1 = ol->v1 = 1.0f;
+        }
         ol->emissive.tex = em_tex;
         ol->emissive.width = em_tex ? src->ew : 0;
         ol->emissive.height = em_tex ? src->eh : 0;
@@ -2244,34 +2431,40 @@ static void bg_upload_field(const BgCpuField *f) {
         ol->emissive.light_color[2] = src->light_color[2];
         ol->emissive.light_radius = src->light_radius;
         ol->emissive.light_flicker = src->light_flicker;
-        if (em_tex) emissive_loaded++;
+        if (tex && src->ot_slot < sizeof(pack->keys))
+            pack->keys[src->ot_slot] |= (uint8_t)(1u << (src->semi * 4 + src->abr));
+        if (ol->owns_tex) {
+            pack->bytes += (size_t)src->w * src->h * 4;
+            if (p_glGenerateMipmap)
+                pack->bytes += bg_mip_bytes(src->w, src->h);
+        }
+        if (em_tex)
+            pack->bytes += (size_t)src->ew * src->eh * 4;
+        pack->texture_count += ol->owns_tex + (em_tex != 0);
     }
-    const int field_id = f->field_id;
-    const int skipped_untouched = f->skipped_untouched;
-    if (bg_ov_layer_count > 1) {
-        qsort(bg_ov_layers, (size_t)bg_ov_layer_count, sizeof(BgOverrideLayer), bg_cmp_ov_layer);
-    }
-    if (bg_ov_layer_count > 0 || skipped_untouched > 0) {
-        port_log("gl_bg: loaded %d override layer(s) for field %d (skipped %d untouched, emissive=%d)\n",
-                 bg_ov_layer_count, field_id, skipped_untouched, emissive_loaded);
-    }
+    qsort(pack->layers, pack->layer_count, sizeof(*pack->layers), bg_cmp_ov_layer);
+    return pack;
 }
 
-static void bg_load_overrides_for_field(int field_id) {
-    bg_ov_clear_layers();
-    bg_ov_field = field_id;
-    if (field_id < 0 || !overrides_enabled || !bg_override_dir_exists)
+static void bg_activate_field(const BgGpuField *pack) {
+    if (!pack)
         return;
-    /* Cached: upload only. Otherwise queue the decode (urgent) and draw the vanilla tiles until it lands. */
-    const BgCpuField *f = bg_cache_get(field_id, 1);
-    if (f)
-        bg_upload_field(f);
+    bg_ov_layers = pack->layers;
+    bg_ov_keys = pack->keys;
+    bg_ov_layer_count = pack->layer_count;
+    bg_ov_has_dump_ofs = pack->has_dump_ofs;
+    bg_ov_dump_ofx = pack->dump_ofx;
+    bg_ov_dump_ofy = pack->dump_ofy;
 }
 
 static void bg_sync_field(void) {
     const int fid = gl_scene_current_field_id();
-    if (fid != bg_ov_field) {
-        bg_load_overrides_for_field(fid);
+    const int camera_id = gl_scene_current_bg_camera_id();
+    if (fid != bg_ov_field || camera_id != bg_ov_camera_id) {
+        bg_ov_clear_layers();
+        bg_ov_field = fid;
+        bg_ov_camera_id = camera_id;
+        bg_activate_field(bg_cache_get(fid, camera_id, 1));
     }
     if (bg_dump_auto && fid >= 0 && fid != bg_last_auto_dump_field && bg_dump_state == 0) {
         bg_last_auto_dump_field = fid;
@@ -3235,7 +3428,7 @@ static void draw_bg_override_quad(const BgOverrideLayer *ol, const GlVtx q[6]) {
 
     if (draw_base) {
         p_glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)(sizeof(GlVtx) * 6u), q);
-        p_glUniform1i(loc_is_override, 2);
+        p_glUniform1i(loc_is_override, 6); /* Premultiplied field background. */
         p_glBindTexture(GL_TEXTURE_2D, ol->tex);
         if (ol->semi) {
             p_glUniform1i(loc_stp_pass, 0);
@@ -3250,17 +3443,17 @@ static void draw_bg_override_quad(const BgOverrideLayer *ol, const GlVtx q[6]) {
     }
 
     if (draw_em) {
-        if (ol->emissive.offset_x != 0.0f || ol->emissive.offset_y != 0.0f) {
-            GlVtx eq[6];
-            memcpy(eq, q, sizeof(eq));
-            for (int k = 0; k < 6; k++) {
-                eq[k].x += ol->emissive.offset_x;
-                eq[k].y += ol->emissive.offset_y;
-            }
-            p_glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)(sizeof(GlVtx) * 6u), eq);
-        } else if (!draw_base) {
-            p_glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)(sizeof(GlVtx) * 6u), q);
+        GlVtx eq[6];
+        memcpy(eq, q, sizeof(eq));
+        static const float u[6] = {0, 1, 0, 1, 1, 0};
+        static const float v[6] = {0, 0, 1, 0, 1, 1};
+        for (int k = 0; k < 6; k++) {
+            eq[k].x += ol->emissive.offset_x;
+            eq[k].y += ol->emissive.offset_y;
+            eq[k].u = u[k];
+            eq[k].v = v[k];
         }
+        p_glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)sizeof(eq), eq);
         p_glUniform1i(loc_is_override, 3);
         p_glUniform1i(loc_stp_pass, 0);
         if (loc_emissive_strength >= 0)
@@ -3304,12 +3497,12 @@ static void bg_ov_draw_single_layer(const BgOverrideLayer *ol,
     const float z = 2.0f * d - 1.0f;
 
     GlVtx q[6] = {
-        { x0, y0, z, 0.0f, 0.0f, 128, 128, 128, 255 },
-        { x1, y0, z, 1.0f, 0.0f, 128, 128, 128, 255 },
-        { x0, y1, z, 0.0f, 1.0f, 128, 128, 128, 255 },
-        { x1, y0, z, 1.0f, 0.0f, 128, 128, 128, 255 },
-        { x1, y1, z, 1.0f, 1.0f, 128, 128, 128, 255 },
-        { x0, y1, z, 0.0f, 1.0f, 128, 128, 128, 255 }
+        { x0, y0, z, ol->u0, ol->v0, 128, 128, 128, 255 },
+        { x1, y0, z, ol->u1, ol->v0, 128, 128, 128, 255 },
+        { x0, y1, z, ol->u0, ol->v1, 128, 128, 128, 255 },
+        { x1, y0, z, ol->u1, ol->v0, 128, 128, 128, 255 },
+        { x1, y1, z, ol->u1, ol->v1, 128, 128, 128, 255 },
+        { x0, y1, z, ol->u0, ol->v1, 128, 128, 128, 255 }
     };
 
     p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
@@ -4443,10 +4636,10 @@ void gl_backend_set_active(int active) {
 }
 
 void gl_backend_shutdown(void) {
-    /* Join the worker first: nothing may decode with GDI+ or touch the caches below while they are freed. */
-    async_stop();
     if (initialized)
         gl_backend_flush();
+    /* Join the worker before releasing resident textures and the image decoder. */
+    async_stop();
     backend_active = 0;
     bg_dump_clear_layers();
     bg_ov_clear_layers();
@@ -5051,12 +5244,12 @@ static int snapshot_model_bg_overscan(int dx, int dy, int dw, int dh,
                 const float z = 2.0f * d - 1.0f;
 
                 GlVtx q[6] = {
-                    { x0, y0, z, 0.0f, 0.0f, 128, 128, 128, 255 },
-                    { x1, y0, z, 1.0f, 0.0f, 128, 128, 128, 255 },
-                    { x0, y1, z, 0.0f, 1.0f, 128, 128, 128, 255 },
-                    { x1, y0, z, 1.0f, 0.0f, 128, 128, 128, 255 },
-                    { x1, y1, z, 1.0f, 1.0f, 128, 128, 128, 255 },
-                    { x0, y1, z, 0.0f, 1.0f, 128, 128, 128, 255 }
+                    { x0, y0, z, ol->u0, ol->v0, 128, 128, 128, 255 },
+                    { x1, y0, z, ol->u1, ol->v0, 128, 128, 128, 255 },
+                    { x0, y1, z, ol->u0, ol->v1, 128, 128, 128, 255 },
+                    { x1, y0, z, ol->u1, ol->v0, 128, 128, 128, 255 },
+                    { x1, y1, z, ol->u1, ol->v1, 128, 128, 128, 255 },
+                    { x0, y1, z, ol->u0, ol->v1, 128, 128, 128, 255 }
                 };
                 draw_bg_override_quad(ol, q);
             } else {
@@ -5204,6 +5397,7 @@ static void sync_scene_transition(int fid, int cam_id) {
         scene_last_field_id = fid;
         scene_last_cam_id = cam_id;
     } else if (cam_id != scene_last_cam_id) {
+        bg_sync_field();
         wide16_bounds_cache.valid = 0;
         bg_cam_hist.valid = 0;
         model_bg_valid = 0;
@@ -5711,12 +5905,12 @@ static void wide16_draw_bg_override_layer(const BgOverrideLayer *ol,
     const float z = 2.0f * d - 1.0f;
 
     GlVtx q[6] = {
-        { x0, y0, z, 0.0f, 0.0f, 128, 128, 128, 255 },
-        { x1, y0, z, 1.0f, 0.0f, 128, 128, 128, 255 },
-        { x0, y1, z, 0.0f, 1.0f, 128, 128, 128, 255 },
-        { x1, y0, z, 1.0f, 0.0f, 128, 128, 128, 255 },
-        { x1, y1, z, 1.0f, 1.0f, 128, 128, 128, 255 },
-        { x0, y1, z, 0.0f, 1.0f, 128, 128, 128, 255 }
+        { x0, y0, z, ol->u0, ol->v0, 128, 128, 128, 255 },
+        { x1, y0, z, ol->u1, ol->v0, 128, 128, 128, 255 },
+        { x0, y1, z, ol->u0, ol->v1, 128, 128, 128, 255 },
+        { x1, y0, z, ol->u1, ol->v0, 128, 128, 128, 255 },
+        { x1, y1, z, ol->u1, ol->v1, 128, 128, 128, 255 },
+        { x0, y1, z, ol->u0, ol->v1, 128, 128, 128, 255 }
     };
     draw_bg_override_quad(ol, q);
 }
@@ -6456,8 +6650,7 @@ enum {
     TEX_OV_CACHE_SLOTS = 256,
     TEX_OV_CACHE_MAX_BYTES = 128 * 1024 * 1024,
     TEX_OV_PREWARM_MAX = 16,
-    BG_CACHE_SLOTS = 32,
-    BG_CACHE_MAX_BYTES = 256 * 1024 * 1024
+    BG_CACHE_SLOTS = 32
 };
 
 typedef struct {
@@ -6480,8 +6673,8 @@ typedef struct {
 } TexOvJob;
 
 typedef struct {
-    int field_id;
-    BgCpuField *field; /* non-NULL when state == 1 */
+    int field_id, camera_id;
+    BgGpuField *field; /* non-NULL when state == 1 */
     uint32_t last_used;
     int8_t state;      /* 0 = empty, 1 = ready, 2 = pending without a prior field */
     ModJob *pending;
@@ -6489,7 +6682,8 @@ typedef struct {
 
 typedef struct {
     ModJob base;
-    int field_id;
+    int field_id, camera_id;
+    uint32_t decode_ms;
     char changed[MOD_REGISTRY_PATH_SIZE];
     BgCpuField *field;
 } BgLoadJob;
@@ -6501,6 +6695,7 @@ static size_t tex_ov_bytes;
 static BgCacheEntry bg_cache[BG_CACHE_SLOTS];
 static uint32_t bg_cache_clock;
 static size_t bg_cache_bytes;
+static unsigned bg_cache_hits, bg_cache_evictions;
 
 static int resolve_texture_override(uint64_t hash, char path[MOD_REGISTRY_PATH_SIZE]) {
     char rel[48];
@@ -6749,67 +6944,89 @@ static void tex_ov_prewarm_dir(void) {
     }
 }
 
-static BgCacheEntry *bg_cache_find(int field_id) {
+static int bg_cache_active(const BgCacheEntry *e) {
+    return e->field_id == bg_ov_field && e->camera_id == bg_ov_camera_id;
+}
+
+static BgCacheEntry *bg_cache_find(int field_id, int camera_id) {
     for (int i = 0; i < BG_CACHE_SLOTS; i++) {
-        if (bg_cache[i].state != 0 && bg_cache[i].field_id == field_id)
-            return &bg_cache[i];
+        BgCacheEntry *e = &bg_cache[i];
+        if (e->state && e->field_id == field_id && e->camera_id == camera_id)
+            return e;
     }
     return NULL;
 }
 
-static void bg_cache_trim_budget(int keep_field) {
-    while (bg_cache_bytes > (size_t)BG_CACHE_MAX_BYTES) {
-        int victim = -1;
-        uint32_t oldest = UINT32_MAX;
-        for (int i = 0; i < BG_CACHE_SLOTS; i++) {
-            if (bg_cache[i].state == 1 && bg_cache[i].field &&
-                bg_cache[i].field_id != keep_field &&
-                bg_cache[i].field_id != bg_ov_field &&
-                bg_cache[i].last_used < oldest) {
-                oldest = bg_cache[i].last_used;
-                victim = i;
-            }
-        }
-        if (victim < 0)
-            break;
-        bg_cache_bytes -= bg_cache[victim].field->bytes;
-        bg_cpu_field_free(bg_cache[victim].field);
-        memset(&bg_cache[victim], 0, sizeof(bg_cache[victim]));
+static void bg_cache_release(BgCacheEntry *e) {
+    BgGpuField *pack = e->field;
+    if (!pack)
+        return;
+    bg_cache_bytes -= pack->bytes;
+    if (pack->atlas_count)
+        p_glDeleteTextures(pack->atlas_count, pack->atlas_tex);
+    for (int i = 0; i < pack->layer_count; i++) {
+        if (pack->layers[i].owns_tex)
+            p_glDeleteTextures(1, &pack->layers[i].tex);
+        if (pack->layers[i].emissive.tex)
+            p_glDeleteTextures(1, &pack->layers[i].emissive.tex);
     }
+    free(pack);
 }
 
-static BgCacheEntry *bg_cache_alloc(int field_id) {
-    int victim = -1;
-    uint32_t oldest = UINT32_MAX;
+static void bg_cache_evict(BgCacheEntry *e) {
+    if (e->field && e->field->layer_count) {
+        bg_cache_evictions++;
+        port_log("gl_bg: evicted field %d camera %d (%u texture bytes, %u evictions)\n",
+                 e->field_id, e->camera_id, (unsigned)e->field->bytes, bg_cache_evictions);
+    }
+    bg_cache_release(e);
+    memset(e, 0, sizeof(*e));
+}
+
+static int bg_cache_make_room(size_t bytes, const BgCacheEntry *keep) {
+    while (bg_cache_bytes + bytes > BG_CACHE_MAX_BYTES) {
+        BgCacheEntry *victim = NULL;
+        for (int i = 0; i < BG_CACHE_SLOTS; i++) {
+            BgCacheEntry *e = &bg_cache[i];
+            if (e != keep && e->field && e->field->bytes && !bg_cache_active(e) &&
+                (!victim || e->last_used < victim->last_used))
+                victim = e;
+        }
+        if (!victim)
+            return 0;
+        bg_cache_evict(victim);
+    }
+    return 1;
+}
+
+static BgCacheEntry *bg_cache_alloc(int field_id, int camera_id) {
+    BgCacheEntry *victim = NULL;
     for (int i = 0; i < BG_CACHE_SLOTS; i++) {
-        if (bg_cache[i].state == 0) {
-            victim = i;
+        BgCacheEntry *e = &bg_cache[i];
+        if (!e->state) {
+            victim = e;
             break;
         }
-        if (bg_cache[i].state == 1 && bg_cache[i].field_id != bg_ov_field &&
-            bg_cache[i].last_used < oldest) {
-            oldest = bg_cache[i].last_used;
-            victim = i;
-        }
+        if (!bg_cache_active(e) && (!victim || e->last_used < victim->last_used))
+            victim = e;
     }
-    if (victim < 0)
-        return NULL;
-    if (bg_cache[victim].state == 1 && bg_cache[victim].field) {
-        bg_cache_bytes -= bg_cache[victim].field->bytes;
-        bg_cpu_field_free(bg_cache[victim].field);
+    if (victim) {
+        bg_cache_evict(victim);
+        victim->field_id = field_id;
+        victim->camera_id = camera_id;
     }
-    memset(&bg_cache[victim], 0, sizeof(bg_cache[victim]));
-    bg_cache[victim].field_id = field_id;
-    return &bg_cache[victim];
+    return victim;
 }
 
 static void bg_job_run(ModJob *base) {
     BgLoadJob *j = (BgLoadJob *)base;
-    j->field = (BgCpuField *)calloc(1, sizeof(BgCpuField));
-    if (j->field && !bg_parse_field_cpu(j->field_id, j->field, j->changed[0] != 0) && j->changed[0]) {
+    const uint32_t start = SDL_GetTicks();
+    j->field = calloc(1, sizeof(*j->field));
+    if (j->field && !bg_parse_field_cpu(j->field_id, j->camera_id, j->field, j->changed[0] != 0)) {
         bg_cpu_field_free(j->field);
         j->field = NULL;
     }
+    j->decode_ms = SDL_GetTicks() - start;
 }
 
 static void bg_job_discard(ModJob *base) {
@@ -6820,51 +7037,81 @@ static void bg_job_discard(ModJob *base) {
 
 static void bg_job_complete(ModJob *base) {
     BgLoadJob *j = (BgLoadJob *)base;
-    BgCacheEntry *e = bg_cache_find(j->field_id);
+    BgCacheEntry *e = bg_cache_find(j->field_id, j->camera_id);
     if (!e || e->pending != base) {
         bg_job_discard(base);
         return;
     }
     e->pending = NULL;
-    if (!j->field) {
-        if (!e->field)
-            memset(e, 0, sizeof(*e));
-        if (j->changed[0])
-            mod_watch_report(j->changed, 0);
-        free(j);
-        return;
+    BgGpuField *pack = NULL;
+    const uint32_t start = SDL_GetTicks();
+    if (j->field) {
+        const size_t old_bytes = e->field ? e->field->bytes : 0;
+        size_t bytes = j->field->bytes;
+        if (p_glGenerateMipmap) {
+            for (int i = 0; i < j->field->atlas_count; i++) {
+                const BgCpuAtlas *a = &j->field->atlases[i];
+                if (a->mipmapped) bytes += bg_mip_bytes(a->w, a->h);
+            }
+            for (int i = 0; i < j->field->layer_count; i++) {
+                const BgCpuLayer *l = &j->field->layers[i];
+                if (l->rgba) bytes += bg_mip_bytes(l->w, l->h);
+            }
+        }
+        const size_t more_bytes = bytes > old_bytes ? bytes - old_bytes : 0;
+        if (bytes > BG_CACHE_MAX_BYTES || !bg_cache_make_room(more_bytes, e)) {
+            /* An opportunistic load must yield to the pinned active camera.
+             * A later activation can try again after that camera is unpinned. */
+            if (!e->field)
+                memset(e, 0, sizeof(*e));
+            if (j->changed[0])
+                mod_watch_report(j->changed, 0);
+            bg_job_discard(base);
+            return;
+        }
+        pack = bg_upload_field(j->field);
     }
-    if (e->field) {
-        bg_cache_bytes -= e->field->bytes;
-        bg_cpu_field_free(e->field);
+    if (pack) {
+        const int active = bg_cache_active(e);
+        if (active)
+            bg_ov_clear_layers();
+        bg_cache_release(e);
+        e->field = pack;
+        bg_cache_bytes += pack->bytes;
+        if (active) {
+            bg_ov_field = e->field_id;
+            bg_ov_camera_id = e->camera_id;
+            if (overrides_enabled)
+                bg_activate_field(pack);
+            model_bg_valid = 0;
+            bg_cam_hist.valid = 0;
+            wide16_bounds_cache.valid = 0;
+        }
+        if (pack->layer_count)
+            port_log("gl_bg: loaded field %d camera %d: %d layers, %d textures, %u texture bytes, "
+                     "decode %u ms, upload %u ms, cache hits %u evictions %u (%s)\n",
+                     e->field_id, e->camera_id, pack->layer_count, pack->texture_count,
+                     (unsigned)pack->bytes, j->decode_ms,
+                     SDL_GetTicks() - start, bg_cache_hits, bg_cache_evictions, pack->manifest);
+    } else if (j->field || !j->changed[0]) {
+        port_log("gl_bg: could not load field %d camera %d\n", e->field_id, e->camera_id);
     }
-    e->field = j->field;
     e->last_used = ++bg_cache_clock;
-    e->state = 1;
-    bg_cache_bytes += e->field->bytes;
-    bg_cache_trim_budget(j->field_id);
-
-    if (initialized && overrides_enabled && j->field_id == bg_ov_field) {
-        bg_ov_clear_layers();
-        bg_ov_field = j->field_id;
-        bg_upload_field(e->field);
-        model_bg_valid = 0;
-        bg_cam_hist.valid = 0;
-        wide16_bounds_cache.valid = 0;
-    }
+    e->state = 1; /* Cache a miss as well, so a missing camera does not repeatedly queue. */
     if (j->changed[0])
-        mod_watch_report(j->changed, 1);
-    free(j);
+        mod_watch_report(j->changed, pack != NULL);
+    bg_job_discard(base);
 }
 
 static void bg_queue_load(BgCacheEntry *e, int urgent, const char *changed) {
-    BgLoadJob *j = (BgLoadJob *)calloc(1, sizeof(BgLoadJob));
+    BgLoadJob *j = calloc(1, sizeof(*j));
     if (!j)
         return;
     j->base.run = bg_job_run;
     j->base.complete = bg_job_complete;
     j->base.discard = bg_job_discard;
     j->field_id = e->field_id;
+    j->camera_id = e->camera_id;
     if (changed)
         strcpy(j->changed, changed);
     e->pending = &j->base;
@@ -6874,27 +7121,38 @@ static void bg_queue_load(BgCacheEntry *e, int urgent, const char *changed) {
     mod_worker_submit(&j->base, urgent);
 }
 
-static const BgCpuField *bg_cache_get(int field_id, int urgent) {
-    if (field_id < 0 || !overrides_enabled || !bg_override_dir_exists)
+static const BgGpuField *bg_cache_get(int field_id, int camera_id, int urgent) {
+    if (field_id < 0 || camera_id < 0 || !overrides_enabled || !bg_override_dir_exists)
         return NULL;
-    BgCacheEntry *e = bg_cache_find(field_id);
+    BgCacheEntry *e = bg_cache_find(field_id, camera_id);
     if (e) {
         e->last_used = ++bg_cache_clock;
+        if (e->field && e->field->layer_count) {
+            bg_cache_hits++;
+            port_log("gl_bg: cache hit field %d camera %d: %d layers, hits %u evictions %u (%s)\n",
+                     field_id, camera_id, e->field->layer_count,
+                     bg_cache_hits, bg_cache_evictions, e->field->manifest);
+        }
         return e->field;
     }
-    e = bg_cache_alloc(field_id);
+    e = bg_cache_alloc(field_id, camera_id);
     if (e)
         bg_queue_load(e, urgent, NULL);
     return NULL;
 }
 
-void gl_backend_reload_background(int field_id, const char *rel) {
-    BgCacheEntry *e = bg_cache_find(field_id);
-    const int active = field_id == bg_ov_field;
-    if (!e && active && overrides_enabled)
-        e = bg_cache_alloc(field_id);
-    if (e)
-        bg_queue_load(e, active, rel);
+void gl_backend_reload_background(int field_id, int camera_id, const char *rel) {
+    for (int i = 0; i < BG_CACHE_SLOTS; i++) {
+        BgCacheEntry *e = &bg_cache[i];
+        if (e->state && e->field_id == field_id && (camera_id < 0 || camera_id == e->camera_id))
+            bg_queue_load(e, bg_cache_active(e), rel);
+    }
+    if (overrides_enabled && field_id == bg_ov_field && bg_ov_camera_id >= 0 &&
+        (camera_id < 0 || camera_id == bg_ov_camera_id) && !bg_cache_find(field_id, bg_ov_camera_id)) {
+        BgCacheEntry *e = bg_cache_alloc(field_id, bg_ov_camera_id);
+        if (e)
+            bg_queue_load(e, 1, rel);
+    }
 }
 
 void gl_backend_prepare_mod_changes(void) {
@@ -6903,12 +7161,13 @@ void gl_backend_prepare_mod_changes(void) {
 }
 
 static void bg_cache_invalidate_all(void) {
+    bg_ov_clear_layers();
     for (int i = 0; i < BG_CACHE_SLOTS; i++) {
-        if (bg_cache[i].state == 1)
-            bg_cpu_field_free(bg_cache[i].field);
+        bg_cache_release(&bg_cache[i]);
         memset(&bg_cache[i], 0, sizeof(bg_cache[i]));
     }
     bg_cache_bytes = 0;
+    bg_cache_hits = bg_cache_evictions = 0;
 }
 
 static void tex_ov_cache_clear(void) {
@@ -6961,7 +7220,7 @@ void gl_backend_refresh_mods(void) {
 void gl_backend_prewarm_field(int field_id) {
     if (!initialized || field_id < 0 || !overrides_enabled || !bg_override_dir_exists)
         return;
-    (void)bg_cache_get(field_id, 1);
+    (void)bg_cache_get(field_id, 0, 1);
 }
 
 void gl_backend_pump_async(int max_jobs) {

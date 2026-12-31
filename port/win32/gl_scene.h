@@ -88,6 +88,8 @@ int gl_scene_peek_field_id(void);
 int gl_scene_current_field_offset(int *out_ofx, int *out_ofy);
 int gl_scene_field_offset_for_buffer(int draw_x, int draw_y, int *out_ofx, int *out_ofy);
 int gl_scene_current_bg_camera_id(void);
+/* 64-byte buffer covers any field/camera ID and keeps legacy camera 0 at the root. */
+void gl_scene_bg_override_dir(char dir[64], int field_id, int camera_id);
 int gl_scene_live_bg_offset(int *out_ofx, int *out_ofy);
 int gl_scene_iter_field_bg_tiles(GlBgTileCb cb, void *userdata, int cur_ofx, int cur_ofy, int *out_cam_id);
 int gl_scene_current_fade(int *out_subtract, uint8_t *out_r, uint8_t *out_g, uint8_t *out_b, int *out_hidden);

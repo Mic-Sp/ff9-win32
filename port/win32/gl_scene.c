@@ -819,6 +819,13 @@ int gl_scene_current_bg_camera_id(void) {
     return (int)g_fieldBgState[0x75]; /* FieldBgState.cameraId */
 }
 
+void gl_scene_bg_override_dir(char dir[64], int field_id, int camera_id) {
+    if (camera_id > 0)
+        snprintf(dir, 64, "backgrounds/%d/cam_%d", field_id, camera_id);
+    else
+        snprintf(dir, 64, "backgrounds/%d", field_id);
+}
+
 int gl_scene_live_bg_offset(int *out_ofx, int *out_ofy) {
     if (!g_gameState || !g_gameState->gameData || g_gameState->mode != GS_MODE_FIELD)
         return 0;

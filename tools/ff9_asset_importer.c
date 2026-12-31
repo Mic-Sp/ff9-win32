@@ -1,0 +1,1761 @@
+/* tools/ff9_asset_importer.c
+ *
+ * Pure Win32 C zero-dependency asset importer for Final Fantasy IX (Steam / GOG / Moguri Mod).
+ * Parses UnityRaw (v3) / SerializedFile (v15, Unity 5.2.3p2) p0data*.bin archives directly via
+ * Win32 memory-mapped I/O, decodes DXT1/DXT5/RGBA32/ARGB32/RGB24 Texture2Ds to PNG, unwraps
+ * Square Enix AKB2 audio containers to clean .ogg + loop metadata, extracts TextAssets (.bgs / .bytes),
+ * and slices field background atlases into ff9-win32's mods/<mod_id>/backgrounds/<field_id>/bg.json format.
+ *
+ * Build (MSVC Developer Prompt):
+ *   cl /O2 /W4 /Fe:ff9_asset_importer.exe tools\ff9_asset_importer.c
+ * Build (Clang / MinGW):
+ *   clang -O2 -Wall -municode -o ff9_asset_importer.exe tools/ff9_asset_importer.c
+ */
+
+#define _CRT_SECURE_NO_WARNINGS
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
+#include <stddef.h>
+#include "ff9_field_map_table.h"
+
+/* =========================================================================
+ * 1. Endian-Safe Binary Readers & Path Helpers
+ * ========================================================================= */
+
+static uint16_t rd_u16_le(const uint8_t *p) { return (uint16_t)(p[0] | ((uint16_t)p[1] << 8)); }
+static uint32_t rd_u32_le(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static uint32_t rd_u32_be(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+static uint64_t rd_u64_le(const uint8_t *p) {
+    return (uint64_t)rd_u32_le(p) | ((uint64_t)rd_u32_le(p + 4) << 32);
+}
+static uint64_t rd_u64_be(const uint8_t *p) {
+    return ((uint64_t)rd_u32_be(p) << 32) | (uint64_t)rd_u32_be(p + 4);
+}
+static void wr_u32_be(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);  p[3] = (uint8_t)(v);
+}
+
+typedef struct {
+    const uint8_t *base;
+    size_t size;
+    size_t pos;
+    int big_endian;
+} Reader;
+
+static size_t align4(size_t v) { return (v + 3u) & ~(size_t)3u; }
+
+static uint8_t r_u8(Reader *r) {
+    return (r->pos < r->size) ? r->base[r->pos++] : 0;
+}
+static uint16_t r_u16(Reader *r) {
+    if (r->pos + 2 > r->size) { r->pos = r->size; return 0; }
+    uint16_t v = r->big_endian
+        ? (uint16_t)(((uint16_t)r->base[r->pos] << 8) | r->base[r->pos + 1])
+        : rd_u16_le(r->base + r->pos);
+    r->pos += 2;
+    return v;
+}
+static uint32_t r_u32(Reader *r) {
+    if (r->pos + 4 > r->size) { r->pos = r->size; return 0; }
+    uint32_t v = r->big_endian ? rd_u32_be(r->base + r->pos) : rd_u32_le(r->base + r->pos);
+    r->pos += 4;
+    return v;
+}
+static int32_t r_i32(Reader *r) { return (int32_t)r_u32(r); }
+static uint64_t r_u64(Reader *r) {
+    if (r->pos + 8 > r->size) { r->pos = r->size; return 0; }
+    uint64_t v = r->big_endian ? rd_u64_be(r->base + r->pos) : rd_u64_le(r->base + r->pos);
+    r->pos += 8;
+    return v;
+}
+static int r_cstr(Reader *r, char *out, size_t cap) {
+    size_t i = 0;
+    while (r->pos < r->size) {
+        uint8_t c = r->base[r->pos++];
+        if (c == 0) {
+            if (cap > 0) out[i < cap ? i : cap - 1] = '\0';
+            return 1;
+        }
+        if (i + 1 < cap) out[i] = (char)c;
+        i++;
+    }
+    if (cap > 0) out[0] = '\0';
+    return 0;
+}
+
+/* Create directory hierarchy recursively (UTF-8 path -> Win32 Wide) */
+static void ensure_parent_dirs(const char *utf8_file_path) {
+    char tmp[1024];
+    snprintf(tmp, sizeof(tmp), "%s", utf8_file_path);
+    for (char *p = tmp; *p; p++) {
+        if (*p == '/' || *p == '\\') {
+            char saved = *p;
+            *p = '\0';
+            if (strlen(tmp) > 0 && tmp[strlen(tmp) - 1] != ':') {
+                wchar_t wdir[1024];
+                MultiByteToWideChar(CP_UTF8, 0, tmp, -1, wdir, 1024);
+                CreateDirectoryW(wdir, NULL);
+            }
+            *p = '\\';
+            (void)saved;
+        }
+    }
+}
+
+static int write_binary_file(const char *utf8_path, const void *data, size_t len) {
+    ensure_parent_dirs(utf8_path);
+    wchar_t wpath[1024];
+    MultiByteToWideChar(CP_UTF8, 0, utf8_path, -1, wpath, 1024);
+    HANDLE hf = CreateFileW(wpath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf == INVALID_HANDLE_VALUE) return 0;
+    const uint8_t *ptr = (const uint8_t *)data;
+    size_t rem = len;
+    while (rem > 0) {
+        DWORD chunk = (rem > 0x4000000u) ? 0x4000000u : (DWORD)rem;
+        DWORD written = 0;
+        if (!WriteFile(hf, ptr, chunk, &written, NULL) || written != chunk) {
+            CloseHandle(hf);
+            return 0;
+        }
+        ptr += chunk;
+        rem -= chunk;
+    }
+    CloseHandle(hf);
+    return 1;
+}
+
+static void sanitize_rel_path(const char *in, char *out, size_t cap) {
+    size_t j = 0;
+    for (size_t i = 0; in[i] && j + 1 < cap; i++) {
+        char c = in[i];
+        if (c == '\\') c = '/';
+        if (c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|') c = '_';
+        out[j++] = c;
+    }
+    out[j] = '\0';
+}
+
+static int has_suffix(const char *name, const char *suffix) {
+    size_t len = strlen(name), suffix_len = strlen(suffix);
+    return len >= suffix_len && _stricmp(name + len - suffix_len, suffix) == 0;
+}
+
+/* =========================================================================
+ * 2. Zero-Dependency Valid PNG Writer (RGBA8 -> Stored Zlib PNG)
+ * ========================================================================= */
+
+static uint32_t crc32_calc(const uint8_t *data, size_t len) {
+    static uint32_t table[256];
+    static int init = 0;
+    if (!init) {
+        for (uint32_t i = 0; i < 256; i++) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+            table[i] = c;
+        }
+        init = 1;
+    }
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; i++) crc = table[(crc ^ data[i]) & 0xFFu] ^ (crc >> 8);
+    return crc ^ 0xFFFFFFFFu;
+}
+
+static int write_png_rgba8(const char *utf8_path, uint32_t w, uint32_t h, const uint8_t *rgba) {
+    if (w == 0 || h == 0 || !rgba) return 0;
+    size_t row_bytes = (size_t)w * 4u + 1u; /* +1 filter byte (0) per scanline */
+    size_t raw_size  = row_bytes * (size_t)h;
+    size_t num_blocks = (raw_size + 65534u) / 65535u;
+    size_t idat_len  = 2u + raw_size + num_blocks * 5u + 4u; /* zlib hdr + blocks + adler32 */
+    size_t total_cap = 8u + (12u + 13u) + (12u + idat_len) + 12u;
+
+    uint8_t *png = (uint8_t *)malloc(total_cap);
+    if (!png) return 0;
+    size_t p = 0;
+
+    /* PNG Signature */
+    static const uint8_t sig[8] = { 137, 80, 78, 71, 13, 10, 26, 10 };
+    memcpy(png + p, sig, 8); p += 8;
+
+    /* IHDR Chunk */
+    wr_u32_be(png + p, 13); p += 4;
+    size_t ihdr_tag = p;
+    memcpy(png + p, "IHDR", 4); p += 4;
+    wr_u32_be(png + p, w); p += 4;
+    wr_u32_be(png + p, h); p += 4;
+    png[p++] = 8; /* bit depth */
+    png[p++] = 6; /* color type: RGBA */
+    png[p++] = 0; png[p++] = 0; png[p++] = 0;
+    wr_u32_be(png + p, crc32_calc(png + ihdr_tag, 17)); p += 4;
+
+    /* Build raw filtered scanlines transiently or stream into IDAT */
+    uint8_t *raw = (uint8_t *)malloc(raw_size);
+    if (!raw) { free(png); return 0; }
+    uint32_t s1 = 1, s2 = 0;
+    for (uint32_t y = 0; y < h; y++) {
+        size_t dst_off = (size_t)y * row_bytes;
+        raw[dst_off] = 0; /* Filter type 0 (None) */
+        memcpy(raw + dst_off + 1, rgba + (size_t)y * (size_t)w * 4u, (size_t)w * 4u);
+    }
+    /* Compute Adler-32 over raw filtered stream */
+    const uint8_t *ap = raw;
+    size_t arem = raw_size;
+    while (arem > 0) {
+        size_t tlen = arem > 5552u ? 5552u : arem;
+        arem -= tlen;
+        for (size_t i = 0; i < tlen; i++) { s1 += *ap++; s2 += s1; }
+        s1 %= 65521u; s2 %= 65521u;
+    }
+    uint32_t adler = (s2 << 16) | s1;
+
+    /* IDAT Chunk */
+    wr_u32_be(png + p, (uint32_t)idat_len); p += 4;
+    size_t idat_tag = p;
+    memcpy(png + p, "IDAT", 4); p += 4;
+    png[p++] = 0x78; png[p++] = 0x01; /* zlib header (no compression/low) */
+
+    size_t rpos = 0;
+    while (rpos < raw_size) {
+        uint16_t blen = (raw_size - rpos > 65535u) ? 65535u : (uint16_t)(raw_size - rpos);
+        uint8_t bfinal = (rpos + blen >= raw_size) ? 1u : 0u;
+        png[p++] = bfinal;
+        png[p++] = (uint8_t)(blen & 0xFFu);
+        png[p++] = (uint8_t)(blen >> 8);
+        uint16_t nlen = (uint16_t)~blen;
+        png[p++] = (uint8_t)(nlen & 0xFFu);
+        png[p++] = (uint8_t)(nlen >> 8);
+        memcpy(png + p, raw + rpos, blen);
+        p += blen;
+        rpos += blen;
+    }
+    free(raw);
+
+    wr_u32_be(png + p, adler); p += 4;
+    wr_u32_be(png + p, crc32_calc(png + idat_tag, 4u + idat_len)); p += 4;
+
+    /* IEND Chunk */
+    wr_u32_be(png + p, 0); p += 4;
+    memcpy(png + p, "IEND", 4); p += 4;
+    wr_u32_be(png + p, crc32_calc((const uint8_t *)"IEND", 4)); p += 4;
+
+    int ok = write_binary_file(utf8_path, png, p);
+    free(png);
+    return ok;
+}
+
+/* =========================================================================
+ * 3. Pure-C DXT1 (BC1), DXT5 (BC3), RGBA32, ARGB32, RGB24 Texture2D Decoder
+ *    (Automatically flips Unity's bottom-to-top image rows to top-down PNG)
+ * ========================================================================= */
+
+static void rgb565_to_rgb8(uint16_t c, uint8_t *r, uint8_t *g, uint8_t *b) {
+    uint32_t rv = (c >> 11) & 31u;
+    uint32_t gv = (c >> 5)  & 63u;
+    uint32_t bv = (c)       & 31u;
+    *r = (uint8_t)((rv << 3) | (rv >> 2));
+    *g = (uint8_t)((gv << 2) | (gv >> 4));
+    *b = (uint8_t)((bv << 3) | (bv >> 2));
+}
+
+/* Unity TextureFormat enum constants (Unity 5.2) */
+enum {
+    UTEX_ALPHA8   = 1,
+    UTEX_ARGB4444 = 2,
+    UTEX_RGB24    = 3,
+    UTEX_RGBA32   = 4,
+    UTEX_ARGB32   = 5,
+    UTEX_RGB565   = 7,
+    UTEX_DXT1     = 10,
+    UTEX_DXT5     = 12,
+    UTEX_RGBA4444 = 13,
+    UTEX_BGRA32   = 14
+};
+
+static uint8_t *decode_unity_texture2d(uint32_t w, uint32_t h, int32_t fmt,
+                                       const uint8_t *src, size_t src_len) {
+    if (w == 0 || h == 0 || w > 16384 || h > 16384) return NULL;
+    size_t out_bytes = (size_t)w * (size_t)h * 4u;
+    uint8_t *dst = (uint8_t *)calloc(1, out_bytes);
+    if (!dst) return NULL;
+
+    if (fmt == UTEX_RGBA32 || fmt == UTEX_ARGB32 || fmt == UTEX_BGRA32 || fmt == UTEX_RGB24) {
+        size_t bpp = (fmt == UTEX_RGB24) ? 3u : 4u;
+        if (src_len < (size_t)w * (size_t)h * bpp) { free(dst); return NULL; }
+        for (uint32_t y = 0; y < h; y++) {
+            uint32_t dst_y = h - 1u - y; /* Flip vertically */
+            const uint8_t *srow = src + (size_t)y * (size_t)w * bpp;
+            uint8_t *drow = dst + (size_t)dst_y * (size_t)w * 4u;
+            for (uint32_t x = 0; x < w; x++) {
+                if (fmt == UTEX_RGBA32) {
+                    drow[x*4+0] = srow[x*4+0]; drow[x*4+1] = srow[x*4+1];
+                    drow[x*4+2] = srow[x*4+2]; drow[x*4+3] = srow[x*4+3];
+                } else if (fmt == UTEX_ARGB32) {
+                    drow[x*4+0] = srow[x*4+1]; drow[x*4+1] = srow[x*4+2];
+                    drow[x*4+2] = srow[x*4+3]; drow[x*4+3] = srow[x*4+0];
+                } else if (fmt == UTEX_BGRA32) {
+                    drow[x*4+0] = srow[x*4+2]; drow[x*4+1] = srow[x*4+1];
+                    drow[x*4+2] = srow[x*4+0]; drow[x*4+3] = srow[x*4+3];
+                } else { /* RGB24 */
+                    drow[x*4+0] = srow[x*3+0]; drow[x*4+1] = srow[x*3+1];
+                    drow[x*4+2] = srow[x*3+2]; drow[x*4+3] = 255;
+                }
+            }
+        }
+        return dst;
+    }
+
+    if (fmt == UTEX_DXT1 || fmt == UTEX_DXT5) {
+        uint32_t bw = (w + 3u) / 4u;
+        uint32_t bh = (h + 3u) / 4u;
+        size_t block_stride = (fmt == UTEX_DXT5) ? 16u : 8u;
+        if (src_len < (size_t)bw * (size_t)bh * block_stride) { free(dst); return NULL; }
+
+        const uint8_t *bp = src;
+        for (uint32_t by = 0; by < bh; by++) {
+            for (uint32_t bx = 0; bx < bw; bx++, bp += block_stride) {
+                uint8_t alpha_lut[8] = {255,255,255,255,255,255,255,255};
+                uint64_t alpha_bits = 0;
+                const uint8_t *cp = bp;
+
+                if (fmt == UTEX_DXT5) {
+                    uint8_t a0 = bp[0], a1 = bp[1];
+                    alpha_lut[0] = a0; alpha_lut[1] = a1;
+                    if (a0 > a1) {
+                        for (int k = 1; k <= 6; k++)
+                            alpha_lut[k + 1] = (uint8_t)(((7 - k) * a0 + k * a1) / 7);
+                    } else {
+                        for (int k = 1; k <= 4; k++)
+                            alpha_lut[k + 1] = (uint8_t)(((5 - k) * a0 + k * a1) / 5);
+                        alpha_lut[6] = 0; alpha_lut[7] = 255;
+                    }
+                    for (int k = 0; k < 6; k++)
+                        alpha_bits |= ((uint64_t)bp[2 + k]) << (8 * k);
+                    cp = bp + 8;
+                }
+
+                uint16_t c0 = rd_u16_le(cp);
+                uint16_t c1 = rd_u16_le(cp + 2);
+                uint32_t cbits = rd_u32_le(cp + 4);
+
+                uint8_t pal[4][4];
+                rgb565_to_rgb8(c0, &pal[0][0], &pal[0][1], &pal[0][2]); pal[0][3] = 255;
+                rgb565_to_rgb8(c1, &pal[1][0], &pal[1][1], &pal[1][2]); pal[1][3] = 255;
+
+                if (fmt == UTEX_DXT5 || c0 > c1) {
+                    for (int ch = 0; ch < 3; ch++) {
+                        pal[2][ch] = (uint8_t)((2 * pal[0][ch] + pal[1][ch]) / 3);
+                        pal[3][ch] = (uint8_t)((pal[0][ch] + 2 * pal[1][ch]) / 3);
+                    }
+                    pal[2][3] = 255; pal[3][3] = 255;
+                } else {
+                    for (int ch = 0; ch < 3; ch++)
+                        pal[2][ch] = (uint8_t)((pal[0][ch] + pal[1][ch]) / 2);
+                    pal[2][3] = 255;
+                    pal[3][0] = pal[3][1] = pal[3][2] = 0; pal[3][3] = 0;
+                }
+
+                for (uint32_t py = 0; py < 4; py++) {
+                    uint32_t sy = by * 4u + py;
+                    if (sy >= h) continue;
+                    uint32_t dst_y = h - 1u - sy; /* Flip vertically */
+                    for (uint32_t px = 0; px < 4; px++) {
+                        uint32_t sx = bx * 4u + px;
+                        if (sx >= w) continue;
+                        uint32_t idx = py * 4u + px;
+                        uint32_t ci  = (cbits >> (2u * idx)) & 0x3u;
+                        uint8_t *outp = dst + ((size_t)dst_y * (size_t)w + (size_t)sx) * 4u;
+                        outp[0] = pal[ci][0];
+                        outp[1] = pal[ci][1];
+                        outp[2] = pal[ci][2];
+                        if (fmt == UTEX_DXT5) {
+                            uint32_t ai = (uint32_t)((alpha_bits >> (3u * idx)) & 0x7u);
+                            outp[3] = alpha_lut[ai];
+                        } else {
+                            outp[3] = pal[ci][3];
+                        }
+                    }
+                }
+            }
+        }
+        return dst;
+    }
+
+    free(dst);
+    return NULL;
+}
+
+/* =========================================================================
+ * 4. Unity 5.2 TypeTree Built-in Common String Table & TypeTree Parser
+ *    (Verified against p0data7.bin & p0data11.bin v15 hex dumps!)
+ * ========================================================================= */
+
+/* Unity's built-in common string blob (offsets with bit 31 set: 0x80000000 | off).
+ * We only need accurate lookup for common field names & fallback when custom str_buf is used. */
+static const char *lookup_unity_common_str(uint32_t raw_off, const char *local_buf, uint32_t local_len) {
+    if ((raw_off & 0x80000000u) == 0) {
+        return (raw_off < local_len) ? (local_buf + raw_off) : "";
+    }
+    /* Known key Unity 5.2 common string offsets verified against Unity 5.2.3p2: */
+    uint32_t off = raw_off & 0x7FFFFFFFu;
+    switch (off) {
+        case 0x0000: return "AABB";
+        case 0x0037: return "Base";
+        case 0x0076: return "char";
+        case 0x00DE: return "int";
+        case 0x00E2: return " list";
+        case 0x0131: return "m_ForcedFallbackFormat";
+        case 0x01AB: return "m_Name";
+        case 0x01DB: return "m_PathID";
+        case 0x01F6: return "m_Script";
+        case 0x0234: return "MonoBehaviour";
+        case 0x02F9: return "SInt64";
+        case 0x0348: return "string";
+        case 0x036A: return "Texture2D";
+        case 0x039B: return "UInt8";
+        default:     return "_builtin_";
+    }
+}
+
+typedef struct {
+    uint16_t version;
+    uint8_t  level;
+    uint8_t  is_array;
+    uint32_t type_str_off;
+    uint32_t name_str_off;
+    int32_t  byte_size;
+    int32_t  index;
+    int32_t  meta_flag; /* 0x4000 = AlignBytes */
+} TTNode;
+
+typedef struct {
+    int32_t  class_id;
+    uint32_t node_count;
+    TTNode  *nodes;
+    char    *str_buf;
+    uint32_t str_len;
+} UnityTypeDesc;
+
+typedef struct {
+    int64_t  path_id;
+    uint32_t byte_start;
+    uint32_t byte_size;
+    int32_t  type_id;
+    int32_t  class_id;
+    char     container_path[256];
+} UnityObj;
+
+static const char *tt_name_str(const UnityTypeDesc *td, uint32_t idx) {
+    return lookup_unity_common_str(td->nodes[idx].name_str_off, td->str_buf, td->str_len);
+}
+
+/* Parse AssetBundle (ClassID 142) to map path_id -> canonical Unity container path!
+ * Binary layout of Unity 5.2 AssetBundle:
+ *   string m_Name;
+ *   vector<PPtr<Object>> m_PreloadTable;  // [int32 count] + count * [int32 fileID, int64 pathID]
+ *   map<string, AssetInfo> m_Container;   // [int32 count] + count * [string key, int32 preloadIdx, int32 preloadSize, int32 fileID, int64 pathID]
+ */
+static void parse_asset_bundle_container(const uint8_t *obj_buf, size_t obj_len, int big_endian,
+                                         UnityObj *objs, uint32_t obj_count) {
+    Reader r = { obj_buf, obj_len, 0, big_endian };
+    uint32_t name_len = r_u32(&r);
+    if (r.pos + name_len > r.size) return;
+    r.pos = align4(r.pos + name_len);
+
+    uint32_t preload_cnt = r_u32(&r);
+    size_t preload_bytes = (size_t)preload_cnt * 12u; /* int32 fileID + int64 pathID */
+    if (r.pos + preload_bytes > r.size) return;
+    r.pos += preload_bytes;
+
+    uint32_t container_cnt = r_u32(&r);
+    if (container_cnt > 200000) return;
+
+    for (uint32_t i = 0; i < container_cnt && r.pos < r.size; i++) {
+        uint32_t klen = r_u32(&r);
+        if (klen > 1024 || r.pos + klen > r.size) break;
+        char key[256] = {0};
+        size_t copy_len = klen < sizeof(key) - 1 ? klen : sizeof(key) - 1;
+        memcpy(key, r.base + r.pos, copy_len);
+        r.pos = align4(r.pos + klen);
+
+        (void)r_i32(&r); /* preloadIndex */
+        (void)r_i32(&r); /* preloadSize */
+        int32_t file_id = r_i32(&r);
+        int64_t path_id = (int64_t)r_u64(&r);
+
+        if (file_id == 0 && path_id != 0) {
+            for (uint32_t j = 0; j < obj_count; j++) {
+                if (objs[j].path_id == path_id && objs[j].container_path[0] == '\0') {
+                    sanitize_rel_path(key, objs[j].container_path, sizeof(objs[j].container_path));
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/* =========================================================================
+ * 5. Texture2D (ClassID 28) & TextAsset / AKB2 / BGS Extractors
+ * ========================================================================= */
+
+typedef struct {
+    char     name[256];
+    int32_t  width;
+    int32_t  height;
+    int32_t  complete_image_size;
+    int32_t  texture_format;
+    int32_t  mip_count;
+    const uint8_t *image_data;
+    uint32_t image_data_len;
+} ParsedTexture2D;
+
+/* Exact Unity 5.2.3p2 Texture2D binary layout (verified via TypeTree of p0data11.bin):
+ *   string  m_Name (aligned4)
+ *   [Unity 5.2 has NO m_ForcedFallbackFormat unless version >= 2017.3; we check TypeTree nodes!]
+ *   int32   m_Width
+ *   int32   m_Height
+ *   int32   m_CompleteImageSize
+ *   int32   m_TextureFormat
+ *   int32   m_MipCount (or bool m_MipMap in 5.0-5.1; checked via TypeTree!)
+ */
+static int parse_texture2d_obj(const uint8_t *buf, size_t len, int big_endian,
+                               const UnityTypeDesc *td, ParsedTexture2D *out) {
+    memset(out, 0, sizeof(*out));
+    Reader r = { buf, len, 0, big_endian };
+
+    uint32_t nlen = r_u32(&r);
+    if (nlen > 1024 || r.pos + nlen > r.size) return 0;
+    size_t clen = nlen < sizeof(out->name) - 1 ? nlen : sizeof(out->name) - 1;
+    memcpy(out->name, buf + r.pos, clen);
+    r.pos = align4(r.pos + nlen);
+
+    /* Walk top-level (level == 1) fields from TypeTree for 100% version safety! */
+    if (td && td->node_count > 2) {
+        for (uint32_t idx = 1; idx < td->node_count; ) {
+            TTNode *n = &td->nodes[idx];
+            if (n->level != 1) { idx++; continue; }
+            const char *fname = tt_name_str(td, idx);
+
+            /* Skip m_Name (already read at idx == 1) */
+            if (idx == 1) {
+                idx++;
+                while (idx < td->node_count && td->nodes[idx].level > 1) idx++;
+                continue;
+            }
+
+            if (strcmp(fname, "image data") == 0) {
+                uint32_t dlen = r_u32(&r);
+                if (r.pos + dlen > r.size) return 0;
+                out->image_data = buf + r.pos;
+                out->image_data_len = dlen;
+                return 1;
+            }
+
+            if (n->byte_size > 0) {
+                size_t start_p = r.pos;
+                if (strcmp(fname, "m_Width") == 0) out->width = r_i32(&r);
+                else if (strcmp(fname, "m_Height") == 0) out->height = r_i32(&r);
+                else if (strcmp(fname, "m_CompleteImageSize") == 0) out->complete_image_size = r_i32(&r);
+                else if (strcmp(fname, "m_TextureFormat") == 0) out->texture_format = r_i32(&r);
+                else if (strcmp(fname, "m_MipCount") == 0) out->mip_count = r_i32(&r);
+                r.pos = start_p + (size_t)n->byte_size;
+                if (n->meta_flag & 0x4000) r.pos = align4(r.pos);
+            } else {
+                /* Variable-size sub-struct (e.g. m_StreamData in newer Unity, or string) */
+                /* In Unity 5.2 Texture2D, all fields between m_Name and 'image data' have fixed byte_size > 0 */
+                break;
+            }
+
+            idx++;
+            while (idx < td->node_count && td->nodes[idx].level > 1) idx++;
+            /* Check if any skipped child had AlignBytes */
+            if ((td->nodes[idx - 1].meta_flag & 0x4000) != 0) r.pos = align4(r.pos);
+        }
+    }
+
+    /* Fallback heuristic for Unity 5.2 if TypeTree is stripped:
+     * m_Width, m_Height, m_CompleteImageSize, m_TextureFormat are always the next 4 int32s,
+     * and 'image data' sits near the tail [uint32 len == complete_image_size][bytes...] */
+    out->width               = r_i32(&r);
+    out->height              = r_i32(&r);
+    out->complete_image_size = r_i32(&r);
+    out->texture_format      = r_i32(&r);
+    if (out->complete_image_size > 0 && (size_t)out->complete_image_size + 4u <= len) {
+        /* Scan forward from current pos to find [uint32 == complete_image_size] */
+        for (size_t scan = align4(r.pos); scan + 4u + (size_t)out->complete_image_size <= len; scan += 4u) {
+            uint32_t cand = big_endian ? rd_u32_be(buf + scan) : rd_u32_le(buf + scan);
+            if ((int32_t)cand == out->complete_image_size) {
+                out->image_data = buf + scan + 4u;
+                out->image_data_len = cand;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+/* Unwrap Square Enix AKB2 container -> embedded Ogg Vorbis + loop points */
+static int extract_akb2_ogg(const uint8_t *buf, size_t len, const char *out_base_no_ext) {
+    if (len < 0x40 || memcmp(buf, "AKB2", 4) != 0) return 0;
+
+    /* AKB2 header metadata (little-endian):
+     * 0x24 / 0x14..0x2C carry sample rate & loop start/end samples depending on AKB2 revision */
+    uint32_t sample_rate = rd_u16_le(buf + 0x0E);
+    uint32_t loop_start  = rd_u32_le(buf + 0x14);
+    uint32_t loop_end    = rd_u32_le(buf + 0x18);
+    /* Secondary check for AKB2 v2 offsets (FF9 Steam typically places loop samples at 0x20/0x24 or 0x14/0x18) */
+    uint32_t alt_loop_s  = rd_u32_le(buf + 0x20);
+    uint32_t alt_loop_e  = rd_u32_le(buf + 0x24);
+    if (loop_end == 0 && alt_loop_e > alt_loop_s) {
+        loop_start = alt_loop_s;
+        loop_end   = alt_loop_e;
+    }
+
+    size_t ogg_off = 0;
+    for (size_t i = 0x20; i + 4 <= len && i < 0x800; i += 4) {
+        if (memcmp(buf + i, "OggS", 4) == 0) { ogg_off = i; break; }
+    }
+    if (ogg_off == 0) return 0;
+
+    size_t ogg_len = len - ogg_off;
+    /* FF9 Steam's 0x130-byte AKB2 header stores a 0x40-byte stream descriptor
+     * at 0xE0. Its payload length excludes the container's alignment padding. */
+    if (ogg_off == 0x130 && rd_u16_le(buf + 0xE4) == 0x40) {
+        uint32_t payload_size = rd_u32_le(buf + 0xE8);
+        if (payload_size < 4 || payload_size > ogg_len) return 0;
+        ogg_len = payload_size;
+        sample_rate = rd_u16_le(buf + 0xE6);
+        loop_start = rd_u32_le(buf + 0xF0);
+        loop_end = rd_u32_le(buf + 0xF4);
+    }
+
+    char ogg_path[1024], meta_path[1024];
+    snprintf(ogg_path, sizeof(ogg_path), "%s.ogg", out_base_no_ext);
+    snprintf(meta_path, sizeof(meta_path), "%s.loop.json", out_base_no_ext);
+
+    if (!write_binary_file(ogg_path, buf + ogg_off, ogg_len)) return 0;
+
+    char json[512];
+    int jlen = snprintf(json, sizeof(json),
+        "{\n"
+        "  \"format\": \"AKB2_OGG\",\n"
+        "  \"akb2_header_size\": %zu,\n"
+        "  \"sample_rate_hint\": %u,\n"
+        "  \"loop_start_sample\": %u,\n"
+        "  \"loop_end_sample\": %u\n"
+        "}\n",
+        ogg_off, sample_rate, loop_start, loop_end);
+    return write_binary_file(meta_path, json, (size_t)jlen);
+}
+
+/* =========================================================================
+ * 6. Importer Configuration & SerializedFile Processor
+ * ========================================================================= */
+
+typedef struct {
+    char out_mod_dir[512];
+    char mod_id[128];
+    char filter_substr[128];
+    int  is_moguri;
+    int  list_only;
+    int  dump_raw_bytes;
+    int  raw_field;
+    int  keep_atlas;
+    int  loose_layers;
+    int camera; /* -1 exports every camera */
+    uint32_t stat_tex_ok;
+    uint32_t stat_ogg_ok;
+    uint32_t stat_bgs_ok;
+    uint32_t stat_bytes_ok;
+    uint32_t stat_fields_ok;
+    uint32_t stat_fields_failed;
+} ImportContext;
+
+/* Field background wire records. The Windows target is little-endian. Read
+ * with memcpy so serialized offsets need not align to the C types. */
+typedef struct {
+    uint16_t length, depth_shift, anim_count, overlay_count, light_count, camera_count;
+    uint32_t anim_offset, overlay_offset, light_offset, camera_offset;
+    int16_t org_z, cur_z, org_x, org_y, cur_x, cur_y;
+    int16_t min_x, max_x, min_y, max_y, scr_x, scr_y;
+} BGSCENE_DEF;
+
+typedef struct {
+    uint32_t flags_depth; /* flags:8, current Z:12, original Z:12 */
+    uint16_t width, height;
+    int16_t org_x, org_y, cur_x, cur_y, min_x, max_x, min_y, max_y;
+    int16_t scr_x, scr_y, scroll_x, scroll_y, frac_x, frac_y;
+    uint8_t camera, viewport_flags;
+    uint16_t sprite_count;
+    uint32_t loc_offset, prm_offset, sprite_work, tpage_work;
+} BGOVERLAY_DEF;
+
+typedef struct {
+    uint16_t projection;
+    int16_t rotation[3][3];
+    int32_t translation[3];
+    int16_t center_x, center_y, width, height;
+    int16_t min_x, max_x, min_y, max_y;
+    int32_t depth_offset;
+} BGCAM_DEF;
+
+typedef struct { uint32_t position; } BGSPRITE_LOC_DEF; /* Z:12, Y:10, X:10 */
+typedef struct { uint32_t page, sprite; } BGSPRITE_DEF;
+
+typedef struct {
+    uint32_t flags_count, camera_frame;
+    int16_t frame_rate;
+    uint16_t counter;
+    uint32_t frame_offset;
+} BGANIM_DEF;
+
+typedef struct { uint8_t overlay, wait; } BGANIMFRAME_DEF;
+
+_Static_assert(sizeof(BGSCENE_DEF) == 0x34, "invalid BGS scene layout");
+_Static_assert(sizeof(BGOVERLAY_DEF) == 0x38, "invalid BGS overlay layout");
+_Static_assert(sizeof(BGCAM_DEF) == 0x34, "invalid BGS camera layout");
+_Static_assert(sizeof(BGSPRITE_LOC_DEF) == 4, "invalid BGS tile location layout");
+_Static_assert(sizeof(BGSPRITE_DEF) == 8, "invalid BGS tile parameter layout");
+_Static_assert(sizeof(BGANIM_DEF) == 16 && sizeof(BGANIMFRAME_DEF) == 2, "invalid BGS animation layout");
+_Static_assert(offsetof(BGSCENE_DEF, scr_x) == 0x30, "invalid BGS screen offset");
+_Static_assert(offsetof(BGCAM_DEF, center_x) == 0x20, "invalid BGS camera center");
+_Static_assert(offsetof(BGOVERLAY_DEF, camera) == 0x24 &&
+               offsetof(BGOVERLAY_DEF, loc_offset) == 0x28 &&
+               offsetof(BGOVERLAY_DEF, prm_offset) == 0x2c, "invalid BGS overlay offsets");
+
+enum {
+    BG_TILE_PSX = 16,
+    BG_VISIBLE = 0x02,
+    BG_RUNTIME_MOTION = 0x01 | 0x04 | 0x08 | 0x80,
+    BG_MAX_OT = 0xFF9,
+    BG_MAX_PNG_DIM = 4096,
+    BG_MAX_OVERLAYS = 256,
+    BG_LOADER_LAYER_LIMIT = 1024,
+    BG_ATLAS_PAD = 4, /* One whole texel at the coarsest (4x downsampled) mip. */
+    BG_MAX_CAMERA_ATLASES = 16
+};
+
+typedef struct {
+    int x, y, ot, semi, abr;
+    uint32_t atlas_index;
+    int native_only;
+} BgSliceTile;
+
+typedef struct {
+    size_t first, count;
+    int x, y, w, h;
+} BgSliceLayer;
+
+static const uint8_t *bgs_array(const uint8_t *data, size_t size, size_t offset,
+                                size_t count, size_t item_size) {
+    return offset <= size && count <= (size - offset) / item_size ? data + offset : NULL;
+}
+
+static size_t field_map_start(const char *name) {
+    size_t lo = 0, hi = sizeof(ff9_field_map_table) / sizeof(ff9_field_map_table[0]);
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (_stricmp(ff9_field_map_table[mid].name, name) < 0)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
+static int tile_key_cmp(const BgSliceTile *a, const BgSliceTile *b) {
+    if (a->ot != b->ot) return b->ot - a->ot;
+    if (a->semi != b->semi) return a->semi - b->semi;
+    return a->abr - b->abr;
+}
+
+static int tile_sort(const void *a, const void *b) {
+    const BgSliceTile *left = a, *right = b;
+    int key = tile_key_cmp(left, right);
+    if (key) return key;
+    return (left->atlas_index > right->atlas_index) - (left->atlas_index < right->atlas_index);
+}
+
+static int bgs_animated_overlays(const uint8_t *bgs, const BGSCENE_DEF *scene, uint8_t *animated) {
+    const uint8_t *anims = bgs_array(bgs, scene->length, scene->anim_offset,
+                                     scene->anim_count, sizeof(BGANIM_DEF));
+    if (!anims) return 0;
+    for (unsigned i = 0; i < scene->anim_count; i++) {
+        BGANIM_DEF anim;
+        memcpy(&anim, anims + i * sizeof(anim), sizeof(anim));
+        size_t count = anim.flags_count >> 8;
+        const uint8_t *frames = bgs_array(bgs, scene->length, anim.frame_offset, count, sizeof(BGANIMFRAME_DEF));
+        if (!frames) return 0;
+        for (size_t j = 0; j < count; j++) {
+            unsigned overlay = frames[j * sizeof(BGANIMFRAME_DEF)];
+            if (overlay < scene->overlay_count)
+                animated[overlay] = 1;
+        }
+    }
+    return 1;
+}
+
+static int layer_bounds(const BgSliceTile *tiles, size_t count, BgSliceLayer *layer) {
+    int min_x = tiles[0].x, min_y = tiles[0].y, max_x = min_x, max_y = min_y;
+    for (size_t i = 0; i < count; i++) {
+        const BgSliceTile *t = tiles + i;
+        /* The game suppresses native sprites by this entire layer key. */
+        if (t->native_only) return 0;
+        if (t->x < min_x) min_x = t->x;
+        if (t->y < min_y) min_y = t->y;
+        if (t->x > max_x) max_x = t->x;
+        if (t->y > max_y) max_y = t->y;
+        if (t->semi) {
+            /* A precomposed quad cannot blend overlapping sprites twice against
+             * the scene. Leave such groups in the native sprite path. */
+            for (size_t j = 0; j < i; j++)
+                if (abs(t->x - tiles[j].x) < BG_TILE_PSX && abs(t->y - tiles[j].y) < BG_TILE_PSX)
+                    return 0;
+        }
+    }
+    layer->count = count;
+    layer->x = min_x;
+    layer->y = min_y;
+    layer->w = max_x + BG_TILE_PSX - min_x;
+    layer->h = max_y + BG_TILE_PSX - min_y;
+    return 1;
+}
+
+static int layer_fits(const BgSliceLayer *layer, int scale, int pad) {
+    return layer->w * scale <= BG_MAX_PNG_DIM - 2 * pad &&
+           layer->h * scale <= BG_MAX_PNG_DIM - 2 * pad;
+}
+
+static size_t component_root(size_t *parent, size_t i) {
+    while (parent[i] != i) {
+        parent[i] = parent[parent[i]];
+        i = parent[i];
+    }
+    return i;
+}
+
+/* Join the tiles, then partition by first component member. Tiles arrive in
+ * atlas order and stay in that order within each component. */
+static int split_layer(BgSliceTile *tiles, const BgSliceLayer *whole, int scale,
+                       BgSliceLayer *layers, size_t *layer_count) {
+    size_t n = whole->count;
+    size_t *parent = malloc(n * sizeof(*parent));
+    size_t *counts = calloc(n, sizeof(*counts));
+    size_t *next = malloc(n * sizeof(*next));
+    BgSliceTile *sorted = malloc(n * sizeof(*sorted));
+    int ok = parent && counts && next && sorted;
+    if (ok) {
+        BgSliceTile *group = tiles + whole->first;
+        for (size_t i = 0; i < n; i++) {
+            parent[i] = i;
+            for (size_t j = 0; j < i; j++) {
+                if (abs(group[i].x - group[j].x) <= 32 && abs(group[i].y - group[j].y) <= 32) {
+                    size_t a = component_root(parent, i), b = component_root(parent, j);
+                    if (a < b) parent[b] = a;
+                    else parent[a] = b;
+                }
+            }
+        }
+        for (size_t i = 0; i < n; i++)
+            counts[component_root(parent, i)]++;
+        size_t pos = 0;
+        for (size_t i = 0; i < n; i++) {
+            next[i] = pos;
+            pos += counts[i];
+        }
+        for (size_t i = 0; i < n; i++)
+            sorted[next[component_root(parent, i)]++] = group[i];
+
+        size_t output = *layer_count;
+        for (size_t i = 0; i < n; i++) {
+            if (!counts[i]) continue;
+            size_t first = next[i] - counts[i];
+            BgSliceLayer layer = {.first = whole->first + first};
+            if (!layer_bounds(sorted + first, counts[i], &layer) ||
+                !layer_fits(&layer, scale, BG_ATLAS_PAD)) {
+                /* Keep the whole key native if any one part cannot fit. */
+                output = *layer_count;
+                break;
+            }
+            layers[output++] = layer;
+        }
+        if (output != *layer_count) {
+            memcpy(group, sorted, n * sizeof(*sorted));
+            *layer_count = output;
+        }
+    }
+    free(sorted);
+    free(next);
+    free(counts);
+    free(parent);
+    return ok;
+}
+
+static void blit_layer(const BgSliceTile *tiles, const BgSliceLayer *layer, int scale,
+                       const uint8_t *atlas, unsigned aw, uint8_t *rgba, size_t stride) {
+    /* The Unity image has already been flipped to PNG row order. The sprite
+     * ordinal spans all overlays, and any unused atlas rows are at the bottom. */
+    unsigned inner = BG_TILE_PSX * (unsigned)scale, pitch = inner + 4;
+    unsigned cols = aw / pitch;
+    for (size_t j = 0; j < layer->count; j++) {
+        const BgSliceTile *t = tiles + layer->first + j;
+        unsigned u = 2 + t->atlas_index % cols * pitch;
+        unsigned v = 2 + t->atlas_index / cols * pitch;
+        uint8_t *dst = rgba + (size_t)(t->y - layer->y) * scale * stride + (size_t)(t->x - layer->x) * scale * 4;
+        const uint8_t *src = atlas + ((size_t)v * aw + u) * 4;
+        for (unsigned y = 0; y < inner; y++, dst += stride, src += (size_t)aw * 4) {
+            for (unsigned x = 0; x < inner; x++) {
+                if (src[x * 4 + 3])
+                    memcpy(dst + x * 4, src + x * 4, 4);
+            }
+        }
+    }
+}
+
+static int dilate_layer_rgb(uint8_t *rgba, size_t stride, unsigned w, unsigned h) {
+    uint8_t *distance = calloc((size_t)w * h, 1);
+    if (!distance) return 0;
+    for (unsigned y = 0; y < h; y++)
+        for (unsigned x = 0; x < w; x++)
+            distance[(size_t)y * w + x] = rgba[y * stride + x * 4u + 3] != 0;
+
+    for (unsigned pass = 1; pass <= 2; pass++) {
+        for (int y = 0; y < (int)h; y++) {
+            for (int x = 0; x < (int)w; x++) {
+                uint8_t *d = distance + (size_t)y * w + x;
+                if (*d) continue;
+                unsigned rgb[3] = {0}, count = 0;
+                for (int yy = y > 0 ? y - 1 : y; yy <= y + 1 && yy < (int)h; yy++) {
+                    for (int xx = x > 0 ? x - 1 : x; xx <= x + 1 && xx < (int)w; xx++) {
+                        unsigned neighbor = distance[(size_t)yy * w + xx];
+                        if (!neighbor || neighbor > pass) continue;
+                        const uint8_t *src = rgba + (size_t)yy * stride + xx * 4u;
+                        for (int c = 0; c < 3; c++) rgb[c] += src[c];
+                        count++;
+                    }
+                }
+                if (count) {
+                    uint8_t *dst = rgba + (size_t)y * stride + x * 4u;
+                    for (int c = 0; c < 3; c++) dst[c] = (uint8_t)((rgb[c] + count / 2) / count);
+                    *d = (uint8_t)(pass + 1);
+                }
+            }
+        }
+    }
+    free(distance);
+    return 1;
+}
+
+typedef struct {
+    unsigned index, w, h;
+} BgShelfItem;
+
+typedef struct {
+    unsigned sheet, x, y, w, h;
+} BgPackedRect;
+
+typedef struct {
+    unsigned width, count;
+    unsigned heights[BG_MAX_CAMERA_ATLASES];
+} BgAtlasLayout;
+
+static int shelf_order(const void *a, const void *b) {
+    const BgShelfItem *left = a, *right = b;
+    if (left->h != right->h) return left->h > right->h ? -1 : 1;
+    if (left->w != right->w) return left->w > right->w ? -1 : 1;
+    return (left->index > right->index) - (left->index < right->index);
+}
+
+static int pack_layers(const BgSliceLayer *layers, size_t count, int scale,
+                       BgPackedRect *rects, BgAtlasLayout *layout) {
+    BgShelfItem *items = malloc(count * sizeof(*items));
+    if (!items) return 0;
+    uint64_t area = 0;
+    unsigned widest = 0;
+    for (size_t i = 0; i < count; i++) {
+        const unsigned w = (unsigned)(layers[i].w * scale);
+        const unsigned h = (unsigned)(layers[i].h * scale);
+        items[i] = (BgShelfItem){(unsigned)i, w + 2 * BG_ATLAS_PAD, h + 2 * BG_ATLAS_PAD};
+        const unsigned padded_w = (items[i].w + 3u) & ~3u;
+        area += (uint64_t)padded_w * ((items[i].h + 3u) & ~3u);
+        if (padded_w > widest) widest = padded_w;
+    }
+    qsort(items, count, sizeof(*items), shelf_order);
+
+    layout->width = 1024;
+    while (layout->width < BG_MAX_PNG_DIM &&
+           (widest > layout->width || area > (uint64_t)layout->width * BG_MAX_PNG_DIM))
+        layout->width *= 2;
+
+    unsigned x = 0, y = 0, shelf_height = 0, sheet = 0;
+    for (size_t i = 0; i < count; i++) {
+        const BgShelfItem *item = &items[i];
+        const unsigned padded_w = (item->w + 3u) & ~3u;
+        const unsigned padded_h = (item->h + 3u) & ~3u;
+        if (x + padded_w > layout->width) {
+            x = 0;
+            y += shelf_height;
+            shelf_height = 0;
+        }
+        if (y + padded_h > BG_MAX_PNG_DIM) {
+            if (++sheet == BG_MAX_CAMERA_ATLASES) {
+                free(items);
+                return 0;
+            }
+            x = y = shelf_height = 0;
+        }
+        if (!shelf_height) shelf_height = padded_h;
+        rects[item->index] = (BgPackedRect){
+            sheet, x + BG_ATLAS_PAD, y + BG_ATLAS_PAD,
+            item->w - 2 * BG_ATLAS_PAD, item->h - 2 * BG_ATLAS_PAD
+        };
+        x += padded_w;
+        layout->heights[sheet] = (y + shelf_height + 63u) & ~63u;
+    }
+    layout->count = sheet + 1;
+    free(items);
+    return 1;
+}
+
+static void extrude_atlas_rect(uint8_t *pixels, size_t stride, unsigned w, unsigned h) {
+    const size_t pad = BG_ATLAS_PAD * 4;
+    for (unsigned y = 0; y < h; y++) {
+        uint8_t *row = pixels + y * stride;
+        for (unsigned j = 0; j < BG_ATLAS_PAD; j++) {
+            memcpy(row - (j + 1) * 4, row, 4);
+            memcpy(row + (w + j) * 4, row + (w - 1) * 4, 4);
+        }
+    }
+    uint8_t *top = pixels - pad;
+    uint8_t *bottom = top + (h - 1) * stride;
+    const size_t width = (w + 2 * BG_ATLAS_PAD) * 4u;
+    for (unsigned j = 1; j <= BG_ATLAS_PAD; j++) {
+        memcpy(top - j * stride, top, width);
+        memcpy(bottom + j * stride, bottom, width);
+    }
+}
+
+static int write_field_atlases(const char *dir, const BgSliceTile *tiles, const BgSliceLayer *layers,
+                               size_t count, int scale, const uint8_t *atlas, unsigned aw,
+                               const BgPackedRect *rects, const BgAtlasLayout *layout) {
+    const size_t stride = (size_t)layout->width * 4;
+    for (unsigned a = 0; a < layout->count; a++) {
+        uint8_t *rgba = calloc(layout->heights[a], stride);
+        if (!rgba) return 0;
+        for (size_t i = 0; i < count; i++) {
+            const BgPackedRect *r = &rects[i];
+            if (r->sheet != a) continue;
+            uint8_t *dst = rgba + r->y * stride + r->x * 4u;
+            blit_layer(tiles, layers + i, scale, atlas, aw, dst, stride);
+            if (!dilate_layer_rgb(dst, stride, r->w, r->h)) {
+                free(rgba);
+                return 0;
+            }
+            extrude_atlas_rect(dst, stride, r->w, r->h);
+        }
+        char path[600];
+        snprintf(path, sizeof(path), "%s/bg_atlas_%u.png", dir, a);
+        int ok = write_png_rgba8(path, layout->width, layout->heights[a], rgba);
+        free(rgba);
+        if (!ok) return 0;
+    }
+    return 1;
+}
+
+static int write_field_layers(const ImportContext *ctx, unsigned id, const BgSliceTile *tiles,
+                              const BgSliceLayer *layers, size_t layer_count, int scale, int ofx, int ofy,
+                              const uint8_t *atlas, unsigned aw, unsigned camera) {
+    char dir[560], path[600];
+    if (camera)
+        snprintf(dir, sizeof(dir), "%s/backgrounds/%u/cam_%u", ctx->out_mod_dir, id, camera);
+    else
+        snprintf(dir, sizeof(dir), "%s/backgrounds/%u", ctx->out_mod_dir, id);
+
+    BgAtlasLayout layout = {0};
+    BgPackedRect *rects = NULL;
+    if (!ctx->loose_layers) {
+        rects = malloc(layer_count * sizeof(*rects));
+        if (!rects || !pack_layers(layers, layer_count, scale, rects, &layout) ||
+            !write_field_atlases(dir, tiles, layers, layer_count, scale, atlas, aw, rects, &layout)) {
+            free(rects);
+            return 0;
+        }
+    }
+
+    size_t capacity = 256 + layer_count * 320 + BG_MAX_CAMERA_ATLASES * 120;
+    char *json = malloc(capacity);
+    if (!json) {
+        free(rects);
+        return 0;
+    }
+    /* Reserve room for each line's fixed maximum length. */
+    size_t len = snprintf(json, capacity,
+        "{\n  \"field_id\": %u,\n  \"camera_id\": %u,\n  \"dump_ofx\": %d,\n  \"dump_ofy\": %d,\n",
+        id, camera, ofx, ofy);
+    if (rects) {
+        len += snprintf(json + len, capacity - len, "  \"atlases\": [\n");
+        for (unsigned a = 0; a < layout.count; a++)
+            len += snprintf(json + len, capacity - len,
+                "    {\"id\": %u, \"file\": \"bg_atlas_%u.png\", \"width\": %u, \"height\": %u, \"padding\": %u}%s\n",
+                a, a, layout.width, layout.heights[a], BG_ATLAS_PAD, a + 1 == layout.count ? "" : ",");
+        len += snprintf(json + len, capacity - len, "  ],\n");
+    }
+    len += snprintf(json + len, capacity - len, "  \"layers\": [\n");
+    int ok = 1;
+    for (size_t i = 0; i < layer_count && ok; i++) {
+        const BgSliceLayer *layer = &layers[i];
+        const BgSliceTile *first = tiles + layer->first;
+        char image[112];
+        if (rects) {
+            const BgPackedRect *r = &rects[i];
+            snprintf(image, sizeof(image), "\"atlas\": %u, \"rect\": [%u, %u, %u, %u]",
+                     r->sheet, r->x, r->y, r->w, r->h);
+        } else {
+            unsigned width = (unsigned)(layer->w * scale), height = (unsigned)(layer->h * scale);
+            size_t stride = (size_t)width * 4;
+            snprintf(path, sizeof(path), "%s/layer_%u.png", dir, (unsigned)i);
+            uint8_t *rgba = calloc(height, stride);
+            if (rgba)
+                blit_layer(tiles, layer, scale, atlas, aw, rgba, stride);
+            ok = rgba && dilate_layer_rgb(rgba, stride, width, height) && write_png_rgba8(path, width, height, rgba);
+            free(rgba);
+            if (!ok) break;
+            snprintf(image, sizeof(image), "\"file\": \"layer_%u.png\"", (unsigned)i);
+        }
+        len += snprintf(json + len, capacity - len,
+            "    {\"index\": %u, %s, \"ot_slot\": %d, \"semi\": %d, \"abr\": %d, "
+            "\"origin_x\": %d, \"origin_y\": %d, \"width\": %d, \"height\": %d, \"tiles\": %u}%s\n",
+            (unsigned)i, image, first->ot, first->semi, first->abr,
+            layer->x, layer->y, layer->w, layer->h, (unsigned)layer->count,
+            i + 1 == layer_count ? "" : ",");
+    }
+    if (ok) {
+        static const char end[] = "  ]\n}\n";
+        snprintf(path, sizeof(path), "%s/bg.json", dir);
+        memcpy(json + len, end, sizeof(end));
+        ok = write_binary_file(path, json, len + sizeof(end) - 1);
+    }
+    free(json);
+    free(rects);
+    return ok;
+}
+
+static int slice_camera(ImportContext *ctx, const char *field, const uint8_t *bgs, size_t size,
+                        const uint8_t *atlas, unsigned aw, unsigned ah, unsigned camera) {
+    size_t first_id = field_map_start(field);
+    size_t id_count = sizeof(ff9_field_map_table) / sizeof(ff9_field_map_table[0]);
+    if (first_id == id_count || _stricmp(ff9_field_map_table[first_id].name, field))
+        return -1;
+
+    BGSCENE_DEF scene;
+    if (size < sizeof(scene)) return -1;
+    memcpy(&scene, bgs, sizeof(scene));
+    if (scene.length < sizeof(scene) || scene.length > size ||
+        !scene.overlay_count || scene.overlay_count > BG_MAX_OVERLAYS || camera >= scene.camera_count)
+        return -1;
+
+    const uint8_t *overlays = bgs_array(bgs, scene.length, scene.overlay_offset,
+                                        scene.overlay_count, sizeof(BGOVERLAY_DEF));
+    const uint8_t *cams = bgs_array(bgs, scene.length, scene.camera_offset, scene.camera_count, sizeof(BGCAM_DEF));
+    uint8_t animated[BG_MAX_OVERLAYS] = {0};
+    if (!overlays || !cams || !bgs_animated_overlays(bgs, &scene, animated))
+        return -1;
+    BGCAM_DEF cam;
+    memcpy(&cam, cams + camera * sizeof(cam), sizeof(cam));
+    const int ofx = cam.center_x + (cam.width >> 1) - scene.cur_x + scene.scr_x;
+    const int ofy = cam.center_y + (cam.height >> 1) - scene.cur_y + scene.scr_y;
+    const int scale = ctx->is_moguri || (aw % 68 == 0 && ah % 68 == 0 && (aw % 36 || ah % 36)) ? 4 : 2;
+    const unsigned pitch = BG_TILE_PSX * (unsigned)scale + 4;
+    const size_t capacity = (size_t)(aw / pitch) * (ah / pitch);
+
+    size_t total = 0;
+    for (unsigned i = 0; i < scene.overlay_count; i++) {
+        BGOVERLAY_DEF o;
+        memcpy(&o, overlays + i * sizeof(o), sizeof(o));
+        total += o.sprite_count;
+    }
+    if (!total || total > capacity) return -1;
+    BgSliceTile *tiles = malloc(total * sizeof(*tiles));
+    BgSliceLayer *layers = malloc(total * sizeof(*layers));
+    size_t count = 0, layer_count = 0, baked = 0;
+    int ok = tiles && layers;
+    uint32_t ordinal = 0;
+    for (unsigned i = 0; ok && i < scene.overlay_count; i++) {
+        BGOVERLAY_DEF o;
+        memcpy(&o, overlays + i * sizeof(o), sizeof(o));
+        const uint8_t *loc = bgs_array(bgs, scene.length, o.loc_offset, o.sprite_count, sizeof(BGSPRITE_LOC_DEF));
+        const uint8_t *params = bgs_array(bgs, scene.length, o.prm_offset, o.sprite_count, sizeof(BGSPRITE_DEF));
+        if (!loc || !params) {
+            ok = 0;
+            break;
+        }
+        unsigned flags = o.flags_depth & 0xff;
+        int base_z = (uint16_t)scene.cur_z + (int)((o.flags_depth >> 8) & 0xfff);
+        int native_only = animated[i] || !(flags & BG_VISIBLE) || (flags & BG_RUNTIME_MOTION);
+        for (unsigned j = 0; j < o.sprite_count; j++, ordinal++) {
+            if (o.camera != camera) continue;
+            uint32_t pos = rd_u32_le(loc + j * sizeof(BGSPRITE_LOC_DEF));
+            int ot = base_z + (int)(pos & 0xfff);
+            if (ot < 8 || ot >= BG_MAX_OT) continue;
+            BGSPRITE_DEF sprite;
+            memcpy(&sprite, params + j * sizeof(sprite), sizeof(sprite));
+            tiles[count++] = (BgSliceTile){
+                o.cur_x + scene.scr_x + (int)(pos >> 22) - ofx,
+                o.cur_y + scene.scr_y + (int)((pos >> 12) & 0x3ff) - ofy,
+                ot, (int)((sprite.sprite >> 28) & 1), (int)((sprite.page >> 22) & 3),
+                ordinal, native_only
+            };
+        }
+    }
+
+    if (ok) qsort(tiles, count, sizeof(*tiles), tile_sort);
+    for (size_t i = 0; ok && i < count;) {
+        size_t end = i + 1;
+        while (end < count && !tile_key_cmp(tiles + i, tiles + end)) end++;
+        BgSliceLayer layer = {0};
+        layer.first = i;
+        if (layer_bounds(tiles + i, end - i, &layer)) {
+            const size_t before = layer_count;
+            const int pad = ctx->loose_layers ? 0 : BG_ATLAS_PAD;
+            const int fits = layer_fits(&layer, scale, pad);
+            const size_t cells = (size_t)(layer.w / BG_TILE_PSX) * (layer.h / BG_TILE_PSX);
+            if (!ctx->loose_layers && (!fits ||
+                (layer.count > 1 && cells > 4 && layer.count * 100 < cells * 35))) {
+                ok = split_layer(tiles, &layer, scale, layers, &layer_count);
+            } else if (fits) {
+                layers[layer_count++] = layer;
+            }
+            if (layer_count > BG_LOADER_LAYER_LIMIT) {
+                fprintf(stderr, "  %s camera %u: leaving OT %d native (layer limit %d)\n",
+                        field, camera, tiles[i].ot, BG_LOADER_LAYER_LIMIT);
+                layer_count = before;
+            }
+            if (layer_count != before)
+                baked += layer.count;
+        }
+        i = end;
+    }
+    for (size_t i = first_id; ok && layer_count && i < id_count && !_stricmp(ff9_field_map_table[i].name, field); i++) {
+        unsigned id = ff9_field_map_table[i].id;
+        ok = write_field_layers(ctx, id, tiles, layers, layer_count, scale, ofx, ofy, atlas, aw, camera);
+        if (ok) {
+            ctx->stat_fields_ok++;
+            printf("  Field %u (camera %u): %u layers, %u/%u atlas tiles, %dx\n",
+                   id, camera, (unsigned)layer_count, (unsigned)baked, (unsigned)total, scale);
+        }
+    }
+    free(layers);
+    free(tiles);
+    return ok ? layer_count != 0 : -1;
+}
+
+static int slice_field(ImportContext *ctx, const char *field, const uint8_t *bgs, size_t size,
+                       const uint8_t *atlas, unsigned aw, unsigned ah) {
+    if (size < sizeof(BGSCENE_DEF))
+        return 0;
+    const unsigned count = rd_u16_le(bgs + offsetof(BGSCENE_DEF, camera_count));
+    if (!count || count > 256 || ctx->camera >= (int)count)
+        return 0;
+    const unsigned first = ctx->camera < 0 ? 0 : (unsigned)ctx->camera;
+    const unsigned end = ctx->camera < 0 ? count : first + 1;
+    int wrote = 0;
+    for (unsigned camera = first; camera < end; camera++) {
+        int result = slice_camera(ctx, field, bgs, size, atlas, aw, ah, camera);
+        if (result < 0)
+            return 0;
+        if (!result)
+            printf("  %s camera %u: no static layers, keeping native background\n", field, camera);
+        wrote |= result;
+    }
+    return wrote;
+}
+
+static void build_export_stem(const ImportContext *ctx, const UnityObj *obj,
+                              const char *fallback_folder, const char *obj_name,
+                              char *out_stem, size_t cap) {
+    char rel[384] = {0};
+    if (obj->container_path[0] != '\0') {
+        snprintf(rel, sizeof(rel), "%s", obj->container_path);
+        /* Strip known Unity prefix clutter */
+        const char *prefixes[] = { "assets/resources/", "assets/", NULL };
+        for (int i = 0; prefixes[i]; i++) {
+            size_t plen = strlen(prefixes[i]);
+            if (_strnicmp(rel, prefixes[i], plen) == 0) {
+                memmove(rel, rel + plen, strlen(rel + plen) + 1);
+                break;
+            }
+        }
+        /* Strip trailing extension from container path so we attach clean .png / .ogg / .bgs */
+        char *slash = strrchr(rel, '/');
+        char *dot   = strrchr(rel, '.');
+        if (dot && (!slash || dot > slash)) *dot = '\0';
+        if (has_suffix(rel, ".bgs") || has_suffix(rel, ".akb"))
+            rel[strlen(rel) - 4] = '\0';
+    } else {
+        char clean_name[128];
+        sanitize_rel_path(obj_name[0] ? obj_name : "unnamed", clean_name, sizeof(clean_name));
+        snprintf(rel, sizeof(rel), "%s/%s_%lld", fallback_folder, clean_name, (long long)obj->path_id);
+    }
+    snprintf(out_stem, cap, "%s/%s", ctx->out_mod_dir, rel);
+}
+
+static int asset_matches(const ImportContext *ctx, const char *path, const char *name) {
+    if (!ctx->filter_substr[0]) return 1;
+    size_t len = strlen(ctx->filter_substr);
+    for (const char *p = path; *p; p++)
+        if (_strnicmp(p, ctx->filter_substr, len) == 0) return 1;
+    for (const char *p = name; *p; p++)
+        if (_strnicmp(p, ctx->filter_substr, len) == 0) return 1;
+    return 0;
+}
+
+static const uint8_t *object_bytes(const uint8_t *sf, size_t size, uint32_t data_offset,
+                                  const UnityObj *obj) {
+    if (data_offset > size || obj->byte_start > size - data_offset)
+        return NULL;
+    size_t offset = data_offset + (size_t)obj->byte_start;
+    return obj->byte_size <= size - offset ? sf + offset : NULL;
+}
+
+static const uint8_t *text_payload(const uint8_t *data, size_t len, int big_endian, uint32_t *size) {
+    if (!data || len < 4) return NULL;
+    uint32_t name_len = big_endian ? rd_u32_be(data) : rd_u32_le(data);
+    if (name_len > 1024 || name_len > len - 4) return NULL;
+    size_t offset = align4(4u + name_len);
+    if (offset + 4 > len) return NULL;
+    *size = big_endian ? rd_u32_be(data + offset) : rd_u32_le(data + offset);
+    offset += 4;
+    return *size <= len - offset ? data + offset : NULL;
+}
+
+/* Return the directory prefix of a field atlas, and copy its FBG name. */
+static size_t field_atlas_name(const char *path, char field[64]) {
+    const char *folder = path;
+    if (!_strnicmp(folder, "assets/", 7)) folder += 7;
+    if (!_strnicmp(folder, "resources/", 10)) folder += 10;
+    if (_strnicmp(folder, "fieldmaps/", 10)) return 0;
+    folder += 10;
+    const char *slash = strchr(folder, '/');
+    if (!slash || slash - folder >= 64 || _strnicmp(folder, "fbg_", 4) || _stricmp(slash + 1, "atlas.png"))
+        return 0;
+    memcpy(field, folder, (size_t)(slash - folder));
+    field[slash - folder] = '\0';
+    return (size_t)(slash + 1 - path);
+}
+
+static const UnityObj *find_field_layout(const UnityObj *objs, uint32_t count, const char *atlas,
+                                        size_t directory_len, const char *field) {
+    char name[80], raw_name[80];
+    snprintf(name, sizeof(name), "%s.bgs", field);
+    snprintf(raw_name, sizeof(raw_name), "%s.bgs.bytes", field);
+    for (uint32_t i = 0; i < count; i++) {
+        const UnityObj *o = objs + i;
+        if (o->class_id != 49 || _strnicmp(o->container_path, atlas, directory_len)) continue;
+        const char *base = o->container_path + directory_len;
+        if (!_stricmp(base, name) || !_stricmp(base, raw_name))
+            return o;
+    }
+    return NULL;
+}
+
+static void process_serialized_file(ImportContext *ctx, const uint8_t *sf, size_t sf_size,
+                                    const char *bundle_label) {
+    if (sf_size < 0x30) return;
+    Reader r = { sf, sf_size, 0, 1 }; /* SerializedFile 20-byte header is always Big-Endian */
+    uint32_t metadata_size = r_u32(&r);
+    uint32_t file_size     = r_u32(&r);
+    uint32_t sf_version    = r_u32(&r);
+    uint32_t data_offset   = r_u32(&r);
+    uint8_t  endian_flag   = r_u8(&r);
+    r.pos += 3; /* reserved */
+    (void)metadata_size; (void)file_size;
+
+    r.big_endian = (endian_flag != 0);
+
+    char unity_ver[64] = {0};
+    if (sf_version >= 7) r_cstr(&r, unity_ver, sizeof(unity_ver));
+    int32_t platform = (sf_version >= 8) ? r_i32(&r) : 0;
+    uint8_t has_tt   = (sf_version >= 13) ? r_u8(&r) : 1;
+    (void)platform;
+
+    uint32_t type_count = r_u32(&r);
+    if (type_count > 10000) return;
+    UnityTypeDesc *types = (UnityTypeDesc *)calloc(type_count ? type_count : 1, sizeof(UnityTypeDesc));
+
+    for (uint32_t i = 0; i < type_count; i++) {
+        int32_t cid = r_i32(&r);
+        if (sf_version >= 16) r.pos += 1;
+        if (sf_version >= 17) r.pos += 2;
+        if (sf_version >= 13) {
+            /* Verified on p0data7.bin: negative class_id (MonoBehaviour script instances) has 32 bytes of hashes */
+            if ((sf_version < 16 && cid < 0) || (sf_version >= 16 && cid == 114)) r.pos += 16;
+            r.pos += 16;
+        }
+        types[i].class_id = cid;
+
+        if (has_tt) {
+            uint32_t num_nodes = r_u32(&r);
+            uint32_t str_bytes = r_u32(&r);
+            if (num_nodes > 50000 || r.pos + (size_t)num_nodes * 24u + str_bytes > r.size) {
+                printf("  [!] TypeTree bounds error in %s at type %u\n", bundle_label, i);
+                goto cleanup;
+            }
+            types[i].node_count = num_nodes;
+            types[i].nodes = (TTNode *)calloc(num_nodes ? num_nodes : 1, sizeof(TTNode));
+            for (uint32_t n = 0; n < num_nodes; n++) {
+                types[i].nodes[n].version      = r_u16(&r);
+                types[i].nodes[n].level        = r_u8(&r);
+                types[i].nodes[n].is_array     = r_u8(&r);
+                types[i].nodes[n].type_str_off = r_u32(&r);
+                types[i].nodes[n].name_str_off = r_u32(&r);
+                types[i].nodes[n].byte_size    = r_i32(&r);
+                types[i].nodes[n].index        = r_i32(&r);
+                types[i].nodes[n].meta_flag    = r_i32(&r);
+                if (sf_version >= 19) r.pos += 8;
+            }
+            types[i].str_len = str_bytes;
+            types[i].str_buf = (char *)malloc(str_bytes + 1u);
+            if (str_bytes > 0) memcpy(types[i].str_buf, sf + r.pos, str_bytes);
+            types[i].str_buf[str_bytes] = '\0';
+            r.pos += str_bytes;
+        }
+    }
+
+    if (sf_version >= 7 && sf_version < 14) r.pos += 4;
+
+    uint32_t obj_count = r_u32(&r);
+    printf("[%s] Unity %s (SF v%u) -> %u types, %u objects\n",
+           bundle_label, unity_ver, sf_version, type_count, obj_count);
+    if (obj_count > 1000000) goto cleanup;
+
+    UnityObj *objs = (UnityObj *)calloc(obj_count ? obj_count : 1, sizeof(UnityObj));
+
+    for (uint32_t i = 0; i < obj_count; i++) {
+        if (sf_version >= 14) r.pos = align4(r.pos);
+        objs[i].path_id    = (sf_version >= 14) ? (int64_t)r_u64(&r) : (int64_t)r_i32(&r);
+        objs[i].byte_start = r_u32(&r);
+        objs[i].byte_size  = r_u32(&r);
+        objs[i].type_id    = r_i32(&r);
+        objs[i].class_id   = objs[i].type_id;
+
+        if (sf_version < 16) {
+            objs[i].class_id = (int16_t)r_u16(&r);
+            if (sf_version >= 11) r.pos += 2;
+            if (sf_version >= 15) r.pos += 1;
+        } else if (objs[i].type_id >= 0 && (uint32_t)objs[i].type_id < type_count) {
+            objs[i].class_id = types[objs[i].type_id].class_id;
+        }
+    }
+
+    /* Pass 1: Resolve canonical AssetBundle paths (ClassID 142) */
+    for (uint32_t i = 0; i < obj_count; i++) {
+        if (objs[i].class_id == 142) {
+            size_t abs_off = (size_t)data_offset + (size_t)objs[i].byte_start;
+            if (abs_off + objs[i].byte_size <= sf_size) {
+                parse_asset_bundle_container(sf + abs_off, objs[i].byte_size, r.big_endian, objs, obj_count);
+            }
+        }
+    }
+
+    /* Find Texture2D TypeTree descriptor */
+    const UnityTypeDesc *tex2d_td = NULL;
+    for (uint32_t t = 0; t < type_count; t++) {
+        if (types[t].class_id == 28) { tex2d_td = &types[t]; break; }
+    }
+
+    /* Pass 2: Extract or list assets */
+    for (uint32_t i = 0; i < obj_count; i++) {
+        UnityObj *o = &objs[i];
+        if (o->class_id != 28 && o->class_id != 49) continue;
+
+        const uint8_t *obuf = object_bytes(sf, sf_size, data_offset, o);
+        if (!obuf) continue;
+
+        /* Peek m_Name first for filtering */
+        if (o->byte_size < 4) continue;
+        uint32_t nlen = r.big_endian ? rd_u32_be(obuf) : rd_u32_le(obuf);
+        if (nlen > 1024 || 4u + nlen > o->byte_size) continue;
+        char m_name[256] = {0};
+        memcpy(m_name, obuf + 4, nlen < 255 ? nlen : 255);
+
+        char field[64];
+        size_t directory_len = !ctx->list_only && o->class_id == 28
+            ? field_atlas_name(o->container_path, field) : 0;
+        const UnityObj *layout = directory_len
+            ? find_field_layout(objs, obj_count, o->container_path, directory_len, field) : NULL;
+        if (!asset_matches(ctx, o->container_path, m_name) &&
+            (!layout || !asset_matches(ctx, layout->container_path, "")))
+            continue;
+
+        if (ctx->list_only) {
+            printf("  [Class %d | ID %lld] name='%s' path='%s' (%u bytes)\n",
+                   o->class_id, (long long)o->path_id, m_name, o->container_path, o->byte_size);
+            continue;
+        }
+
+        if (o->class_id == 28) {
+            int field_ok = 0;
+            ParsedTexture2D tex;
+            if (parse_texture2d_obj(obuf, o->byte_size, r.big_endian, tex2d_td, &tex)) {
+                uint8_t *rgba = decode_unity_texture2d((uint32_t)tex.width, (uint32_t)tex.height,
+                                                       tex.texture_format, tex.image_data, tex.image_data_len);
+                if (rgba) {
+                    if (layout) {
+                        uint32_t size;
+                        const uint8_t *bgs = text_payload(object_bytes(sf, sf_size, data_offset, layout),
+                                                           layout->byte_size, r.big_endian, &size);
+                        if (bgs)
+                            field_ok = slice_field(ctx, field, bgs, size, rgba, tex.width, tex.height);
+                    }
+                    if (!directory_len || ctx->keep_atlas) {
+                        char stem[1024], png_path[1024];
+                        build_export_stem(ctx, o, "textures", tex.name, stem, sizeof(stem));
+                        snprintf(png_path, sizeof(png_path), "%s.png", stem);
+                        if (write_png_rgba8(png_path, (uint32_t)tex.width, (uint32_t)tex.height, rgba))
+                            ctx->stat_tex_ok++;
+                    }
+                    free(rgba);
+                }
+            }
+            if (directory_len && !field_ok) {
+                fprintf(stderr, "[%s] Could not slice %s (check layout, atlas scale and camera selection %d)\n",
+                        bundle_label, field, ctx->camera);
+                ctx->stat_fields_failed++;
+            }
+        } else if (o->class_id == 49) {
+            uint32_t slen;
+            const uint8_t *sbytes = text_payload(obuf, o->byte_size, r.big_endian, &slen);
+            if (!sbytes) continue;
+
+            char stem[1024];
+            build_export_stem(ctx, o, "raw_data", m_name, stem, sizeof(stem));
+
+            /* Case A: Square Enix AKB2 Audio -> clean .ogg + .loop.json */
+            if (slen >= 0x40 && memcmp(sbytes, "AKB2", 4) == 0) {
+                /* Route audio under mods/<mod_id>/audio/... */
+                char audio_stem[1024];
+                if (strstr(stem, "/sounds/") == NULL) {
+                    snprintf(audio_stem, sizeof(audio_stem), "%s/audio/%s", ctx->out_mod_dir, m_name);
+                } else {
+                    snprintf(audio_stem, sizeof(audio_stem), "%s", stem);
+                }
+                if (extract_akb2_ogg(sbytes, slen, audio_stem)) {
+                    ctx->stat_ogg_ok++;
+                }
+                continue;
+            }
+
+            /* Case B: Field Background .bgs layout or raw .bytes */
+            int is_bgs = has_suffix(o->container_path, ".bgs") ||
+                         has_suffix(o->container_path, ".bgs.bytes") || has_suffix(m_name, ".bgs");
+            if (is_bgs ? ctx->raw_field : ctx->dump_raw_bytes) {
+                char out_path[1024];
+                snprintf(out_path, sizeof(out_path), "%s.%s", stem, is_bgs ? "bgs" : "bytes");
+                if (write_binary_file(out_path, sbytes, slen)) {
+                    if (is_bgs) ctx->stat_bgs_ok++;
+                    else ctx->stat_bytes_ok++;
+                }
+            }
+        }
+    }
+
+    free(objs);
+cleanup:
+    for (uint32_t i = 0; i < type_count; i++) {
+        free(types[i].nodes);
+        free(types[i].str_buf);
+    }
+    free(types);
+}
+
+/* =========================================================================
+ * 7. UnityRaw v3 Bundle Container Reader (Exact Alignment Verified!)
+ * ========================================================================= */
+
+static int process_p0data_bundle(ImportContext *ctx, const wchar_t *wpath) {
+    HANDLE hf = CreateFileW(wpath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf == INVALID_HANDLE_VALUE) {
+        fwprintf(stderr, L"[!] Could not open: %ls\n", wpath);
+        return 0;
+    }
+    LARGE_INTEGER li;
+    GetFileSizeEx(hf, &li);
+    size_t fsize = (size_t)li.QuadPart;
+    HANDLE hmap = CreateFileMappingW(hf, NULL, PAGE_READONLY, 0, 0, NULL);
+    const uint8_t *buf = hmap ? (const uint8_t *)MapViewOfFile(hmap, FILE_MAP_READ, 0, 0, 0) : NULL;
+    if (!buf) {
+        if (hmap) CloseHandle(hmap);
+        CloseHandle(hf);
+        return 0;
+    }
+
+    char label[128] = {0};
+    const wchar_t *base_w = wcsrchr(wpath, L'\\');
+    const wchar_t *base_w2 = wcsrchr(wpath, L'/');
+    if (base_w2 && (!base_w || base_w2 > base_w)) base_w = base_w2;
+    WideCharToMultiByte(CP_UTF8, 0, base_w ? base_w + 1 : wpath, -1, label, sizeof(label), NULL, NULL);
+
+    Reader r = { buf, fsize, 0, 1 };
+    char sig[32] = {0}, player_ver[32] = {0}, engine_ver[32] = {0};
+    r_cstr(&r, sig, sizeof(sig));
+    uint32_t fmt_ver = r_u32(&r);
+    r_cstr(&r, player_ver, sizeof(player_ver));
+    r_cstr(&r, engine_ver, sizeof(engine_ver));
+
+    if (strcmp(sig, "UnityRaw") != 0 || fmt_ver > 3) {
+        printf("[%s] Skipping non-UnityRaw v3 file (sig='%s', ver=%u)\n", label, sig, fmt_ver);
+        UnmapViewOfFile(buf); CloseHandle(hmap); CloseHandle(hf);
+        return 0;
+    }
+
+    (void)r_u32(&r); /* file_size / min_streamed_bytes */
+    uint32_t header_size = r_u32(&r); /* Verified: 0x3C in p0data7 & p0data11 */
+
+    if (header_size >= fsize) {
+        UnmapViewOfFile(buf); CloseHandle(hmap); CloseHandle(hf);
+        return 0;
+    }
+
+    r.pos = header_size;
+    uint32_t node_count = r_u32(&r);
+    for (uint32_t i = 0; i < node_count; i++) {
+        char node_name[256] = {0};
+        r_cstr(&r, node_name, sizeof(node_name));
+        uint32_t node_offset = r_u32(&r); /* Verified: 0x34 relative to header_size (0x3C + 0x34 = 0x70) */
+        uint32_t node_size   = r_u32(&r);
+        size_t abs_off = (size_t)header_size + (size_t)node_offset;
+        if (abs_off + node_size <= fsize) {
+            process_serialized_file(ctx, buf + abs_off, node_size, label);
+        }
+    }
+
+    UnmapViewOfFile(buf);
+    CloseHandle(hmap);
+    CloseHandle(hf);
+    return 1;
+}
+
+/* Emit ff9-win32 compatible mod.json */
+static void write_mod_manifest(const ImportContext *ctx) {
+    if (ctx->list_only) return;
+    char manifest_path[1024], json[1024];
+    snprintf(manifest_path, sizeof(manifest_path), "%s/mod.json", ctx->out_mod_dir);
+    int len = snprintf(json, sizeof(json),
+        "{\n"
+        "  \"id\": \"%s\",\n"
+        "  \"name\": \"%s\",\n"
+        "  \"version\": \"1.0.0\",\n"
+        "  \"author\": \"Local Asset Importer\",\n"
+        "  \"description\": \"Imported locally from user-owned %s installation.\",\n"
+        "  \"enabled\": true,\n"
+        "  \"priority\": %d\n"
+        "}\n",
+        ctx->mod_id,
+        ctx->is_moguri ? "Moguri Mod HD Assets" : "Steam/GOG FF9 HD Assets",
+        ctx->is_moguri ? "Moguri Mod" : "Steam/GOG Final Fantasy IX",
+        ctx->is_moguri ? 20 : 10);
+    write_binary_file(manifest_path, json, (size_t)len);
+}
+
+/* =========================================================================
+ * 8. CLI Entry Point (Supports single p0data*.bin OR whole StreamingAssets dir)
+ * ========================================================================= */
+
+static void print_usage(void) {
+    printf("FF9 Win32 Native Asset Importer (Steam / GOG / Moguri Mod)\n\n"
+           "Usage:\n"
+           "  ff9_asset_importer.exe <p0data.bin OR StreamingAssets_dir> [options]\n\n"
+           "Options:\n"
+           "  --out <dir>       Output mod folder (default: mods\\steam_imported or mods\\moguri_imported)\n"
+           "  --moguri          Tag manifest as Moguri Mod (priority 20, TileSize=64 metadata)\n"
+           "  --filter <text>   Only extract/list assets matching substring (e.g. fbg_n02 or music)\n"
+           "  --list            List contents & container paths without writing files\n"
+           "  --camera <id>     Export only this camera (default: all)\n"
+           "  --raw             Also save raw field .bgs layouts\n"
+           "  --loose-layers    Save separate layer PNGs instead of packed camera atlases\n"
+           "  --keep-atlas      Also save the original field atlas as PNG\n"
+           "  --all-bytes       Also extract non-.bgs raw .bytes TextAssets (e.g. p0data7 scripts)\n");
+}
+
+int wmain(int argc, wchar_t **argv) {
+    if (argc < 2) { print_usage(); return 1; }
+
+    ImportContext ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.camera = -1;
+
+    const wchar_t *input_w = argv[1];
+    for (int i = 2; i < argc; i++) {
+        if (wcscmp(argv[i], L"--moguri") == 0) ctx.is_moguri = 1;
+        else if (wcscmp(argv[i], L"--list") == 0) ctx.list_only = 1;
+        else if (wcscmp(argv[i], L"--all-bytes") == 0) ctx.dump_raw_bytes = 1;
+        else if (wcscmp(argv[i], L"--raw") == 0) ctx.raw_field = 1;
+        else if (wcscmp(argv[i], L"--loose-layers") == 0) ctx.loose_layers = 1;
+        else if (wcscmp(argv[i], L"--keep-atlas") == 0) ctx.keep_atlas = 1;
+        else if (wcscmp(argv[i], L"--camera") == 0 && i + 1 < argc) {
+            const wchar_t *camera = argv[++i];
+            wchar_t *end;
+            unsigned long value = wcstoul(camera, &end, 10);
+            if (end == camera || *end || value > 255) {
+                fprintf(stderr, "Invalid camera ID (expected 0..255)\n");
+                return 1;
+            }
+            ctx.camera = (int)value;
+        }
+        else if (wcscmp(argv[i], L"--out") == 0 && i + 1 < argc) {
+            WideCharToMultiByte(CP_UTF8, 0, argv[++i], -1, ctx.out_mod_dir, sizeof(ctx.out_mod_dir), NULL, NULL);
+        } else if (wcscmp(argv[i], L"--filter") == 0 && i + 1 < argc) {
+            WideCharToMultiByte(CP_UTF8, 0, argv[++i], -1, ctx.filter_substr, sizeof(ctx.filter_substr), NULL, NULL);
+        }
+    }
+
+    snprintf(ctx.mod_id, sizeof(ctx.mod_id), "%s", ctx.is_moguri ? "moguri_imported" : "steam_imported");
+    if (ctx.out_mod_dir[0] == '\0') {
+        snprintf(ctx.out_mod_dir, sizeof(ctx.out_mod_dir), "mods/%s", ctx.mod_id);
+    }
+
+    DWORD attr = GetFileAttributesW(input_w);
+    if (attr == INVALID_FILE_ATTRIBUTES) {
+        fwprintf(stderr, L"[!] Path not found: %ls\n", input_w);
+        return 1;
+    }
+
+    if (attr & FILE_ATTRIBUTE_DIRECTORY) {
+        wchar_t pattern[1024];
+        swprintf(pattern, 1024, L"%ls\\p0data*.bin", input_w);
+        WIN32_FIND_DATAW fd;
+        HANDLE hfind = FindFirstFileW(pattern, &fd);
+        if (hfind == INVALID_HANDLE_VALUE) {
+            fwprintf(stderr, L"[!] No p0data*.bin files found in %ls\n", input_w);
+            return 1;
+        }
+        do {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+                wchar_t full[1024];
+                swprintf(full, 1024, L"%ls\\%ls", input_w, fd.cFileName);
+                process_p0data_bundle(&ctx, full);
+            }
+        } while (FindNextFileW(hfind, &fd));
+        FindClose(hfind);
+    } else {
+        process_p0data_bundle(&ctx, input_w);
+    }
+
+    write_mod_manifest(&ctx);
+
+    if (!ctx.list_only) {
+        printf("\nDone! Exported %u field camera backgrounds | %u PNG textures | %u AKB2->OGG tracks | "
+               "%u .bgs maps | %u raw .bytes\nOutput mod folder: %s\n",
+               ctx.stat_fields_ok, ctx.stat_tex_ok, ctx.stat_ogg_ok, ctx.stat_bgs_ok,
+               ctx.stat_bytes_ok, ctx.out_mod_dir);
+    }
+    return ctx.stat_fields_failed != 0;
+}
