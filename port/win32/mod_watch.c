@@ -1,4 +1,6 @@
 /* Poll the mod index on the decode worker and debounce before publishing it. */
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,12 +13,15 @@
 #include "mod_worker.h"
 #include "psx_runtime.h"
 
-enum { POLL_MS = 750 };
+enum { POLL_MS = 750, FALLBACK_POLL_MS = 3000 };
 
 typedef struct {
     ModJob base;
     ModRegistryScan *scan;
     uint32_t generation;
+    int force_scan;
+    int check_loose;
+    int unchanged;
 } WatchJob;
 
 typedef struct {
@@ -32,7 +37,35 @@ static ModRegistryScan *previous;
 static WatchJob *pending;
 static uint32_t generation;
 static uint32_t last_poll;
+static uint32_t last_fallback_poll;
 static int warned;
+static HANDLE change_handle = INVALID_HANDLE_VALUE;
+static int change_init_done;
+
+static void watch_ensure_change_handle(void) {
+    if (change_init_done)
+        return;
+    change_init_done = 1;
+    change_handle = FindFirstChangeNotificationA(
+        "./mods", TRUE,
+        FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME |
+        FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE);
+}
+
+static int watch_drain_change_handle(void) {
+    if (change_handle == INVALID_HANDLE_VALUE)
+        return 0;
+    int signaled = 0;
+    for (int i = 0; i < 16 && WaitForSingleObject(change_handle, 0) == WAIT_OBJECT_0; i++) {
+        signaled = 1;
+        if (!FindNextChangeNotification(change_handle)) {
+            FindCloseChangeNotification(change_handle);
+            change_handle = INVALID_HANDLE_VALUE;
+            break;
+        }
+    }
+    return signaled;
+}
 
 void mod_watch_report(const char *path, int ok) {
     if (ok) {
@@ -108,6 +141,10 @@ static void apply_change(const char *path, void *ctx) {
 
 static void watch_run(ModJob *base) {
     WatchJob *job = (WatchJob *)base;
+    if (!job->force_scan && !mod_registry_watch_dirty(job->check_loose)) {
+        job->unchanged = 1;
+        return;
+    }
     job->scan = mod_registry_scan_for_watch();
 }
 
@@ -121,7 +158,7 @@ static void watch_discard(ModJob *base) {
 
 static void watch_complete(ModJob *base) {
     WatchJob *job = (WatchJob *)base;
-    if (job->generation == generation) {
+    if (job->generation == generation && !job->unchanged) {
         if (!job->scan && !warned) {
             port_log("hot reload: could not scan mods; check mod.json and mods_order.json\n");
             warned = 1;
@@ -145,8 +182,18 @@ void mod_watch_tick(uint32_t now_ms, int watch_assets) {
     if (pending || now_ms - last_poll < POLL_MS)
         return;
     last_poll = now_ms;
-    if (!watch_assets && !mod_registry_order_changed())
+    const int order_changed = mod_registry_order_changed();
+    if (!watch_assets && !order_changed && !previous)
         return;
+    if (watch_assets)
+        watch_ensure_change_handle();
+    const int fs_signaled = watch_assets ? watch_drain_change_handle() : 0;
+    const int fallback_due = watch_assets && (change_handle == INVALID_HANDLE_VALUE ||
+                             now_ms - last_fallback_poll >= FALLBACK_POLL_MS);
+    if (!order_changed && !previous && !fs_signaled && !fallback_due)
+        return;
+    if (fallback_due)
+        last_fallback_poll = now_ms;
     WatchJob *job = calloc(1, sizeof(*job));
     if (!job)
         return;
@@ -154,6 +201,8 @@ void mod_watch_tick(uint32_t now_ms, int watch_assets) {
     job->base.complete = watch_complete;
     job->base.discard = watch_discard;
     job->generation = generation;
+    job->force_scan = order_changed || previous != NULL || fs_signaled;
+    job->check_loose = watch_assets && (change_handle == INVALID_HANDLE_VALUE || fallback_due);
     pending = job;
     mod_worker_submit(&job->base, 0);
 }
@@ -163,4 +212,6 @@ void mod_watch_reset(void) {
     mod_registry_discard_scan(previous);
     previous = NULL;
     warned = 0;
+    last_fallback_poll = 0;
+    watch_drain_change_handle();
 }

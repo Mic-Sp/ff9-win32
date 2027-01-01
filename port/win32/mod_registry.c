@@ -10,11 +10,16 @@
 
 #define MOD_ROOT "./mods"
 #define ORDER_PATH MOD_ROOT "/mods_order.json"
+#define MANIFEST_NAME ".ff9_manifest"
 
 typedef struct {
     ModRegistryInfo info;
     char folder[MOD_REGISTRY_PATH_SIZE];
     int order;
+    int has_manifest;
+    FILETIME modjson_mtime;
+    FILETIME manifest_mtime;
+    DWORD manifest_size_hi, manifest_size_lo;
 } ModFolder;
 
 typedef struct {
@@ -161,8 +166,9 @@ static int scan_manifest(Registry *r, const char *folder, const JVal *order, int
     int n = snprintf(path, sizeof(path), MOD_ROOT "/%s/mod.json", folder);
     if (n < 0 || (size_t)n >= sizeof(path))
         return 1;
-    DWORD attrs = GetFileAttributesA(path);
-    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY))
+    WIN32_FILE_ATTRIBUTE_DATA data;
+    if (!GetFileAttributesExA(path, GetFileExInfoStandard, &data) ||
+        (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
         return 1;
 
     JVal *root = read_json(path);
@@ -187,6 +193,7 @@ static int scan_manifest(Registry *r, const char *folder, const JVal *order, int
     mod.info.priority = read_priority(root, 0);
     strcpy(mod.folder, folder);
     mod.order = INT_MAX;
+    mod.modjson_mtime = data.ftLastWriteTime;
     apply_order(&mod, order);
     jval_free(root);
 
@@ -321,10 +328,109 @@ static int by_path(const void *a, const void *b) {
     return strcmp(left->path, right->path);
 }
 
+static int env_flag_enabled(const char *name) {
+    const char *v = getenv(name);
+    return v && strcmp(v, "1") == 0;
+}
+
+static int normalize_path(const char *input, char out[MOD_REGISTRY_PATH_SIZE]);
+
+static int index_from_manifest(Registry *r, int owner, const char *manifest_path,
+                               const WIN32_FILE_ATTRIBUTE_DATA *mdata) {
+    if (mdata->nFileSizeHigh != 0 || mdata->nFileSizeLow > 64u * 1024u * 1024u)
+        return 0;
+    FILE *f = fopen(manifest_path, "rb");
+    if (!f)
+        return 0;
+    size_t size = (size_t)mdata->nFileSizeLow;
+    char *buf = malloc(size + 1);
+    if (!buf) {
+        fclose(f);
+        return 0;
+    }
+    size_t got = size ? fread(buf, 1, size, f) : 0;
+    fclose(f);
+    if (got != size) {
+        free(buf);
+        return 0;
+    }
+    buf[size] = '\0';
+
+    size_t start_count = r->file_count;
+    int ok = 1;
+    char *p = buf;
+    if (size >= 3 && memcmp(p, "\xef\xbb\xbf", 3) == 0)
+        p += 3;
+    while (*p) {
+        char *eol = strchr(p, '\n');
+        if (eol)
+            *eol = '\0';
+        size_t len = strlen(p);
+        while (len > 0 && (p[len - 1] == '\r' || p[len - 1] == ' ' || p[len - 1] == '\t'))
+            p[--len] = '\0';
+        if (len > 0 && p[0] != '#') {
+            WIN32_FIND_DATAA item;
+            memset(&item, 0, sizeof(item));
+            const char *rel = p;
+            char *tab1 = strchr(p, '\t');
+            char *tab2 = tab1 ? strchr(tab1 + 1, '\t') : NULL;
+            if (tab1 && tab2) {
+                char *end1 = NULL, *end2 = NULL;
+                unsigned long long mtime64 = strtoull(p, &end1, 16);
+                unsigned long long size64 = strtoull(tab1 + 1, &end2, 16);
+                if (end1 != tab1 || end2 != tab2) {
+                    ok = 0;
+                    break;
+                }
+                item.ftLastWriteTime.dwHighDateTime = (DWORD)(mtime64 >> 32);
+                item.ftLastWriteTime.dwLowDateTime = (DWORD)(mtime64 & 0xFFFFFFFFu);
+                item.nFileSizeHigh = (DWORD)(size64 >> 32);
+                item.nFileSizeLow = (DWORD)(size64 & 0xFFFFFFFFu);
+                rel = tab2 + 1;
+            } else {
+                item.ftLastWriteTime = mdata->ftLastWriteTime;
+            }
+            char norm[MOD_REGISTRY_PATH_SIZE];
+            if (!normalize_path(rel, norm) || !index_file(r, owner, norm, &item)) {
+                ok = 0;
+                break;
+            }
+        }
+        if (!eol)
+            break;
+        p = eol + 1;
+    }
+    free(buf);
+    if (!ok) {
+        r->file_count = start_count;
+        return 0;
+    }
+    r->mods[owner].has_manifest = 1;
+    r->mods[owner].manifest_mtime = mdata->ftLastWriteTime;
+    r->mods[owner].manifest_size_hi = mdata->nFileSizeHigh;
+    r->mods[owner].manifest_size_lo = mdata->nFileSizeLow;
+    return 1;
+}
+
 static int index_overrides(Registry *r) {
+    const int force_scan = env_flag_enabled("FF9_MOD_FORCE_SCAN");
     for (int i = 0; i <= r->mod_count; i++) {
         if (i < r->mod_count && !r->mods[i].info.enabled)
             continue;
+        if (i < r->mod_count) {
+            r->mods[i].has_manifest = 0;
+            if (!force_scan) {
+                char mpath[MOD_REGISTRY_PATH_SIZE];
+                int n = snprintf(mpath, sizeof(mpath), MOD_ROOT "/%s/" MANIFEST_NAME, r->mods[i].folder);
+                WIN32_FILE_ATTRIBUTE_DATA mdata;
+                if (n > 0 && (size_t)n < sizeof(mpath) &&
+                    GetFileAttributesExA(mpath, GetFileExInfoStandard, &mdata) &&
+                    !(mdata.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+                    CompareFileTime(&mdata.ftLastWriteTime, &r->mods[i].modjson_mtime) >= 0 &&
+                    index_from_manifest(r, i, mpath, &mdata))
+                    continue;
+            }
+        }
         if (!index_directory(r, i, "models", "*.glb", INDEX_SHALLOW) ||
             !index_directory(r, i, "models", "*.json", INDEX_SHALLOW) ||
             !index_directory(r, i, "models", "*", INDEX_PNG_TREE) ||
@@ -435,15 +541,38 @@ static Registry publish_registry(Registry next) {
     return old;
 }
 
+static size_t next_winner(const Registry *r, size_t i);
+
 static void log_conflicts(const Registry *r) {
+    const int verbose = env_flag_enabled("FF9_MOD_VERBOSE");
+    size_t unique_assets = 0;
+    for (size_t i = 0; i < r->file_count; i = next_winner(r, i))
+        unique_assets++;
+    int enabled_mods = 0;
+    for (int i = 0; i < r->mod_count; i++)
+        if (r->mods[i].info.enabled)
+            enabled_mods++;
+    int layered = 0, ties = 0;
     for (int i = 0; i < r->conflict_count; i++) {
         Conflict conflict = r->conflicts[i];
         const OverrideFile *file = &r->files[conflict.first];
-        port_log("mod_registry: warning: %s provided by %d enabled mods, winner: %s\n",
-                 file->path, conflict.providers, r->mods[file->owner].info.id);
-        for (int j = 1; j < conflict.providers; j++)
-            port_log("mod_registry:   overridden mod: %s\n", r->mods[file[j].owner].info.id);
+        const int winner_prio = r->mods[file[0].owner].info.priority;
+        const int is_tie = conflict.providers > 1 &&
+                           r->mods[file[1].owner].info.priority == winner_prio;
+        if (is_tie)
+            ties++;
+        else
+            layered++;
+        if (is_tie || verbose) {
+            port_log("mod_registry: %s: %s provided by %d enabled mods, winner: %s\n",
+                     is_tie ? "warning (equal-priority tie)" : "override",
+                     file->path, conflict.providers, r->mods[file->owner].info.id);
+            for (int j = 1; j < conflict.providers; j++)
+                port_log("mod_registry:   overridden mod: %s\n", r->mods[file[j].owner].info.id);
+        }
     }
+    port_log("mod_registry: indexed %lu assets across %d enabled mods (%d layered overrides, %d equal-priority ties)\n",
+             (unsigned long)unique_assets, enabled_mods, layered, ties);
 }
 
 static int update_registry(int save, int idx, int direction) {
@@ -736,6 +865,120 @@ ModRegistryInfo mod_registry_get_conflict_provider(int idx, int provider) {
     return info;
 }
 
+
+/* Fast pre-check for the watch worker: checks mods_order.json and top-level
+ * mod.json / .ff9_manifest stamps without walking large manifest-backed trees. */
+int mod_registry_watch_dirty(int check_loose) {
+    typedef struct {
+        char folder[MOD_REGISTRY_PATH_SIZE];
+        int enabled;
+        int has_manifest;
+        FILETIME modjson_mtime;
+        FILETIME manifest_mtime;
+        DWORD manifest_size_hi, manifest_size_lo;
+    } WatchModSnap;
+
+    int mod_count = 0;
+    int order_exists = 0;
+    FILETIME order_mtime = {0};
+    WatchModSnap *snaps = NULL;
+
+    AcquireSRWLockShared(&registry_lock);
+    order_exists = registry.order_exists;
+    order_mtime = registry.order_mtime;
+    mod_count = registry.mod_count;
+    if (mod_count > 0) {
+        snaps = malloc((size_t)mod_count * sizeof(*snaps));
+        if (snaps) {
+            for (int i = 0; i < mod_count; i++) {
+                strcpy(snaps[i].folder, registry.mods[i].folder);
+                snaps[i].enabled = registry.mods[i].info.enabled;
+                snaps[i].has_manifest = registry.mods[i].has_manifest;
+                snaps[i].modjson_mtime = registry.mods[i].modjson_mtime;
+                snaps[i].manifest_mtime = registry.mods[i].manifest_mtime;
+                snaps[i].manifest_size_hi = registry.mods[i].manifest_size_hi;
+                snaps[i].manifest_size_lo = registry.mods[i].manifest_size_lo;
+            }
+        }
+    }
+    ReleaseSRWLockShared(&registry_lock);
+
+    if (mod_count > 0 && !snaps)
+        return 1;
+
+    Registry order_cur = {0};
+    if (!read_order_stamp(&order_cur, ORDER_PATH) ||
+        order_cur.order_exists != order_exists ||
+        CompareFileTime(&order_cur.order_mtime, &order_mtime) != 0) {
+        free(snaps);
+        return 1;
+    }
+
+    int dirty = 0;
+    int seen_mods = 0;
+    int has_enabled_loose = 0;
+    WIN32_FIND_DATAA item;
+    HANDLE dir = FindFirstFileA(MOD_ROOT "/*", &item);
+    if (dir == INVALID_HANDLE_VALUE) {
+        DWORD err = GetLastError();
+        dirty = !(err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) || mod_count != 0;
+    } else {
+        do {
+            if (!(item.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+                item.cFileName[0] == '_' || item.cFileName[0] == '.')
+                continue;
+            char path[MOD_REGISTRY_PATH_SIZE];
+            int n = snprintf(path, sizeof(path), MOD_ROOT "/%s/mod.json", item.cFileName);
+            WIN32_FILE_ATTRIBUTE_DATA data;
+            if (n < 0 || (size_t)n >= sizeof(path) ||
+                !GetFileAttributesExA(path, GetFileExInfoStandard, &data) ||
+                (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+                continue;
+            seen_mods++;
+            int match = -1;
+            for (int i = 0; i < mod_count; i++) {
+                if (_stricmp(snaps[i].folder, item.cFileName) == 0) {
+                    match = i;
+                    break;
+                }
+            }
+            if (match < 0 || CompareFileTime(&data.ftLastWriteTime, &snaps[match].modjson_mtime) != 0) {
+                dirty = 1;
+                break;
+            }
+            if (snaps[match].enabled) {
+                char mpath[MOD_REGISTRY_PATH_SIZE];
+                int mn = snprintf(mpath, sizeof(mpath), MOD_ROOT "/%s/" MANIFEST_NAME, item.cFileName);
+                WIN32_FILE_ATTRIBUTE_DATA mdata;
+                int has_m = mn > 0 && (size_t)mn < sizeof(mpath) &&
+                            GetFileAttributesExA(mpath, GetFileExInfoStandard, &mdata) &&
+                            !(mdata.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+                            CompareFileTime(&mdata.ftLastWriteTime, &data.ftLastWriteTime) >= 0;
+                if (snaps[match].has_manifest) {
+                    if (!has_m ||
+                        CompareFileTime(&mdata.ftLastWriteTime, &snaps[match].manifest_mtime) != 0 ||
+                        mdata.nFileSizeHigh != snaps[match].manifest_size_hi ||
+                        mdata.nFileSizeLow != snaps[match].manifest_size_lo) {
+                        dirty = 1;
+                        break;
+                    }
+                } else {
+                    if (has_m) {
+                        dirty = 1;
+                        break;
+                    }
+                    has_enabled_loose = 1;
+                }
+            }
+        } while (FindNextFileA(dir, &item));
+        FindClose(dir);
+        if (!dirty && seen_mods != mod_count)
+            dirty = 1;
+    }
+
+    free(snaps);
+    return dirty || (check_loose && has_enabled_loose);
+}
 
 /* Watch scans reuse the indexer's directory enumeration to collect stamps in
  * bulk. They never save preferences and never publish from the worker thread. */

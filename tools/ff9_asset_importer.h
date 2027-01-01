@@ -30,6 +30,7 @@ typedef struct {
     int import_worldmap;              /* World terrain, effects and actor textures */
     int import_ui;                    /* UI portraits, cursor and icons */
     int moguri_overlay_only;         /* With is_moguri, use only the dedicated Moguri source */
+    int no_steam_backfill;           /* 1 = skip auto-backfilling missing mods/steam_imported categories */
 } FF9ImportOptions;
 
 typedef struct {
@@ -73,6 +74,10 @@ int ff9_importer_detect_install(const char *selected_utf8_dir, FF9DetectedInstal
  * Returns 1 on success (0 failures and not cancelled), 0 otherwise. */
 int ff9_importer_run(const FF9ImportOptions *opts, FF9ImportProgressFn cb, void *user,
                      FF9ImportProgress *out_final);
+
+/* Scan an existing mod folder and regenerate its .ff9_manifest file.
+ * Returns 1 on success, 0 on error. */
+int ff9_importer_refresh_manifest(const char *mod_dir_utf8);
 
 #ifdef __cplusplus
 }

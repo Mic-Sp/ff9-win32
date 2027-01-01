@@ -52,6 +52,7 @@ ModRegistryInfo mod_registry_get_conflict_provider(int idx, int provider);
  * reports changed winning paths on the game thread, after the index is visible. */
 typedef struct ModRegistryScan ModRegistryScan;
 int mod_registry_order_changed(void);
+int mod_registry_watch_dirty(int check_loose);
 ModRegistryScan *mod_registry_scan_for_watch(void);
 void mod_registry_discard_scan(ModRegistryScan *scan);
 int mod_registry_scans_match(const ModRegistryScan *a, const ModRegistryScan *b);

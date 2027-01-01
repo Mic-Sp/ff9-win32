@@ -886,16 +886,16 @@ int run_importer_thread(void *user) {
     return 0;
 }
 
-void ensure_imported_mod_enabled(const std::string &cwd, const std::string &mod_id) {
+void ensure_imported_mod_enabled(const std::string &cwd, const std::string &mod_id,
+                                 bool also_enable_steam) {
     LauncherWorkingDirGuard guard(cwd);
     mod_registry_reload();
     const int count = mod_registry_get_count();
     for (int i = 0; i < count; ++i) {
         ModRegistryInfo info = mod_registry_get_info(i);
-        if (mod_id == info.id) {
-            if (!info.enabled) mod_registry_toggle(i);
-            break;
-        }
+        const bool want = (mod_id == info.id) ||
+                          (also_enable_steam && std::string("steam_imported") == info.id);
+        if (want && !info.enabled) mod_registry_toggle(i);
     }
 }
 
@@ -1077,7 +1077,12 @@ void asset_importer_panel(SDL_Window *window, const std::string &cwd, Settings &
             const int default_overlay = steam_pack != INVALID_FILE_ATTRIBUTES && (steam_pack & FILE_ATTRIBUTE_DIRECTORY);
             overlay_only = s.import_moguri_overlay < 0 ? default_overlay : s.import_moguri_overlay;
             const int previous_overlay = overlay_only;
-            checkbox("Overlay Mode (Skip Base Steam Fallbacks)", overlay_only);
+            checkbox("Overlay Mode (Layer Over Base Steam HD)", overlay_only);
+            if (overlay_only) {
+                ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+                ImGui::TextWrapped("Missing base Steam categories are backfilled automatically into mods/steam_imported.");
+                ImGui::PopStyleColor();
+            }
             if (overlay_only != previous_overlay) s.import_moguri_overlay = overlay_only;
         }
         checkbox("Enable Imported Mod Automatically", s.import_auto_enable);
@@ -1263,7 +1268,8 @@ void show_launcher(SDL_Window *window, const std::string &dir) {
                     message = "Asset import cancelled.";
                 } else if (import_snap.success) {
                     if (importer.auto_enable) {
-                        ensure_imported_mod_enabled(cwd, importer.mod_id);
+                        const bool enable_steam = importer.is_moguri && importer.moguri_overlay_only;
+                        ensure_imported_mod_enabled(cwd, importer.mod_id, enable_steam);
                         s.overrides = 1;
                     } else {
                         LauncherWorkingDirGuard guard(cwd);

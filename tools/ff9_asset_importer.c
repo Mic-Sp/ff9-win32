@@ -674,6 +674,7 @@ typedef struct {
     char filter_substr[128];
     int  is_moguri;
     int  moguri_overlay_only;
+    int  no_steam_backfill;
     int  list_only;
     int  dump_raw_bytes;
     int  raw_field;
@@ -2018,7 +2019,173 @@ static int process_unity_file(ImportContext *ctx, const wchar_t *wpath) {
     return 1;
 }
 
-/* Emit ff9-win32 compatible mod.json */
+static void wide_to_utf8_buf(const wchar_t *w, char *out, size_t cap);
+static void utf8_to_wide_buf(const char *s, wchar_t *out, size_t cap);
+
+typedef struct {
+    char path[260];
+    uint64_t mtime;
+    uint64_t size;
+} ManifestEntry;
+
+typedef struct {
+    ManifestEntry *items;
+    size_t count;
+    size_t cap;
+    int oom;
+} ManifestList;
+
+enum ManifestWalkMode {
+    MWALK_SHALLOW,
+    MWALK_RECURSIVE,
+    MWALK_AUDIO,
+    MWALK_PNG_TREE,
+    MWALK_UI
+};
+
+static int manifest_match_asset(enum ManifestWalkMode mode, const char *path) {
+    if (mode == MWALK_AUDIO) {
+        size_t n = strlen(path);
+        return (n >= 4 && !_stricmp(path + n - 4, ".ogg")) ||
+               (n >= 10 && !_stricmp(path + n - 10, ".loop.json"));
+    }
+    if (mode == MWALK_PNG_TREE || mode == MWALK_UI) {
+        const char *ext = strrchr(path, '.');
+        return ext && (!_stricmp(ext, ".png") || (mode == MWALK_UI && !_stricmp(ext, ".rect")));
+    }
+    return 1;
+}
+
+static void manifest_list_push(ManifestList *list, const char *rel, const WIN32_FIND_DATAW *fd) {
+    if (list->oom || strlen(rel) >= sizeof(list->items[0].path))
+        return;
+    if (list->count == list->cap) {
+        size_t next = list->cap ? list->cap * 2 : 256;
+        ManifestEntry *grown = (ManifestEntry *)realloc(list->items, next * sizeof(*grown));
+        if (!grown) {
+            list->oom = 1;
+            return;
+        }
+        list->items = grown;
+        list->cap = next;
+    }
+    ManifestEntry *e = &list->items[list->count++];
+    strcpy(e->path, rel);
+    e->mtime = ((uint64_t)fd->ftLastWriteTime.dwHighDateTime << 32) | fd->ftLastWriteTime.dwLowDateTime;
+    e->size  = ((uint64_t)fd->nFileSizeHigh << 32) | fd->nFileSizeLow;
+}
+
+static void manifest_walk_dir(ManifestList *list, const wchar_t *root_w, const char *rel,
+                              const wchar_t *pattern_w, enum ManifestWalkMode mode) {
+    if (list->oom) return;
+    wchar_t rel_w[512], spec_w[1024];
+    utf8_to_wide_buf(rel, rel_w, 512);
+    for (wchar_t *p = rel_w; *p; p++)
+        if (*p == L'/') *p = L'\\';
+    if (swprintf(spec_w, 1024, L"%ls\\%ls\\%ls", root_w, rel_w, pattern_w) < 0)
+        return;
+
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(spec_w, &fd);
+    if (h == INVALID_HANDLE_VALUE)
+        return;
+    do {
+        if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L".."))
+            continue;
+        char name_u8[260], child[260];
+        wide_to_utf8_buf(fd.cFileName, name_u8, sizeof(name_u8));
+        int n = snprintf(child, sizeof(child), "%s/%s", rel, name_u8);
+        if (n < 0 || (size_t)n >= sizeof(child))
+            continue;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (mode != MWALK_SHALLOW && !(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+                manifest_walk_dir(list, root_w, child, L"*", mode);
+        } else if (manifest_match_asset(mode, child)) {
+            manifest_list_push(list, child, &fd);
+        }
+    } while (!list->oom && FindNextFileW(h, &fd));
+    FindClose(h);
+}
+
+static int manifest_cmp(const void *a, const void *b) {
+    const ManifestEntry *l = (const ManifestEntry *)a;
+    const ManifestEntry *r = (const ManifestEntry *)b;
+    int c = _stricmp(l->path, r->path);
+    return c ? c : strcmp(l->path, r->path);
+}
+
+int ff9_importer_refresh_manifest(const char *mod_dir_utf8) {
+    if (!mod_dir_utf8 || !mod_dir_utf8[0])
+        return 0;
+    wchar_t root_w[1024];
+    utf8_to_wide_buf(mod_dir_utf8, root_w, 1024);
+    size_t rlen = wcslen(root_w);
+    while (rlen > 3 && (root_w[rlen - 1] == L'\\' || root_w[rlen - 1] == L'/'))
+        root_w[--rlen] = L'\0';
+    for (size_t i = 0; i < rlen; i++)
+        if (root_w[i] == L'/') root_w[i] = L'\\';
+
+    DWORD attr = GetFileAttributesW(root_w);
+    if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY))
+        return 0;
+
+    ManifestList list;
+    memset(&list, 0, sizeof(list));
+    manifest_walk_dir(&list, root_w, "models", L"*.glb", MWALK_SHALLOW);
+    manifest_walk_dir(&list, root_w, "models", L"*.json", MWALK_SHALLOW);
+    manifest_walk_dir(&list, root_w, "models", L"*", MWALK_PNG_TREE);
+    manifest_walk_dir(&list, root_w, "battlemap/battlemodel/6", L"*", MWALK_PNG_TREE);
+    manifest_walk_dir(&list, root_w, "battlebg", L"*", MWALK_PNG_TREE);
+    manifest_walk_dir(&list, root_w, "worldmap", L"*", MWALK_PNG_TREE);
+    manifest_walk_dir(&list, root_w, "ui", L"*", MWALK_UI);
+    manifest_walk_dir(&list, root_w, "textures", L"*.png", MWALK_SHALLOW);
+    manifest_walk_dir(&list, root_w, "backgrounds", L"*", MWALK_RECURSIVE);
+    manifest_walk_dir(&list, root_w, "audio", L"*", MWALK_AUDIO);
+    manifest_walk_dir(&list, root_w, "sounds", L"*", MWALK_AUDIO);
+    for (int disc = 1; disc <= 4; disc++) {
+        char rel[16];
+        snprintf(rel, sizeof(rel), "disc%d", disc);
+        manifest_walk_dir(&list, root_w, rel, L"patch.bin", MWALK_SHALLOW);
+    }
+
+    if (list.oom) {
+        free(list.items);
+        return 0;
+    }
+    if (list.count > 1)
+        qsort(list.items, list.count, sizeof(*list.items), manifest_cmp);
+
+    wchar_t tmp_w[1024], dst_w[1024];
+    if (swprintf(tmp_w, 1024, L"%ls\\.ff9_manifest.tmp", root_w) < 0 ||
+        swprintf(dst_w, 1024, L"%ls\\.ff9_manifest", root_w) < 0) {
+        free(list.items);
+        return 0;
+    }
+    FILE *f = _wfopen(tmp_w, L"wb");
+    if (!f) {
+        free(list.items);
+        return 0;
+    }
+    fputs("# ff9_manifest v1\n", f);
+    for (size_t i = 0; i < list.count; i++) {
+        if (i > 0 && _stricmp(list.items[i].path, list.items[i - 1].path) == 0)
+            continue;
+        const ManifestEntry *e = &list.items[i];
+        fprintf(f, "%08x%08x\t%08x%08x\t%s\n",
+                (unsigned)(e->mtime >> 32), (unsigned)(e->mtime & 0xFFFFFFFFu),
+                (unsigned)(e->size >> 32), (unsigned)(e->size & 0xFFFFFFFFu),
+                e->path);
+    }
+    int ok = !ferror(f);
+    if (fclose(f) != 0) ok = 0;
+    free(list.items);
+    if (ok && MoveFileExW(tmp_w, dst_w, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        return 1;
+    DeleteFileW(tmp_w);
+    return 0;
+}
+
+/* Emit ff9-win32 compatible mod.json and refresh .ff9_manifest */
 static void write_mod_manifest(const ImportContext *ctx) {
     if (ctx->list_only) return;
     char manifest_path[1024], json[1024];
@@ -2038,6 +2205,7 @@ static void write_mod_manifest(const ImportContext *ctx) {
         ctx->is_moguri ? "Moguri Mod" : "Steam/GOG Final Fantasy IX",
         ctx->is_moguri ? 20 : 10);
     write_binary_file(manifest_path, json, (size_t)len);
+    ff9_importer_refresh_manifest(ctx->out_mod_dir);
 }
 
 /* =========================================================================
@@ -2826,6 +2994,161 @@ static int scan_import_source(ImportContext *ctx, const wchar_t *input) {
     return 1;
 }
 
+static int dir_has_any_file_w(const wchar_t *wdir, int max_depth) {
+    if (max_depth < 0) return 0;
+    wchar_t spec[1024];
+    if (swprintf(spec, 1024, L"%ls\\*", wdir) < 0) return 0;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(spec, &fd);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    int found = 0;
+    do {
+        if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L".."))
+            continue;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (max_depth > 0 && !(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+                wchar_t sub[1024];
+                if (swprintf(sub, 1024, L"%ls\\%ls", wdir, fd.cFileName) >= 0 &&
+                    dir_has_any_file_w(sub, max_depth - 1)) {
+                    found = 1;
+                    break;
+                }
+            }
+        } else {
+            found = 1;
+            break;
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return found;
+}
+
+static int mod_subdir_nonempty(const char *mod_dir, const char *subdir) {
+    char path[1024];
+    wchar_t wpath[1024];
+    int n = snprintf(path, sizeof(path), "%s/%s", mod_dir, subdir);
+    if (n < 0 || (size_t)n >= sizeof(path)) return 0;
+    utf8_to_wide_buf(path, wpath, 1024);
+    trim_trailing_slashes_w(wpath);
+    return dir_has_any_file_w(wpath, 4);
+}
+
+static int resolve_steam_base_root(const wchar_t *input_w, wchar_t out_game_dir[1024]) {
+    wchar_t path[1024], probe[1024];
+    DWORD len = GetFullPathNameW(input_w, 1024, path, NULL);
+    if (len > 0 && len < 1024) {
+        trim_trailing_slashes_w(path);
+        DWORD attr = GetFileAttributesW(path);
+        if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+            wchar_t *sep = wcsrchr(path, L'\\');
+            if (sep) *sep = L'\0';
+        }
+        wchar_t *name = wcsrchr(path, L'\\');
+        if (name && !_wcsicmp(name + 1, L"StreamingAssets"))
+            *name = L'\0';
+        name = wcsrchr(path, L'\\');
+        if (name && is_moguri_folder(name + 1))
+            *name = L'\0';
+        swprintf(probe, 1024, L"%ls\\StreamingAssets", path);
+        if (dir_exists_w(probe) && count_p0data_in_dir_w(probe) > 0) {
+            wcscpy(out_game_dir, path);
+            return 1;
+        }
+    }
+    FF9DetectedInstall det;
+    if (ff9_importer_autodetect_steam(&det) && det.game_dir[0]) {
+        utf8_to_wide_buf(det.game_dir, out_game_dir, 1024);
+        trim_trailing_slashes_w(out_game_dir);
+        return 1;
+    }
+    return 0;
+}
+
+static int maybe_backfill_steam_base(ImportContext *ctx, const wchar_t *input_w) {
+    if (!ctx->is_moguri || !ctx->moguri_overlay_only || ctx->no_steam_backfill || ctx->list_only)
+        return 1;
+
+    char steam_dir[512];
+    snprintf(steam_dir, sizeof(steam_dir), "%s", ctx->out_mod_dir);
+    size_t slen = strlen(steam_dir);
+    while (slen > 1 && (steam_dir[slen - 1] == '/' || steam_dir[slen - 1] == '\\'))
+        steam_dir[--slen] = '\0';
+    char *sep_f = strrchr(steam_dir, '/');
+    char *sep_b = strrchr(steam_dir, '\\');
+    char *sep = sep_f > sep_b ? sep_f : sep_b;
+    if (sep) {
+        sep[1] = '\0';
+        snprintf(sep + 1, sizeof(steam_dir) - (size_t)(sep + 1 - steam_dir), "steam_imported");
+    } else {
+        snprintf(steam_dir, sizeof(steam_dir), "mods/steam_imported");
+    }
+    if (_stricmp(steam_dir, ctx->out_mod_dir) == 0)
+        return 1;
+
+    int need_bgs      = ctx->import_backgrounds && !mod_subdir_nonempty(steam_dir, "backgrounds");
+    int need_audio    = ctx->import_audio && !mod_subdir_nonempty(steam_dir, "sounds") &&
+                        !mod_subdir_nonempty(steam_dir, "audio");
+    int need_models   = ctx->import_models && !mod_subdir_nonempty(steam_dir, "models");
+    int need_battlebg = ctx->import_battlebg && !mod_subdir_nonempty(steam_dir, "battlebg");
+    int need_worldmap = ctx->import_worldmap && !mod_subdir_nonempty(steam_dir, "worldmap");
+    int need_ui       = ctx->import_ui && !mod_subdir_nonempty(steam_dir, "ui");
+    if (!need_bgs && !need_audio && !need_models && !need_battlebg && !need_worldmap && !need_ui)
+        return 1;
+
+    wchar_t steam_root_w[1024];
+    if (!resolve_steam_base_root(input_w, steam_root_w)) {
+        import_logf(ctx, 0, "Base Steam installation not found; skipping automatic steam_imported backfill.");
+        return 1;
+    }
+
+    char cats[128] = {0};
+    const struct { int flag; const char *label; } items[] = {
+        {need_bgs, "backgrounds"}, {need_audio, "audio"}, {need_models, "models"},
+        {need_battlebg, "battlebg"}, {need_worldmap, "worldmap"}, {need_ui, "ui"}
+    };
+    for (size_t i = 0; i < sizeof(items) / sizeof(*items); i++) {
+        if (!items[i].flag) continue;
+        if (cats[0]) strncat(cats, ", ", sizeof(cats) - strlen(cats) - 1);
+        strncat(cats, items[i].label, sizeof(cats) - strlen(cats) - 1);
+    }
+    import_logf(ctx, 0, "Backfilling missing base Steam HD assets (%s)...", cats);
+
+    ImportContext base;
+    memset(&base, 0, sizeof(base));
+    snprintf(base.out_mod_dir, sizeof(base.out_mod_dir), "%s", steam_dir);
+    snprintf(base.mod_id, sizeof(base.mod_id), "steam_imported");
+    snprintf(base.filter_substr, sizeof(base.filter_substr), "%s", ctx->filter_substr);
+    base.is_moguri          = 0;
+    base.moguri_overlay_only = 0;
+    base.no_steam_backfill  = 1;
+    base.import_backgrounds = need_bgs;
+    base.import_audio       = need_audio;
+    base.import_textures    = 0;
+    base.import_models      = need_models;
+    base.import_battlebg    = need_battlebg;
+    base.import_worldmap    = need_worldmap;
+    base.import_ui          = need_ui;
+    base.loose_layers       = ctx->loose_layers;
+    base.camera             = ctx->camera;
+    base.cancel_requested   = ctx->cancel_requested;
+    base.progress_cb        = ctx->progress_cb;
+    base.progress_user      = ctx->progress_user;
+    base.quiet_stdout       = ctx->quiet_stdout;
+
+    int ok = scan_import_source(&base, steam_root_w);
+    if (import_is_cancelled(&base)) {
+        ctx->cancelled = 1;
+        return 0;
+    }
+    if (ok) {
+        write_mod_manifest(&base);
+        import_logf(ctx, 0, "Backfilled base Steam HD assets (%s) -> %s", cats, base.out_mod_dir);
+    } else {
+        import_logf(ctx, 1, "Warning: base Steam HD backfill (%s) finished with errors.", cats);
+    }
+    return 1;
+}
+
 int ff9_importer_run(const FF9ImportOptions *opts, FF9ImportProgressFn cb, void *user,
                      FF9ImportProgress *out_final) {
     if (!opts || !opts->streaming_assets_dir || !opts->streaming_assets_dir[0])
@@ -2842,6 +3165,7 @@ int ff9_importer_run(const FF9ImportOptions *opts, FF9ImportProgressFn cb, void 
     ctx.import_worldmap    = opts->import_worldmap;
     ctx.import_ui          = opts->import_ui;
     ctx.moguri_overlay_only = ctx.is_moguri && opts->moguri_overlay_only;
+    ctx.no_steam_backfill  = opts->no_steam_backfill ? 1 : 0;
     select_texture_categories(&ctx);
     ctx.loose_layers       = opts->loose_layers ? 1 : 0;
     ctx.camera             = (opts->camera >= 0) ? opts->camera : -1;
@@ -2863,6 +3187,13 @@ int ff9_importer_run(const FF9ImportOptions *opts, FF9ImportProgressFn cb, void 
     wchar_t input_w[512];
     utf8_to_wide_buf(opts->streaming_assets_dir, input_w, 512);
     trim_trailing_slashes_w(input_w);
+
+    if (!maybe_backfill_steam_base(&ctx, input_w)) {
+        if (import_is_cancelled(&ctx))
+            import_logf(&ctx, 1, "Import cancelled by user.");
+        if (out_final) import_fill_progress(&ctx, out_final);
+        return 0;
+    }
 
     if (!scan_import_source(&ctx, input_w)) {
         if (out_final) import_fill_progress(&ctx, out_final);
@@ -2893,7 +3224,9 @@ static void print_usage(void) {
            "Options:\n"
            "  --out <dir>       Output mod folder (default: mods\\steam_imported or mods\\moguri_imported)\n"
            "  --moguri          Tag manifest as Moguri Mod (priority 20, TileSize=64 metadata)\n"
-           "  --moguri-only     Select Moguri and skip base Steam/GOG archive fallbacks\n"
+           "  --moguri-only     Select Moguri overlay mode (auto-backfills missing steam_imported categories)\n"
+           "  --no-steam-backfill  Disable automatic steam_imported backfill in --moguri-only mode\n"
+           "  --refresh-manifest <dir>  Regenerate .ff9_manifest for an existing mod folder and exit\n"
            "  --textures        Enable all texture categories (default without category flags)\n"
            "  --models          Include model and weapon textures\n"
            "  --battlebg        Include battle arena textures\n"
@@ -2913,6 +3246,16 @@ static void print_usage(void) {
 int wmain(int argc, wchar_t **argv) {
     if (argc < 2) { print_usage(); return 1; }
     if (!wcscmp(argv[1], L"--help")) { print_usage(); return 0; }
+    if (!wcscmp(argv[1], L"--refresh-manifest") && argc >= 3) {
+        char dir_u8[512];
+        wide_to_utf8_buf(argv[2], dir_u8, sizeof(dir_u8));
+        if (!ff9_importer_refresh_manifest(dir_u8)) {
+            fprintf(stderr, "Failed to refresh .ff9_manifest in %s\n", dir_u8);
+            return 1;
+        }
+        printf("Refreshed %s/.ff9_manifest\n", dir_u8);
+        return 0;
+    }
 
     ImportContext ctx;
     memset(&ctx, 0, sizeof(ctx));
@@ -2925,6 +3268,7 @@ int wmain(int argc, wchar_t **argv) {
     for (int i = 2; i < argc; i++) {
         if (wcscmp(argv[i], L"--moguri") == 0) ctx.is_moguri = 1;
         else if (!wcscmp(argv[i], L"--moguri-only")) ctx.is_moguri = ctx.moguri_overlay_only = 1;
+        else if (!wcscmp(argv[i], L"--no-steam-backfill")) ctx.no_steam_backfill = 1;
         else if (!wcscmp(argv[i], L"--textures")) ctx.import_textures = 1;
         else if (!wcscmp(argv[i], L"--models")) ctx.import_models = 1;
         else if (!wcscmp(argv[i], L"--battlebg")) ctx.import_battlebg = 1;
@@ -2963,6 +3307,7 @@ int wmain(int argc, wchar_t **argv) {
         snprintf(ctx.out_mod_dir, sizeof(ctx.out_mod_dir), "mods/%s", ctx.mod_id);
     }
 
+    if (!maybe_backfill_steam_base(&ctx, input_w)) return 1;
     if (!scan_import_source(&ctx, input_w)) return 1;
 
     write_mod_manifest(&ctx);
