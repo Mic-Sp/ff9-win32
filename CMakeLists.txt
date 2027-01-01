@@ -5,7 +5,8 @@ if(NOT WIN32)
     message(FATAL_ERROR "ff9_asset_importer requires a Windows target toolchain.")
 endif()
 
-add_executable(ff9_asset_importer tools/ff9_asset_importer.c)
+add_executable(ff9_asset_importer tools/ff9_asset_importer.c tools/third_party/LzmaDec.c)
+target_include_directories(ff9_asset_importer SYSTEM PRIVATE tools/third_party)
 target_compile_features(ff9_asset_importer PRIVATE c_std_11)
 
 if(MSVC)

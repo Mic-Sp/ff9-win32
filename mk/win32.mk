@@ -79,7 +79,7 @@ WIMGUI := third_party/imgui
 WLAUNCH := $(WIN)/launcher
 WIMGUI_SRC := imgui imgui_draw imgui_tables imgui_widgets backends/imgui_impl_sdl2
 WIMGUI_OBJ := $(addprefix $(WLAUNCH)/imgui/,$(addsuffix .o,$(WIMGUI_SRC)))
-WLAUNCH_OBJ := $(WLAUNCH)/main.o $(WLAUNCH)/ff9_asset_importer.o $(WIMGUI_OBJ) $(WLAUNCH)/imgui/backends/imgui_impl_opengl2.o
+WLAUNCH_OBJ := $(WLAUNCH)/main.o $(WLAUNCH)/ff9_asset_importer.o $(WLAUNCH)/LzmaDec.o $(WIMGUI_OBJ) $(WLAUNCH)/imgui/backends/imgui_impl_opengl2.o
 WQUICKMENU_OBJ := $(WIN)/port/win32/gl_quickmenu.o $(WIMGUI_OBJ) $(WLAUNCH)/imgui/backends/imgui_impl_opengl3.o
 WIMGUI_FLAGS := -O2 -std=c++17 -Wall -Wextra -I$(WIMGUI) -I$(SDL_DIR)/include/SDL2
 
@@ -96,9 +96,13 @@ $(WLAUNCH)/main.o: port/win32/launcher/main.cpp mk/win32.mk
 	@mkdir -p $(dir $@)
 	@$(WCXX) $(WIMGUI_FLAGS) -MMD -MP -c $< -o $@
 
-$(WLAUNCH)/ff9_asset_importer.o: tools/ff9_asset_importer.c mk/win32.mk
+$(WLAUNCH)/ff9_asset_importer.o: tools/ff9_asset_importer.c tools/third_party/stb_truetype.h tools/third_party/LzmaDec.h tools/third_party/7zTypes.h mk/win32.mk
 	@mkdir -p $(dir $@)
-	@$(WCC) -O2 -std=gnu11 -Wall -Wextra -DFF9_IMPORTER_LIBRARY -Itools -MMD -MP -c $< -o $@
+	@$(WCC) -O2 -std=gnu11 -Wall -Wextra -DFF9_IMPORTER_LIBRARY -Itools -isystem tools/third_party -MMD -MP -c $< -o $@
+
+$(WLAUNCH)/LzmaDec.o: tools/third_party/LzmaDec.c mk/win32.mk
+	@mkdir -p $(dir $@)
+	@$(WCC) -O2 -std=gnu11 -Wall -Wextra -MMD -MP -c $< -o $@
 
 $(WLAUNCH)/imgui/%.o: $(WIMGUI)/%.cpp mk/win32.mk
 	@mkdir -p $(dir $@)

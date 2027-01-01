@@ -6,10 +6,7 @@
  * Square Enix AKB2 audio containers to clean .ogg + loop metadata, extracts TextAssets (.bgs / .bytes),
  * and slices field background atlases into ff9-win32's mods/<mod_id>/backgrounds/<field_id>/bg.json format.
  *
- * Build (MSVC Developer Prompt):
- *   cl /O2 /W4 /Fe:ff9_asset_importer.exe tools\ff9_asset_importer.c
- * Build (Clang / MinGW):
- *   clang -O2 -Wall -municode -o ff9_asset_importer.exe tools/ff9_asset_importer.c
+ * Build with CMake for the standalone importer or make win32 for the launcher.
  */
 
 #define _CRT_SECURE_NO_WARNINGS
@@ -26,6 +23,10 @@
 #include "ff9_field_map_table.h"
 #define FF9_UI_ASSET_NAMES
 #include "../include/ff9_ui_assets.h"
+#include <LzmaDec.h>
+#define STB_TRUETYPE_IMPLEMENTATION
+#define STBTT_STATIC
+#include <stb_truetype.h>
 
 /* =========================================================================
  * 1. Endian-Safe Binary Readers & Path Helpers
@@ -1506,6 +1507,218 @@ static const uint8_t *object_bytes(const uint8_t *sf, size_t size, uint32_t data
         return NULL;
     size_t offset = data_offset + (size_t)obj->byte_start;
     return obj->byte_size <= size - offset ? sf + offset : NULL;
+}
+
+/* Steam resources.assets has stripped, little-endian SerializedFile v15 metadata. */
+static const uint8_t *find_font_text_asset(const uint8_t *sf, size_t size, size_t *payload_size) {
+    static const char name[] = "p_fa.mpc";
+    if (size < 20 || rd_u32_be(sf + 8) != 15 || sf[16] != 0)
+        return NULL;
+    uint32_t metadata_size = rd_u32_be(sf);
+    uint32_t data_offset = rd_u32_be(sf + 12);
+    if (metadata_size > size - 20 || data_offset > size || data_offset < 20 + metadata_size)
+        return NULL;
+
+    Reader r = { sf + 20, metadata_size, 0, 0 };
+    if (!r_cstr(&r, NULL, 0) || r.size - r.pos < 9)
+        return NULL;
+    (void)r_u32(&r); /* target platform */
+    if (r_u8(&r) != 0)
+        return NULL;
+    uint32_t type_count = r_u32(&r);
+    for (uint32_t i = 0; i < type_count; ++i) {
+        if (r.size - r.pos < 4)
+            return NULL;
+        size_t hash_size = r_i32(&r) < 0 ? 32 : 16;
+        if (hash_size > r.size - r.pos)
+            return NULL;
+        r.pos += hash_size;
+    }
+    if (r.size - r.pos < 4)
+        return NULL;
+    uint32_t obj_count = r_u32(&r);
+    for (uint32_t i = 0; i < obj_count; ++i) {
+        r.pos = align4(r.pos); /* metadata starts at aligned offset 20 */
+        if (r.pos > r.size || r.size - r.pos < 25)
+            return NULL;
+        UnityObj obj = {0};
+        obj.path_id = (int64_t)r_u64(&r);
+        obj.byte_start = r_u32(&r);
+        obj.byte_size = r_u32(&r);
+        obj.type_id = r_i32(&r);
+        obj.class_id = r_u16(&r);
+        r.pos += 3; /* script type index and stripped flag */
+        if (obj.path_id != 3340 || obj.class_id != 49)
+            continue;
+        const uint8_t *bytes = object_bytes(sf, size, data_offset, &obj);
+        size_t length_offset = align4(4 + sizeof(name) - 1);
+        if (!bytes || obj.byte_size < length_offset + 4 ||
+            rd_u32_le(bytes) != sizeof(name) - 1 || memcmp(bytes + 4, name, sizeof(name) - 1))
+            return NULL;
+        uint32_t length = rd_u32_le(bytes + length_offset);
+        if (length > obj.byte_size - length_offset - 4)
+            return NULL;
+        *payload_size = length;
+        return bytes + length_offset + 4;
+    }
+    return NULL;
+}
+
+static void *font_lzma_alloc(ISzAllocPtr allocator, size_t size) {
+    (void)allocator;
+    return malloc(size);
+}
+
+static void font_lzma_free(ISzAllocPtr allocator, void *address) {
+    (void)allocator;
+    free(address);
+}
+
+static uint8_t *decode_font_bundle(const uint8_t *payload, size_t size, size_t *bundle_size) {
+    enum { tail_size = 1024, lzma_header_size = LZMA_PROPS_SIZE + 8 };
+    static const ISzAlloc allocator = { font_lzma_alloc, font_lzma_free };
+    if (size < 2 * tail_size)
+        return NULL;
+    size -= tail_size;
+    uint8_t *web = (uint8_t *)malloc(size);
+    if (!web)
+        return NULL;
+
+    /* ByteEncryption stores the real first block in the extra tail block. */
+    memcpy(web, payload + size, tail_size);
+    memcpy(web + tail_size, payload + tail_size, size - tail_size);
+
+    uint8_t *bundle = NULL;
+    Reader r = { web, size, sizeof("UnityWeb"), 1 };
+    if (memcmp(web, "UnityWeb", sizeof("UnityWeb")) || r_u32(&r) != 3 ||
+        !r_cstr(&r, NULL, 0) || !r_cstr(&r, NULL, 0) || r.size - r.pos < 8)
+        goto cleanup;
+    (void)r_u32(&r); /* minimum streamed bytes */
+    uint32_t header_size = r_u32(&r);
+    if (header_size < r.pos || header_size > size || size - header_size <= lzma_header_size)
+        goto cleanup;
+
+    const uint8_t *lzma = web + header_size;
+    uint64_t unpacked_size = rd_u64_le(lzma + LZMA_PROPS_SIZE);
+    if (unpacked_size == UINT64_MAX) {
+        /* UnityWeb also stores the output size in the first level's size pair. */
+        if (header_size - r.pos < 16)
+            goto cleanup;
+        (void)r_u32(&r); /* levels needed before streaming */
+        if (r_u32(&r) == 0)
+            goto cleanup;
+        (void)r_u32(&r); /* compressed level size */
+        unpacked_size = r_u32(&r);
+    }
+    if (unpacked_size == 0 || unpacked_size > SIZE_MAX)
+        goto cleanup;
+    SizeT dest_size = (SizeT)unpacked_size;
+    SizeT src_size = size - header_size - lzma_header_size;
+    bundle = (uint8_t *)malloc(dest_size);
+    if (bundle) {
+        ELzmaStatus status;
+        if (LzmaDecode(bundle, &dest_size, lzma + lzma_header_size, &src_size,
+                       lzma, LZMA_PROPS_SIZE, LZMA_FINISH_END, &status, &allocator) != SZ_OK ||
+            dest_size != unpacked_size ||
+            (status != LZMA_STATUS_FINISHED_WITH_MARK && status != LZMA_STATUS_MAYBE_FINISHED_WITHOUT_MARK)) {
+            free(bundle);
+            bundle = NULL;
+        } else {
+            *bundle_size = dest_size;
+        }
+    }
+cleanup:
+    free(web);
+    return bundle;
+}
+
+static int font_has_sfnt_directory(const uint8_t *font, size_t size) {
+    uint32_t signature = rd_u32_be(font);
+    if (signature != 0x00010000 && memcmp(font, "OTTO", 4) && memcmp(font, "true", 4))
+        return 0;
+    uint16_t table_count = (uint16_t)((font[4] << 8) | font[5]);
+    if (table_count == 0 || table_count > (size - 12) / 16)
+        return 0;
+    const uint8_t *table = font + 12;
+    for (uint16_t i = 0; i < table_count; ++i, table += 16) {
+        uint32_t offset = rd_u32_be(table + 8);
+        uint32_t length = rd_u32_be(table + 12);
+        if (offset > size || length > size - offset)
+            return 0;
+    }
+    return 1;
+}
+
+static const uint8_t *find_bundle_font(const uint8_t *bundle, size_t size, size_t *font_size) {
+    static const char name[] = "TBUDGoStd-Bold";
+    Reader r = { bundle, size, 0, 1 };
+    char cab_name[64];
+    if (r_u32(&r) == 0 || !r_cstr(&r, cab_name, sizeof(cab_name)) ||
+        strncmp(cab_name, "CAB-", 4) || r.size - r.pos < 8)
+        return NULL;
+    uint32_t offset = r_u32(&r);
+    uint32_t length = r_u32(&r);
+    if (offset < r.pos || offset > size || length > size - offset || length < sizeof(name))
+        return NULL;
+
+    const uint8_t *cab = bundle + offset;
+    for (size_t pos = 0; pos <= length - (sizeof(name) - 1); ++pos) {
+        if (cab[pos] != name[0] || memcmp(cab + pos, name, sizeof(name) - 1))
+            continue;
+        /* m_FontData follows the name and other Unity Font fields. */
+        size_t start = align4(pos);
+        for (size_t field = start; field <= length - 8 && field - start < 65536; field += 4) {
+            uint32_t font_length = rd_u32_le(cab + field);
+            if (font_length > 100000 && font_length <= length - field - 4 &&
+                font_has_sfnt_directory(cab + field + 4, font_length)) {
+                *font_size = font_length;
+                return cab + field + 4;
+            }
+        }
+        break;
+    }
+    return NULL;
+}
+
+uint8_t *ff9_importer_extract_hd_font(const wchar_t *resources_path, size_t *font_size) {
+    *font_size = 0;
+    HANDLE hf = CreateFileW(resources_path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                            FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf == INVALID_HANDLE_VALUE)
+        return NULL;
+
+    uint8_t *bundle = NULL;
+    size_t bundle_size = 0;
+    LARGE_INTEGER li;
+    if (GetFileSizeEx(hf, &li) && li.QuadPart >= 20 && (uint64_t)li.QuadPart <= SIZE_MAX) {
+        HANDLE mapping = CreateFileMappingW(hf, NULL, PAGE_READONLY, 0, 0, NULL);
+        if (mapping) {
+            const uint8_t *sf = (const uint8_t *)MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+            if (sf) {
+                size_t payload_size;
+                const uint8_t *payload = find_font_text_asset(sf, (size_t)li.QuadPart, &payload_size);
+                if (payload)
+                    bundle = decode_font_bundle(payload, payload_size, &bundle_size);
+                UnmapViewOfFile(sf);
+            }
+            CloseHandle(mapping);
+        }
+    }
+    CloseHandle(hf);
+    if (!bundle)
+        return NULL;
+
+    size_t size = 0;
+    const uint8_t *font = find_bundle_font(bundle, bundle_size, &size);
+    stbtt_fontinfo info;
+    if (!font || !stbtt_InitFont(&info, font, 0)) {
+        free(bundle);
+        return NULL;
+    }
+    memmove(bundle, font, size);
+    uint8_t *trimmed = (uint8_t *)realloc(bundle, size);
+    *font_size = size;
+    return trimmed ? trimmed : bundle;
 }
 
 static int read_ui_string(Reader *r, char *out, size_t capacity) {
@@ -3449,6 +3662,7 @@ static void print_usage(void) {
            "  --moguri-only     Select Moguri overlay mode (auto-backfills missing steam_imported categories)\n"
            "  --no-steam-backfill  Disable automatic steam_imported backfill in --moguri-only mode\n"
            "  --refresh-manifest <dir>  Regenerate .ff9_manifest for an existing mod folder and exit\n"
+           "  --check-hd-font <resources.assets>  Extract and initialize the Steam HD font in memory\n"
            "  --textures        Enable all texture categories (default without category flags)\n"
            "  --models          Include model and weapon textures\n"
            "  --battlebg        Include battle arena textures\n"
@@ -3468,6 +3682,19 @@ static void print_usage(void) {
 int wmain(int argc, wchar_t **argv) {
     if (argc < 2) { print_usage(); return 1; }
     if (!wcscmp(argv[1], L"--help")) { print_usage(); return 0; }
+    if (!wcscmp(argv[1], L"--check-hd-font")) {
+        if (argc != 3) { print_usage(); return 1; }
+        size_t size;
+        uint8_t *font = ff9_importer_extract_hd_font(argv[2], &size);
+        if (!font) {
+            fwprintf(stderr, L"Failed to extract or initialize TBUDGoStd-Bold from %ls\n", argv[2]);
+            return 1;
+        }
+        printf("stbtt_InitFont succeeded for TBUDGoStd-Bold (%s, %zu bytes)\n",
+               memcmp(font, "OTTO", 4) == 0 ? "OpenType/CFF" : "TrueType outlines", size);
+        free(font);
+        return 0;
+    }
     if (!wcscmp(argv[1], L"--refresh-manifest") && argc >= 3) {
         char dir_u8[512];
         wide_to_utf8_buf(argv[2], dir_u8, sizeof(dir_u8));

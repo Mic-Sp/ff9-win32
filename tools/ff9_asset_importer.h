@@ -7,6 +7,7 @@
 #ifndef FF9_ASSET_IMPORTER_H
 #define FF9_ASSET_IMPORTER_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -78,6 +79,10 @@ int ff9_importer_run(const FF9ImportOptions *opts, FF9ImportProgressFn cb, void 
 /* Scan an existing mod folder and regenerate its .ff9_manifest file.
  * Returns 1 on success, 0 on error. */
 int ff9_importer_refresh_manifest(const char *mod_dir_utf8);
+
+/* Extract and initialize-check TBUDGoStd-Bold from the local Steam resources.assets.
+ * Returns a buffer owned by the caller (free with free()), or NULL on failure. */
+uint8_t *ff9_importer_extract_hd_font(const wchar_t *resources_path, size_t *font_size);
 
 #ifdef __cplusplus
 }
