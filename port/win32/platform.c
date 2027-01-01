@@ -81,6 +81,7 @@ static int cli_world_has_pos, cli_world_x, cli_world_y;
 static int cli_no_movie, cli_scale, cli_authentic, cli_no_overrides, cli_no_models;
 static int cli_show_fps;
 static int config_interp = -1, config_lights = -1, config_shader = -1;
+static int config_hd_ui_enabled = 1;
 static void toggle_ps1_authentic_preset(void);
 static unsigned blocked;
 
@@ -394,6 +395,7 @@ void plat_video_init(void) {
         gl_backend_set_overrides_enabled(0);
     if (gl_backend_ready && cli_no_models)
         gl_model_set_enabled(0);
+    gl_backend_set_hd_ui_enabled(config_hd_ui_enabled);
     if (gl_backend_ready && gl_backend_cli)
         set_gl_backend(1);
     if (gl_backend_ready && cli_authentic)
@@ -728,6 +730,7 @@ typedef struct {
     int overrides;
     int models;
     int high_dpi_ui;
+    int hd_ui_enabled;
 } Ps1AuthenticPreset;
 
 static Ps1AuthenticPreset ps1_authentic;
@@ -830,6 +833,7 @@ static void toggle_ps1_authentic_preset(void) {
         ps1_authentic.overrides = gl_backend_overrides_enabled();
         ps1_authentic.models = gl_model_enabled();
         ps1_authentic.high_dpi_ui = gl_present_high_dpi_ui();
+        ps1_authentic.hd_ui_enabled = gl_backend_hd_ui_enabled();
         ps1_authentic.active = 1;
 
         gl_backend_set_scale(1);
@@ -842,6 +846,7 @@ static void toggle_ps1_authentic_preset(void) {
         gl_backend_set_overrides_enabled(0);
         gl_model_set_enabled(0);
         gl_present_set_high_dpi_ui(0);
+        gl_backend_set_hd_ui_enabled(0);
         port_log("preset: PS1 Authentic ON (1x, 4:3, nearest, shader=0, interp=OFF, lights=OFF, overrides=OFF, models=OFF)%s\n",
                  gl_backend_on ? "" : " [inactive in softgpu]");
     } else {
@@ -855,6 +860,7 @@ static void toggle_ps1_authentic_preset(void) {
         gl_backend_set_overrides_enabled(ps1_authentic.overrides);
         gl_model_set_enabled(ps1_authentic.models);
         gl_present_set_high_dpi_ui(ps1_authentic.high_dpi_ui);
+        gl_backend_set_hd_ui_enabled(ps1_authentic.hd_ui_enabled);
         ps1_authentic.active = 0;
         port_log("preset: Enhanced (restored: %dx, %s, shader=%d, interp=%s, lights=%s, overrides=%s, models=%s)%s\n",
                  ps1_authentic.scale,
@@ -1532,6 +1538,7 @@ static void load_launcher_config(void) {
     if (cli_scale == 3) cli_scale = 2;
     widescreen_cli = launcher_number("widescreen", -1, 0, 1);
     cli_authentic = launcher_number("authentic", 0, 0, 1);
+    config_hd_ui_enabled = launcher_number("hd_ui_enabled", 1, 0, 1);
     config_interp = launcher_number("interpolation", -1, 0, 1);
     config_lights = launcher_number("lights", -1, 0, 1);
     gl_backend_cli = launcher_number("opengl", 0, 0, 1);

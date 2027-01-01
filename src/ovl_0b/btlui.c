@@ -1,4 +1,7 @@
 #include "ovl_0b.h"
+#if defined(_WIN32) && defined(PORT_SINGLE_SCREEN)
+#include "ui_sprite.h"
+#endif
 
 void btlui_vsync(void) {
     GameData *gd;
@@ -2577,6 +2580,9 @@ void btlui_drawTargetCursors(void) {
         sprt->uvclut = *clut;
         sprt->wh = 0xE0018;
         addPrim(&g_ot[17], sprt);
+#if defined(_WIN32) && defined(PORT_SINGLE_SCREEN)
+        port_ui_tag_sprite(sprt, FF9_UI_ICON, FF9_UI_HAND, 0, 0);
+#endif
         g_primPtr = (u8 *)(sprt + 1);
     }
     setlen(g_primPtr, PRIM_LEN(DR_TPAGE));
@@ -2916,6 +2922,9 @@ void btlui_drawListCursors(Window *win) {
                 sprt->uvclut = sprite->uvclut;
                 sprt->wh = sprite->w | (sprite->h << 16);
                 addPrim(&g_ot[win->otz - 1], sprt);
+#if defined(_WIN32) && defined(PORT_SINGLE_SCREEN)
+                port_ui_tag_sprite(sprt, FF9_UI_ICON, FF9_UI_HAND, k * 6, 12);
+#endif
                 g_primPtr = (u8 *)(sprt + 1);
             }
             partyIndex++;

@@ -21,6 +21,7 @@ typedef struct {
 
 typedef struct {
     int started;
+    int ui_changed;
     int model_id;
     int field_id;
     unsigned char cameras[256];
@@ -98,6 +99,10 @@ static void apply_change(const char *path, void *ctx) {
         }
     } else if (_strnicmp(path, "textures/", 9) == 0) {
         gl_backend_reload_texture(path);
+    } else if (!_strnicmp(path, "ui/", 3) && !batch->ui_changed) {
+        gl_backend_reload_ui_sprites();
+        mod_watch_report("UI sprites", 1);
+        batch->ui_changed = 1;
     }
 }
 

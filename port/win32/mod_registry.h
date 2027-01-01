@@ -38,6 +38,10 @@ ModPackProfile mod_registry_cycle_pack(void);
 /* Thread-safe lookups return copies that remain valid after a reload. An invalid
  * mod index returns an info struct with an empty id. Paths are relative to the game cwd. */
 int mod_registry_resolve(const char *rel_path, char *out, size_t out_size);
+/* A portrait may reference a sheet through a sibling .rect. Both files must
+ * come from the same provider. A standalone PNG leaves rect empty. */
+int mod_registry_resolve_ui(const char *folder, const char *sprite,
+                            char image[MOD_REGISTRY_PATH_SIZE], char rect[MOD_REGISTRY_PATH_SIZE]);
 int mod_registry_get_count(void);
 ModRegistryInfo mod_registry_get_info(int idx);
 int mod_registry_get_conflict_count(void);

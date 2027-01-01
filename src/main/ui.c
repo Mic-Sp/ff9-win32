@@ -1,4 +1,7 @@
 #include "ff9.h"
+#if defined(_WIN32) && defined(PORT_SINGLE_SCREEN)
+#include "ui_sprite.h"
+#endif
 
 void ui_drawCharStatus(s32 x, s32 y, s32 otz, Character *chr) {
     u8 numText[16];
@@ -637,6 +640,9 @@ u8 *ui_buildItemIcon(s32 x, s32 y, u32 *ot, s32 item, u8 flag, u8 *pkt) {
     ((SprtWords *)pkt)->uvclut = sprite->u | (sprite->v << 8) | (clut << 16);
     ((SprtWords *)pkt)->wh = sprite->w | (sprite->h << 16);
     addPrim(ot, pkt);
+#if defined(_WIN32) && defined(PORT_SINGLE_SCREEN)
+    port_ui_tag_sprite(pkt, FF9_UI_ICON, ff9_ui_item_sprite(info->icon, flag ? info->iconPalette : 15), 0, 0);
+#endif
     pkt += sizeof(SprtWords);
     setlen(pkt, PRIM_LEN(DR_TPAGE));
     ((DrTpageWords *)pkt)->code = get_mode(1, 1, sprite->tpage);
@@ -804,7 +810,13 @@ s32 ui_drawSprite(s32 x, s32 y, s32 otz, s32 id, u8 flag) {
     s32 w;
     SpriteDef *def = &g_uiSprites[id];
 
+#if defined(_WIN32) && defined(PORT_SINGLE_SCREEN)
+    SprtWords *packet = (SprtWords *)g_primPtr;
+#endif
     g_primPtr = ui_buildSpriteDef_inline(x, y, &g_ot[otz], def, flag, &w, (SprtWords *)g_primPtr);
+#if defined(_WIN32) && defined(PORT_SINGLE_SCREEN)
+    port_ui_tag_builtin_sprite(packet, id);
+#endif
     return w;
 }
 
@@ -830,6 +842,9 @@ u8 *ui_buildSprite(s32 x, s32 y, u32 *ot, s32 i, u8 flag, s32 *outWidth, void *p
     sprt->uvclut = SPRITEDEF_UVCLUT(def);
     sprt->wh = def->w | (def->h << 16);
     addPrim(ot, sprt);
+#if defined(_WIN32) && defined(PORT_SINGLE_SCREEN)
+    port_ui_tag_builtin_sprite(sprt, i);
+#endif
     sprt++;
     drMode = (DrTpageWords *)sprt;
     setDrawTPage(drMode, 1, 1, def->tpage);
@@ -1071,6 +1086,9 @@ void ui_drawPortraitId(s32 x, s32 y, s32 otz, s32 id, s32 h, u8 flag) {
         ((SprtWords *)g_primPtr)->uvclut = (u & 0xFF) | ((v & 0xFF) << 8) | (clut << 16);
         ((SprtWords *)g_primPtr)->wh = (h << 16) | 0x20;
         addPrim(&g_ot[otz], g_primPtr);
+#if defined(_WIN32) && defined(PORT_SINGLE_SCREEN)
+        port_ui_tag_sprite(g_primPtr, FF9_UI_PORTRAIT, id, 0, UI_PORTRAIT_H);
+#endif
         g_primPtr += sizeof(SprtWords);
         setlen(g_primPtr, 2);
         SetDrawTPage(g_primPtr, 1, 1, tpage);
@@ -1087,6 +1105,10 @@ void ui_drawPortrait(s32 x, s32 y, s32 otz, s32 slot, s32 h, u8 flag) {
     s32 u, v;
     SprtWords *topSprt;
     SprtWords *lowSprt;
+#if defined(_WIN32) && defined(PORT_SINGLE_SCREEN)
+    Character *member = g_gameState->gameData->party[slot];
+    s32 portraitId = member ? chr_getPortrait(member->info.b.id) : -1;
+#endif
 
     h0 = UI_PORTRAIT_TOP_H;
     if (h < UI_PORTRAIT_TOP_H) {
@@ -1110,6 +1132,9 @@ void ui_drawPortrait(s32 x, s32 y, s32 otz, s32 slot, s32 h, u8 flag) {
     topSprt->uvclut = (u & 0xFF) | ((v & 0xFF) << 8) | (clut << 16);
     topSprt->wh = (h0 << 16) | UI_PORTRAIT_W;
     addPrim(&g_ot[otz], topSprt);
+#if defined(_WIN32) && defined(PORT_SINGLE_SCREEN)
+    port_ui_tag_sprite(topSprt, FF9_UI_PORTRAIT, portraitId, 0, UI_PORTRAIT_H);
+#endif
     SetDrawTPage(g_primPtr, 1, 1, 0x88);
     addPrim(&g_ot[otz], g_primPtr);
     g_primPtr += sizeof(DrTpageWords);
@@ -1125,6 +1150,9 @@ void ui_drawPortrait(s32 x, s32 y, s32 otz, s32 slot, s32 h, u8 flag) {
         lowSprt->uvclut = (u & 0xFF) | ((v & 0xFF) << 8) | (clut << 16);
         lowSprt->wh = (h << 16) | UI_PORTRAIT_W;
         addPrim(&g_ot[otz], lowSprt);
+#if defined(_WIN32) && defined(PORT_SINGLE_SCREEN)
+        port_ui_tag_sprite(lowSprt, FF9_UI_PORTRAIT, portraitId, UI_PORTRAIT_TOP_H, UI_PORTRAIT_H);
+#endif
         SetDrawTPage(g_primPtr, 1, 1, 0x89);
         addPrim(&g_ot[otz], g_primPtr);
         g_primPtr += sizeof(DrTpageWords);

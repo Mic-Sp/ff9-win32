@@ -21,7 +21,20 @@ int abs(int); /* libc; gcc expands it inline (copy, bgez, negu) */
 #define setlen(p, _len) (((P_TAG *)(p))->len = (u8)(_len))
 #define setaddr(p, _addr) (((P_TAG *)(p))->addr = (u32)(_addr))
 #define getaddr(p) (u32)(((P_TAG *)(p))->addr)
+#if defined(_WIN32) && defined(PORT_SINGLE_SCREEN)
+/* A primitive buffer can be reused by an unrelated sprite at the same address. */
+void port_ui_forget_sprite(const void *p);
+static inline void port_ui_relink_sprite(const void *p) {
+    const P_TAG *tag = p;
+    if ((tag->len - 3u <= 1u && (tag->code & 0xe4u) == 0x64u) ||
+        (tag->len == 9 && (tag->code & 0xfcu) == 0x2cu) ||
+        (tag->len - 4u <= 7u && tag->code == 0xe1u))
+        port_ui_forget_sprite(p);
+}
+#define addPrim(ot, p) port_ui_relink_sprite(p), setaddr(p, getaddr(ot)), setaddr(ot, p)
+#else
 #define addPrim(ot, p) setaddr(p, getaddr(ot)), setaddr(ot, p)
+#endif
 #define setcode(p, _code) (((P_TAG *)(p))->code = (u8)(_code))
 #define getcode(p) (u8)(((P_TAG *)(p))->code)
 #define _get_mode(dfe, dtd, tpage) ((0xe1000000) | ((dtd) ? 0x0200 : 0) | ((dfe) ? 0x0400 : 0) | ((tpage) & 0x9ff))

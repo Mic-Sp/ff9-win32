@@ -49,6 +49,7 @@ struct Settings {
     std::string source;
     std::string data;
     int authentic = 0;
+    int hd_ui_enabled = 1;
     int scale = 2;
     int wide = 1;
     int opengl = 1;
@@ -73,6 +74,7 @@ struct Settings {
     int import_models = 1;
     int import_battlebg = 1;
     int import_worldmap = 1;
+    int import_ui = 1;
     int import_moguri_overlay = -1;
     int import_auto_enable = 1;
     FF9Bindings bindings = {};
@@ -162,6 +164,7 @@ Settings read_settings(const std::string &ini) {
     const std::string legacy_data = read("data", "");
     s.data = read("data_dir", legacy_data.c_str());
     s.authentic = number("authentic", s.authentic, 0, 1);
+    s.hd_ui_enabled = number("hd_ui_enabled", s.hd_ui_enabled, 0, 1);
     s.scale = number("scale", s.scale, 1, 4);
     if (s.scale == 3) s.scale = 2;
     s.wide = number("widescreen", s.wide, 0, 1);
@@ -187,6 +190,7 @@ Settings read_settings(const std::string &ini) {
     s.import_models = number("import_models", s.import_models, 0, 1);
     s.import_battlebg = number("import_battlebg", s.import_battlebg, 0, 1);
     s.import_worldmap = number("import_worldmap", s.import_worldmap, 0, 1);
+    s.import_ui = number("import_ui", s.import_ui, 0, 1);
     s.import_moguri_overlay = number("import_moguri_overlay", s.import_moguri_overlay, -1, 1);
     s.import_auto_enable = number("import_auto_enable", s.import_auto_enable, 0, 1);
     return s;
@@ -200,17 +204,17 @@ bool save_settings(const std::string &dir, const std::string &ini, const Setting
     if (file) {
         ok = std::fprintf(file,
             "[launcher]\r\nsource=%s\r\ndata_dir=%s\r\nauthentic=%d\r\nscale=%d\r\nwidescreen=%d\r\n"
-            "opengl=%d\r\noverrides=%d\r\nmodels=%d\r\nscenario=%d\r\nfield=%d\r\nbattle=%d\r\n"
+            "opengl=%d\r\noverrides=%d\r\nmodels=%d\r\nhd_ui_enabled=%d\r\nscenario=%d\r\nfield=%d\r\nbattle=%d\r\n"
             "disc=%d\r\nworld_pos=%d\r\nworld_x=%d\r\nworld_y=%d\r\nno_movie=%d\r\n"
             "show_fps=%d\r\npad_index=%d\r\ndeadzone=%d\r\nstick_dpad=%d\r\n"
             "steam_dir=%s\r\nimport_moguri=%d\r\nimport_bgs=%d\r\nimport_audio=%d\r\n"
-            "import_models=%d\r\nimport_battlebg=%d\r\nimport_worldmap=%d\r\n"
+            "import_models=%d\r\nimport_battlebg=%d\r\nimport_worldmap=%d\r\nimport_ui=%d\r\n"
             "import_moguri_overlay=%d\r\nimport_auto_enable=%d\r\n",
             s.source.c_str(), s.data.c_str(), s.authentic, s.scale, s.wide, s.opengl,
-            s.overrides, s.models, s.scenario, s.field, s.battle, s.disc, s.world_pos,
+            s.overrides, s.models, s.hd_ui_enabled, s.scenario, s.field, s.battle, s.disc, s.world_pos,
             s.world_x, s.world_y, s.no_movie, s.show_fps, s.pad_index, s.deadzone, s.stick_dpad,
             s.steam_dir.c_str(), s.import_moguri, s.import_bgs, s.import_audio,
-            s.import_models, s.import_battlebg, s.import_worldmap,
+            s.import_models, s.import_battlebg, s.import_worldmap, s.import_ui,
             s.import_moguri_overlay, s.import_auto_enable) >= 0;
         if (ok) ok = ff9_write_bindings(file, &s.bindings) != 0;
         ok = std::fclose(file) == 0 && ok;
@@ -426,6 +430,12 @@ void graphics(Settings &s) {
     }
     if (inline_fps) ImGui::SameLine();
     checkbox("Show FPS overlay", s.show_fps);
+    int ui_style = locked ? 0 : s.hd_ui_enabled;
+    ImGui::BeginDisabled(locked);
+    ImGui::SetNextItemWidth(180);
+    if (ImGui::Combo("UI Sprite Style", &ui_style, "Original PS1 1x UI\0HD UI Sprites\0"))
+        s.hd_ui_enabled = ui_style;
+    ImGui::EndDisabled();
 }
 
 struct ControllerDevice {
@@ -825,6 +835,7 @@ struct ImportJob {
     int import_models = 1;
     int import_battlebg = 1;
     int import_worldmap = 1;
+    int import_ui = 1;
     int moguri_overlay_only = 0;
     int auto_enable = 1;
     volatile int cancel_requested = 0;
@@ -858,6 +869,7 @@ int run_importer_thread(void *user) {
     opts.import_models        = job.import_models;
     opts.import_battlebg      = job.import_battlebg;
     opts.import_worldmap      = job.import_worldmap;
+    opts.import_ui            = job.import_ui;
     opts.moguri_overlay_only  = job.moguri_overlay_only;
     opts.loose_layers         = 0;
     opts.camera               = -1;
@@ -1058,6 +1070,7 @@ void asset_importer_panel(SDL_Window *window, const std::string &cwd, Settings &
         checkbox("3D Models & Weapons (512px Sheets)", s.import_models);
         checkbox("Battle Arenas (HD Stage Pages)", s.import_battlebg);
         checkbox("World Map (Terrain Atlas & Animated Water)", s.import_worldmap);
+        checkbox("UI Portraits & Icons", s.import_ui);
         int overlay_only = 0;
         if (s.import_moguri) {
             const DWORD steam_pack = GetFileAttributesA((cwd + "\\mods\\steam_imported").c_str());
@@ -1087,7 +1100,7 @@ void asset_importer_panel(SDL_Window *window, const std::string &cwd, Settings &
 
         ImGui::Spacing();
         const bool nothing_selected = !s.import_bgs && !s.import_audio &&
-                                      !s.import_models && !s.import_battlebg && !s.import_worldmap;
+                                      !s.import_models && !s.import_battlebg && !s.import_worldmap && !s.import_ui;
         ImGui::BeginDisabled(!detected.valid || nothing_selected || !job.mutex);
         if (ImGui::Button("Start Import", ImVec2(140, 32))) {
             job.is_moguri = (detected.has_moguri && s.import_moguri) ? 1 : 0;
@@ -1101,6 +1114,7 @@ void asset_importer_panel(SDL_Window *window, const std::string &cwd, Settings &
             job.import_models = s.import_models;
             job.import_battlebg = s.import_battlebg;
             job.import_worldmap = s.import_worldmap;
+            job.import_ui = s.import_ui;
             job.moguri_overlay_only = overlay_only;
             job.auto_enable = s.import_auto_enable;
             job.cancel_requested = 0;

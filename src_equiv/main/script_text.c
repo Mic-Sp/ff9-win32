@@ -30,6 +30,9 @@
 #include <stdarg.h>
 #include "ff9.h"
 #include "../src_equiv.h"
+#if defined(_WIN32) && defined(PORT_SINGLE_SCREEN)
+#include "ui_sprite.h"
+#endif
 
 /* ---- globals the headers don't declare yet (types from their use in this module) ---- */
 extern u32 D_8007BCB4;           /* CLUT/texture word added to glyph sprites (pen_setPalette) */
@@ -325,6 +328,10 @@ void pen_drawSprite(s32 i) {
     p[3] = w0;
     wd = w1 & 0xFF;
     p[4] = ((w1 & 0xFF00) << 8) | wd;
+#if defined(_WIN32) && defined(PORT_SINGLE_SCREEN)
+    port_ui_forget_sprite(p);
+    port_ui_tag_builtin_sprite(p, i);
+#endif
     r_pen += wd;
     r_pkt += 0x14;
     pen_addTpage(*(s16 *)(e + 6));

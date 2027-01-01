@@ -25,6 +25,8 @@
 #include "mod_watch.h"
 #include "mod_worker.h"
 #include "model_texture.h"
+#define FF9_UI_ASSET_NAMES
+#include "ui_sprite.h"
 #include "tex_hash.h"
 #include "vram_dirty.h"
 #include "psx_wide.h"
@@ -186,6 +188,7 @@ typedef struct {
     uint32_t last_used;
     uint8_t used;
     uint8_t is_override;
+    uint8_t native_only;
     int16_t array_layer;
 } GlTexSlot;
 
@@ -336,7 +339,91 @@ static int backend_active;
 static int fbo_scale = 1;
 enum { MODEL_TIM_BUCKETS = 1024, MODEL_TAGS = 32768, BATTLE_BG_MODEL_BASE = 65536,
        WORLD_TEXTURE_BASE = BATTLE_BG_MODEL_BASE + 1000, WORLD_ACTOR_BASE = WORLD_TEXTURE_BASE + 256,
-       WORLD_TERRAIN_LOD = -1, ARENA_TEXTURE_OVERRIDE = 8, WORLD_TEXTURE_OVERRIDE = 9 };
+       WORLD_TERRAIN_LOD = -1, ARENA_TEXTURE_OVERRIDE = 8, WORLD_TEXTURE_OVERRIDE = 9, UI_SPRITE_OVERRIDE = 10 };
+
+enum { UI_PACKET_BUCKETS = 2048, UI_PACKET_WAYS = 4 };
+typedef struct {
+    const unsigned int *command;
+    unsigned int words[9];
+    unsigned short id, row, span;
+    unsigned char category, length;
+} UiSpritePacket;
+
+static UiSpritePacket ui_packets[UI_PACKET_BUCKETS][UI_PACKET_WAYS];
+static int ui_sprite_paths;
+static int hd_ui_enabled = 1;
+
+static UiSpritePacket *ui_packet_bucket(const void *packet) {
+    uintptr_t word = (uintptr_t)packet >> 2;
+    return ui_packets[((uint32_t)word * 2654435761u) >> 21];
+}
+
+/* Relinking can overwrite an old primitive. A merged tpage packet still
+ * contains the original command at the original address after the NOP tag. */
+static const unsigned int *ui_packet_command(const unsigned int *packet, unsigned *length) {
+    *length = packet[0] >> 24;
+    const unsigned int *command = packet + 1;
+    if (*length && command[0] >> 24 == 0xe1) {
+        command++;
+        --*length;
+        if (*length && !command[0]) {
+            command++;
+            --*length;
+        }
+    }
+    return command;
+}
+
+void port_ui_forget_sprite(const void *packet) {
+    unsigned length;
+    const unsigned int *command = ui_packet_command(packet, &length);
+    UiSpritePacket *bucket = ui_packet_bucket(command);
+    for (int i = 0; i < UI_PACKET_WAYS; i++) {
+        if (bucket[i].command == command) {
+            bucket[i].command = NULL;
+            return;
+        }
+    }
+}
+
+void port_ui_tag_sprite(const void *packet, int category, int id, int row, int span) {
+    if (id < 0 || (category == FF9_UI_PORTRAIT ? id >= FF9_UI_FACE_COUNT : id >= FF9_UI_ICON_LIMIT))
+        return;
+    unsigned length;
+    const unsigned int *command = ui_packet_command(packet, &length);
+    if (!((length - 3u <= 1u && (command[0] >> 24 & 0xe4u) == 0x64u) ||
+          (length == 9 && (command[0] >> 24 & 0xfcu) == 0x2cu)))
+        return;
+    UiSpritePacket *bucket = ui_packet_bucket(command);
+    UiSpritePacket *tag = bucket;
+    for (int i = 0; i < UI_PACKET_WAYS; i++) {
+        if (!bucket[i].command || bucket[i].command == command) {
+            tag = &bucket[i];
+            break;
+        }
+    }
+    *tag = (UiSpritePacket){.command = command, .category = category, .id = id,
+                           .length = length, .row = row, .span = span};
+    memcpy(tag->words, command, length * sizeof(*command));
+}
+
+static const UiSpritePacket *ui_sprite_packet(void) {
+    const unsigned int *command = psx_gpu_ui_command;
+    if ((!ui_sprite_paths && !tex_override_dir_exists) || !command)
+        return NULL;
+    UiSpritePacket *bucket = ui_packet_bucket(command);
+    for (int i = 0; i < UI_PACKET_WAYS; i++) {
+        const UiSpritePacket *tag = &bucket[i];
+        /* The pen may enable semi-transparency after emitting the sprite. */
+        if (tag->command == command && !((tag->words[0] ^ command[0]) & ~0x02000000u) &&
+            !memcmp(tag->words + 1, command + 1, (tag->length - 1) * sizeof(*command)))
+            return tag;
+    }
+    return NULL;
+}
+
+void gl_backend_set_hd_ui_enabled(int on) { hd_ui_enabled = !!on; }
+int gl_backend_hd_ui_enabled(void) { return hd_ui_enabled; }
 typedef struct {
     int key;
     uint16_t clut;
@@ -1088,7 +1175,7 @@ static GLuint create_program(void) {
         "            texel = vec4(texture(u_tex, v_uv).rgb, 1.0);\n"
         "        } else if (u_is_override == 5) {\n"
         "            texel = texelFetch(u_page_array, ivec3(tc & 255, v_layer), 0);\n"
-        "        } else if (u_is_override == 2 || (u_is_override >= 6 && u_is_override <= 9)) {\n"
+        "        } else if (u_is_override == 2 || (u_is_override >= 6 && u_is_override <= 10)) {\n"
         "            texel = texture(u_tex, v_uv);\n"
         "        } else if (u_is_override != 0) {\n"
         "            vec2 uv = (vec2(tc & 255) + fract(v_uv)) / 256.0;\n"
@@ -1098,17 +1185,20 @@ static GLuint create_program(void) {
         "        }\n"
         "        if (texel.a == 0.0) discard;\n"
         "        float stp = texel.a;\n"
-        "        if ((u_is_override == 8 && u_stp_pass != 0) || (u_is_override == 9 && u_world_mask != 0)) {\n"
+        "        if ((u_is_override == 8 && u_stp_pass != 0) || (u_is_override >= 9 && u_world_mask != 0)) {\n"
         "            vec2 native_uv = u_is_override == 8 ? v_uv * 256.0 : v_uv * u_world_mask_scale + u_world_mask_offset;\n"
         "            ivec2 p = ivec2(floor(native_uv)) & 255;\n"
         "            stp = u_arena_stp_layer >= 0 ? texelFetch(u_page_array, ivec3(p, u_arena_stp_layer), 0).a\n"
         "                : texelFetch(u_arena_stp_tex, p, 0).a;\n"
-        "            if (stp == 0.0) discard;\n"
+        "            if (stp == 0.0) {\n"
+        "                if (u_is_override != 10) discard;\n"
+        "                stp = 1.0;\n"
+        "            }\n"
         "        }\n"
         "        if (u_stp_pass == 1 && stp > 0.75) discard;\n"
         "        if (u_stp_pass == 2 && stp <= 0.75) discard;\n"
         "        if (u_stp_pass == 3 && texel.a < 0.5) discard;\n"
-        "        if (u_is_override >= 7 && u_is_override <= 9 && texel.a < 0.5) discard;\n"
+        "        if (u_is_override >= 7 && u_is_override <= 10 && texel.a < 0.5) discard;\n"
         "        if (u_is_override == 6 || u_is_override == 7 || u_is_override == 8) texel.rgb = clamp(texel.rgb / texel.a, 0.0, 1.0);\n"
         "        col = (u_raw != 0) ? texel.rgb : clamp(texel.rgb * v_color.rgb * (255.0 / 128.0), 0.0, 1.0);\n"
         "    } else {\n"
@@ -1724,7 +1814,7 @@ static void decode_vram_page(const TexKey *key, const uint16_t *vram, uint32_t *
     }
 }
 
-static GLuint get_gl_texture(const Gp0Mode *m, int *out_is_override, int *out_array_layer) {
+static GLuint get_gl_texture_mode(const Gp0Mode *m, int *out_is_override, int *out_array_layer, int native_only) {
     *out_is_override = 0;
     if (out_array_layer) *out_array_layer = -1;
 
@@ -1741,13 +1831,14 @@ static GLuint get_gl_texture(const Gp0Mode *m, int *out_is_override, int *out_ar
     }
 
     const uint64_t h = tex_hash_lookup(&key, (const uint16_t *)psx_vram);
+    native_only = native_only && overrides_enabled && tex_override_dir_exists;
     const uint32_t home = (uint32_t)(h ^ (h >> 32)) & TEX_GL_MASK;
     GlTexSlot *target = NULL;
     GlTexSlot *lru = &tex_cache[home];
 
     for (uint32_t step = 0; step < TEX_GL_MAX_PROBE; step++) {
         GlTexSlot *s = &tex_cache[(home + step) & TEX_GL_MASK];
-        if (s->used && s->hash == h && (s->tex || s->array_layer >= 0)) {
+        if (s->used && s->hash == h && s->native_only == native_only && (s->tex || s->array_layer >= 0)) {
             s->last_used = ++tex_lru_clock;
             stat_tex_hits++;
             *out_is_override = (int)s->is_override;
@@ -1779,7 +1870,7 @@ static GLuint get_gl_texture(const Gp0Mode *m, int *out_is_override, int *out_ar
 
     int ov_w = 0, ov_h = 0;
     /* CPU-cached decode, or NULL (vanilla page) while the worker is still decoding it. */
-    const uint32_t *ov_rgba = tex_ov_get(h, &ov_w, &ov_h);
+    const uint32_t *ov_rgba = native_only ? NULL : tex_ov_get(h, &ov_w, &ov_h);
     const int is_ov = (ov_rgba != NULL);
     if (!is_ov && page_array_tex && page_array_cap > 0 && out_array_layer != NULL) {
         decode_vram_page(&key, (const uint16_t *)psx_vram, tex_decode_buf);
@@ -1844,6 +1935,7 @@ static GLuint get_gl_texture(const Gp0Mode *m, int *out_is_override, int *out_ar
         target->tex_w = 256;
         target->tex_h = 256;
         target->is_override = 0;
+        target->native_only = native_only;
         target->array_layer = (int16_t)layer;
         target->used = 1;
         target->last_used = ++tex_lru_clock;
@@ -1904,6 +1996,7 @@ static GLuint get_gl_texture(const Gp0Mode *m, int *out_is_override, int *out_ar
     target->tex_w = up_w;
     target->tex_h = up_h;
     target->is_override = (uint8_t)is_ov;
+    target->native_only = native_only;
     target->array_layer = -1;
     target->used = 1;
     target->last_used = ++tex_lru_clock;
@@ -1911,6 +2004,10 @@ static GLuint get_gl_texture(const Gp0Mode *m, int *out_is_override, int *out_ar
     if (is_ov) stat_overrides++;
     *out_is_override = is_ov;
     return target->tex;
+}
+
+static GLuint get_gl_texture(const Gp0Mode *m, int *out_is_override, int *out_array_layer) {
+    return get_gl_texture_mode(m, out_is_override, out_array_layer, 0);
 }
 
 static inline uint8_t clamp_u8(int v) {
@@ -2108,6 +2205,119 @@ static GLuint upload_bg_rgba(const uint8_t *rgba, int w, int h, int mipmapped) {
     }
     p_glBindTexture(GL_TEXTURE_2D, 0);
     return tex;
+}
+
+typedef struct {
+    GLuint texture;
+    ModJob *pending;
+    int checked;
+} UiSpriteTexture;
+
+typedef struct {
+    ModJob base;
+    UiSpriteTexture *entry;
+    char image[MOD_REGISTRY_PATH_SIZE], rect[MOD_REGISTRY_PATH_SIZE];
+    uint8_t *pixels;
+    int width, height;
+} UiSpriteJob;
+
+static UiSpriteTexture ui_portraits[FF9_UI_FACE_COUNT], ui_icons[FF9_UI_ICON_LIMIT];
+
+static void ui_sprite_job_run(ModJob *base) {
+    UiSpriteJob *job = (UiSpriteJob *)base;
+    int w, h;
+    uint8_t *image = decode_bg_png(job->image, 0, 0, 0, &w, &h, NULL);
+    if (!image)
+        return;
+    if (!job->rect[0]) {
+        if (w <= 512 && h <= 512) {
+            job->pixels = image;
+            job->width = w;
+            job->height = h;
+            return;
+        }
+        free(image);
+        return;
+    }
+
+    FILE *f = fopen(job->rect, "r");
+    unsigned x, y, sw, sh, left, right, top, bottom;
+    char extra;
+    int fields = f ? fscanf(f, "%u %u %u %u %u %u %u %u %c",
+                           &x, &y, &sw, &sh, &left, &right, &top, &bottom, &extra) : 0;
+    if (f)
+        fclose(f);
+    if (fields == 8 && x < (unsigned)w && y < (unsigned)h && sw && sh &&
+        sw <= (unsigned)w - x && sh <= (unsigned)h - y &&
+        sw <= 512 && sh <= 512 && left <= 512 && right <= 512 && top <= 512 && bottom <= 512 &&
+        left + sw + right <= 512 && top + sh + bottom <= 512) {
+        job->width = left + sw + right;
+        job->height = top + sh + bottom;
+        size_t stride = (size_t)job->width * 4;
+        job->pixels = calloc(job->height, stride);
+        if (job->pixels) {
+            for (unsigned row = 0; row < sh; row++)
+                memcpy(job->pixels + (row + top) * stride + left * 4,
+                       image + ((size_t)(y + row) * w + x) * 4, sw * 4);
+        }
+    }
+    free(image);
+}
+
+static void ui_sprite_job_discard(ModJob *base) {
+    UiSpriteJob *job = (UiSpriteJob *)base;
+    if (job->entry->pending == base)
+        job->entry->pending = NULL;
+    free(job->pixels);
+    free(job);
+}
+
+static void ui_sprite_job_complete(ModJob *base) {
+    UiSpriteJob *job = (UiSpriteJob *)base;
+    if (job->entry->pending == base) {
+        gl_backend_flush();
+        job->entry->texture = upload_bg_rgba(job->pixels, job->width, job->height, 0);
+        if (!job->entry->texture)
+            port_log("UI sprites: could not load %s\n", job->image);
+    }
+    ui_sprite_job_discard(base);
+}
+
+static GLuint ui_sprite_texture(const UiSpritePacket *tag) {
+    if (!tag || !backend_active || !hd_ui_enabled || !ui_sprite_paths)
+        return 0;
+    const int portrait = tag->category == FF9_UI_PORTRAIT;
+    UiSpriteTexture *entry = portrait ? &ui_portraits[tag->id] : &ui_icons[tag->id];
+    if (entry->checked)
+        return entry->texture;
+    char name[24];
+    if (!ff9_ui_sprite_name(tag->category, tag->id, name))
+        return 0;
+    UiSpriteJob *job = calloc(1, sizeof(*job));
+    if (!job)
+        return 0;
+    entry->checked = 1;
+    if (!mod_registry_resolve_ui(portrait ? "portraits" : "icons", name, job->image, job->rect)) {
+        free(job);
+        return 0;
+    }
+    job->entry = entry;
+    job->base.run = ui_sprite_job_run;
+    job->base.complete = ui_sprite_job_complete;
+    job->base.discard = ui_sprite_job_discard;
+    entry->pending = &job->base;
+    mod_worker_submit(&job->base, 1);
+    return 0;
+}
+
+void gl_backend_reload_ui_sprites(void) {
+    gl_backend_flush();
+    for (int i = 0; i < FF9_UI_FACE_COUNT + FF9_UI_ICON_LIMIT; i++) {
+        UiSpriteTexture *entry = i < FF9_UI_FACE_COUNT ? &ui_portraits[i] : &ui_icons[i - FF9_UI_FACE_COUNT];
+        if (entry->texture)
+            p_glDeleteTextures(1, &entry->texture);
+        memset(entry, 0, sizeof(*entry));
+    }
 }
 
 enum { MODEL_TEX_SLOTS = 96, MODEL_TEX_BUDGET = 48 * 1024 * 1024 };
@@ -4031,7 +4241,7 @@ void gl_backend_flush(void) {
             p_glActiveTexture(GL_TEXTURE0);
             p_glBindTexture(GL_TEXTURE_2D, batch_state.tex);
         }
-        if (batch_state.is_override == WORLD_TEXTURE_OVERRIDE) {
+        if (batch_state.is_override == WORLD_TEXTURE_OVERRIDE || batch_state.is_override == UI_SPRITE_OVERRIDE) {
             p_glUniform1i(loc_world_mask, batch_state.world_mask);
             if (batch_state.world_mask) {
                 p_glUniform2f(loc_world_mask_scale, batch_state.world_mask_uv[0], batch_state.world_mask_uv[1]);
@@ -4657,22 +4867,34 @@ static void bg_ov_emit_up_to(uint32_t target_ot_slot, int native_overlay) {
 }
 
 static void emit_rect_gl(const Gp0Mode *m, const Gp0Vtx *v, int w, int h,
-                         int is_ov, GLuint tex, int is_field_bg, int tex_layer) {
+                         int is_ov, GLuint tex, int is_field_bg, int tex_layer, const UiSpritePacket *ui) {
     bg_ov_emit_up_to(psx_ot_slot, GL_BG_MAX_OVERLAYS);
     int wd = 0;
     const float z = current_ot_depth(&wd);
     const int use_array = (m->textured && tex_layer >= 0);
     const uint8_t va = use_array ? (uint8_t)tex_layer : 255u;
-    prepare_batch(GL_TRIANGLES, m->textured, m->raw, m->semi, m->abr, is_ov, use_array, tex, wd, is_field_bg, 0, 6, 0, -1, NULL);
     const uint8_t r = clamp_u8(v->r), g = clamp_u8(v->g), b = clamp_u8(v->b);
     const float x0 = (float)v->x;
     const float y0 = (float)v->y;
     const float x1 = (float)(v->x + w);
     const float y1 = (float)(v->y + h);
-    const float u0 = (float)v->u;
-    const float v0 = (float)v->v;
-    const float u1 = (float)(v->u + w);
-    const float v1 = (float)(v->v + h);
+    const float u0 = ui ? 0.0f : (float)v->u;
+    const float u1 = ui ? 1.0f : (float)(v->u + w);
+    const float v0 = ui ? (ui->span ? (float)ui->row / ui->span : 0.0f) : (float)v->v;
+    const float v1 = ui ? (ui->span ? (float)(ui->row + h) / ui->span : 1.0f) : (float)(v->v + h);
+    GLuint stp_tex = 0;
+    int stp_layer = -1;
+    float stp_uv[4];
+    if (ui && m->semi) {
+        int native_override;
+        stp_tex = get_gl_texture_mode(m, &native_override, &stp_layer, 1);
+        stp_uv[0] = (float)w;
+        stp_uv[1] = (float)h / (v1 - v0);
+        stp_uv[2] = (float)v->u;
+        stp_uv[3] = v->v - v0 * stp_uv[1];
+    }
+    prepare_batch(GL_TRIANGLES, m->textured, m->raw, m->semi, m->abr, is_ov, use_array, tex,
+                  wd, is_field_bg, 0, 6, stp_tex, stp_layer, stp_tex ? stp_uv : NULL);
 
     emit_vtx_a(x0, y0, z, u0, v0, r, g, b, va);
     emit_vtx_a(x1, y0, z, u1, v0, r, g, b, va);
@@ -4815,51 +5037,84 @@ static void gl_poly(const Gp0Mode *m, const Gp0Vtx *v, int n) {
             stat_fallback++;
             return;
         }
-        if (m->depth == 2 && m->ty == 0 && n == 4 && backend_active) {
-            int cur_fx = 0, cur_fy = 0, cur_fw = 0, cur_fh = 0;
-            psx_gpu_draw_area(&cur_fx, &cur_fy, &cur_fw, &cur_fh);
-            if (cur_fw == 320 && cur_fh >= 200 && cur_fh <= 240 &&
-                cur_fy == 0 && (cur_fx == 0 || cur_fx == 320)) {
-                const int other_fx = (cur_fx == 0) ? 320 : 0;
-                if (m->tx >= other_fx && m->tx < other_fx + cur_fw) {
-                    is_fb_feedback = 1;
-                    fb_src_x = other_fx;
-                    fb_src_y = cur_fy;
-                    fb_src_w = cur_fw;
-                    fb_src_h = cur_fh;
+        const UiSpritePacket *ui = n == 4 ? ui_sprite_packet() : NULL;
+        if (ui) {
+            int u0 = v[0].u, u1 = v[0].u, v0 = v[0].v, v1 = v[0].v;
+            for (int i = 1; i < 4; i++) {
+                if (v[i].u < u0) u0 = v[i].u;
+                if (v[i].u > u1) u1 = v[i].u;
+                if (v[i].v < v0) v0 = v[i].v;
+                if (v[i].v > v1) v1 = v[i].v;
+            }
+            if (u1 > u0 && v1 > v0)
+                tex = ui_sprite_texture(ui);
+            if (tex) {
+                const float row = ui->span ? (float)ui->row / ui->span : 0.0f;
+                const float extent = ui->span ? (float)(v1 - v0) / ui->span : 1.0f;
+                for (int i = 0; i < 4; i++) {
+                    model_u[i] = (float)(v[i].u - u0) / (u1 - u0);
+                    model_v[i] = row + extent * (v[i].v - v0) / (v1 - v0);
+                }
+                if (m->semi) {
+                    int native_override;
+                    arena_stp_tex = get_gl_texture_mode(m, &native_override, &arena_stp_layer, 1);
+                    world_mask = arena_stp_tex != 0;
+                    world_mask_uv[0] = (float)(u1 - u0);
+                    world_mask_uv[1] = (v1 - v0) / extent;
+                    world_mask_uv[2] = (float)u0;
+                    world_mask_uv[3] = v0 - row * world_mask_uv[1];
+                }
+                is_ov = UI_SPRITE_OVERRIDE;
+            } else {
+                tex = get_gl_texture_mode(m, &is_ov, &tex_layer, 1);
+            }
+        } else {
+            if (m->depth == 2 && m->ty == 0 && n == 4 && backend_active) {
+                int cur_fx = 0, cur_fy = 0, cur_fw = 0, cur_fh = 0;
+                psx_gpu_draw_area(&cur_fx, &cur_fy, &cur_fw, &cur_fh);
+                if (cur_fw == 320 && cur_fh >= 200 && cur_fh <= 240 &&
+                    cur_fy == 0 && (cur_fx == 0 || cur_fx == 320)) {
+                    const int other_fx = (cur_fx == 0) ? 320 : 0;
+                    if (m->tx >= other_fx && m->tx < other_fx + cur_fw) {
+                        is_fb_feedback = 1;
+                        fb_src_x = other_fx;
+                        fb_src_y = cur_fy;
+                        fb_src_w = cur_fw;
+                        fb_src_h = cur_fh;
+                    }
                 }
             }
-        }
-        if (!is_fb_feedback)
-            tex = bind_world_texture(m, v, n, model_u, model_v, &world_mask, world_mask_uv);
-        if (tex)
-            is_ov = WORLD_TEXTURE_OVERRIDE;
-        else
-            tex = bind_model_texture(m, v, n, model_u, model_v, &is_ov);
-        if (tex && ((is_ov == ARENA_TEXTURE_OVERRIDE && m->semi) || world_mask)) {
-            int native_override;
-            arena_stp_tex = get_gl_texture(m, &native_override, &arena_stp_layer);
-            if (!arena_stp_tex || native_override) {
-                tex = 0;
-                arena_stp_tex = 0;
-                arena_stp_layer = -1;
-                world_mask = 0;
+            if (!is_fb_feedback)
+                tex = bind_world_texture(m, v, n, model_u, model_v, &world_mask, world_mask_uv);
+            if (tex)
+                is_ov = WORLD_TEXTURE_OVERRIDE;
+            else
+                tex = bind_model_texture(m, v, n, model_u, model_v, &is_ov);
+            if (tex && ((is_ov == ARENA_TEXTURE_OVERRIDE && m->semi) || world_mask)) {
+                int native_override;
+                arena_stp_tex = get_gl_texture(m, &native_override, &arena_stp_layer);
+                if (!arena_stp_tex || native_override) {
+                    tex = 0;
+                    arena_stp_tex = 0;
+                    arena_stp_layer = -1;
+                    world_mask = 0;
+                }
+            }
+            if (tex) {
+                is_fb_feedback = 0;
+            } else if (is_fb_feedback &&
+                capture_fb_sample(fb_src_x, fb_src_y, fb_src_w, fb_src_h, wide_native_mode()) &&
+                fb_sample_tex != 0) {
+                tex = fb_sample_tex;
+                is_ov = 4;
+            } else {
+                is_fb_feedback = 0;
+                tex = get_gl_texture(m, &is_ov, &tex_layer);
             }
         }
-        if (tex) {
-            is_fb_feedback = 0;
-        } else if (is_fb_feedback &&
-            capture_fb_sample(fb_src_x, fb_src_y, fb_src_w, fb_src_h, wide_native_mode()) &&
-            fb_sample_tex != 0) {
-            tex = fb_sample_tex;
-            is_ov = 4;
-        } else {
-            is_fb_feedback = 0;
-            tex = get_gl_texture(m, &is_ov, &tex_layer);
-            if (!tex) {
-                stat_fallback++;
-                return;
-            }
+        if (!tex) {
+            stat_fallback++;
+            return;
         }
     }
 
@@ -4951,7 +5206,8 @@ static void gl_poly(const Gp0Mode *m, const Gp0Vtx *v, int n) {
 
     float fu[4] = { (float)v[0].u, (float)v[1].u, (float)v[2].u, (n == 4) ? (float)v[3].u : 0.0f };
     float fv[4] = { (float)v[0].v, (float)v[1].v, (float)v[2].v, (n == 4) ? (float)v[3].v : 0.0f };
-    if (is_ov == 7 || is_ov == ARENA_TEXTURE_OVERRIDE || is_ov == WORLD_TEXTURE_OVERRIDE) {
+    if (is_ov == 7 || is_ov == ARENA_TEXTURE_OVERRIDE || is_ov == WORLD_TEXTURE_OVERRIDE ||
+        is_ov == UI_SPRITE_OVERRIDE) {
         for (int k = 0; k < n; k++) {
             fu[k] = model_u[k];
             fv[k] = model_v[k];
@@ -5058,12 +5314,18 @@ static void gl_rect(const Gp0Mode *m, const Gp0Vtx *v, int w, int h) {
     GLuint tex = 0;
     int is_ov = 0;
     int tex_layer = -1;
+    const UiSpritePacket *ui = NULL;
     if (m->textured) {
         if (!psx_vram) {
             stat_fallback++;
             return;
         }
-        tex = get_gl_texture(m, &is_ov, &tex_layer);
+        ui = ui_sprite_packet();
+        tex = ui_sprite_texture(ui);
+        if (tex)
+            is_ov = UI_SPRITE_OVERRIDE;
+        else
+            tex = get_gl_texture_mode(m, &is_ov, &tex_layer, ui != NULL);
         if (!tex) {
             stat_fallback++;
             return;
@@ -5076,7 +5338,8 @@ static void gl_rect(const Gp0Mode *m, const Gp0Vtx *v, int w, int h) {
         record_fullscreen_flat_fade(m, clamp_u8(v->r), clamp_u8(v->g), clamp_u8(v->b), w, h, 0);
     }
 
-    emit_rect_gl(m, v, w, h, is_ov, tex, is_large_fade, tex_layer);
+    emit_rect_gl(m, v, w, h, is_ov, tex, is_large_fade, tex_layer,
+                 is_ov == UI_SPRITE_OVERRIDE ? ui : NULL);
     stat_rects++;
     if (m->textured) stat_tex_draws++;
 }
@@ -5114,7 +5377,8 @@ static int gl_sprite16(unsigned int tp, unsigned int cmd, unsigned int xy, unsig
     v.u = (int)(uvc & 0xFFu);
     v.v = (int)((uvc >> 8) & 0xFFu);
 
-    const int is_field_bg = (!psx_ot_side && psx_main_ot_n > 0u &&
+    const UiSpritePacket *ui = ui_sprite_packet();
+    const int is_field_bg = (!ui && !psx_ot_side && psx_main_ot_n > 0u &&
                              psx_ot_slot >= 8u && psx_ot_slot < 0xFF9u &&
                              psx_ot_slot < psx_main_ot_n &&
                              bg_ov_field >= 0);
@@ -5147,14 +5411,19 @@ static int gl_sprite16(unsigned int tp, unsigned int cmd, unsigned int xy, unsig
 
     int is_ov = 0;
     int tex_layer = -1;
-    GLuint tex = get_gl_texture(&m, &is_ov, &tex_layer);
+    GLuint tex = ui_sprite_texture(ui);
+    if (tex)
+        is_ov = UI_SPRITE_OVERRIDE;
+    else
+        tex = get_gl_texture_mode(&m, &is_ov, &tex_layer, ui != NULL);
     if (!tex)
         return 0;
 
     if (!ot_skip_soft_fallback && fallback_ops && fallback_ops->rect)
         fallback_ops->rect(&m, &v, 16, 16);
 
-    emit_rect_gl(&m, &v, 16, 16, is_ov, tex, is_field_bg, tex_layer);
+    emit_rect_gl(&m, &v, 16, 16, is_ov, tex, is_field_bg, tex_layer,
+                 is_ov == UI_SPRITE_OVERRIDE ? ui : NULL);
     stat_sprite16++;
     if (is_field_bg) stat_bg_sprite_tiles++;
     stat_tex_draws++;
@@ -5661,9 +5930,11 @@ static void refresh_override_paths(void) {
     world_texture_paths = mod_registry_next_path("worldmap/", &cursor, rel);
     cursor = 0;
     world_model_paths = mod_registry_next_path("models/5/", &cursor, rel);
+    cursor = 0;
+    ui_sprite_paths = mod_registry_next_path("ui/", &cursor, rel);
     /* Initialize GDI+ on the GL thread before queuing image jobs. */
     if (tex_override_dir_exists || bg_override_dir_exists || model_texture_paths || battle_bg_texture_paths ||
-        world_texture_paths)
+        world_texture_paths || ui_sprite_paths)
         ensure_gdiplus();
 }
 
@@ -8325,6 +8596,7 @@ static void async_stop(void) {
     bg_cache_invalidate_all();
     tex_ov_cache_clear();
     model_texture_clear();
+    gl_backend_reload_ui_sprites();
 }
 
 void gl_backend_refresh_mods(void) {

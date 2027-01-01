@@ -599,6 +599,9 @@ void SetSemiTrans(void *p, int abe) {
 }
 
 void AddPrim(void *ot, void *p) {
+#if defined(_WIN32) && defined(PORT_SINGLE_SCREEN)
+    port_ui_relink_sprite(p);
+#endif
     ((P_TAG *)p)->addr = ((P_TAG *)ot)->addr;
     ((P_TAG *)ot)->addr = (u32)p & 0xFFFFFF;
 }
@@ -701,6 +704,22 @@ unsigned int psx_gp0_len(const u32 *w, unsigned int avail) {
  * renderer. */
 /* the packet being drawn (a renderer may route packets by where they are: port/3ds/render.c) */
 const u32 *psx_gpu_packet;
+#ifdef _WIN32
+const unsigned int *psx_gpu_ui_command;
+#endif
+
+static inline int draw_sprite16_command(const unsigned int *prepared, const unsigned int *original) {
+#ifdef _WIN32
+    psx_gpu_ui_command = original;
+#else
+    (void)original;
+#endif
+    int drawn = gp0_tpage_sprite16(prepared);
+#ifdef _WIN32
+    psx_gpu_ui_command = NULL;
+#endif
+    return drawn;
+}
 
 static void draw_packet_rest(u32 *w, unsigned int len);
 PORT_HOT_PRIM static void draw_packet(u32 *p) {
@@ -710,14 +729,14 @@ PORT_HOT_PRIM static void draw_packet(u32 *p) {
     psx_gpu_packets++;
     psx_gpu_words += len;
     if (len - 4 <= 8 && gp0_poly_packet(w, len)) return;
-    if (len == 4 && w[0] >> 24 == 0xE1 && w[1] >> 26 == 0x7C >> 2 && gp0_tpage_sprite16(w)) return;
+    if (len == 4 && w[0] >> 24 == 0xE1 && w[1] >> 26 == 0x7C >> 2 && draw_sprite16_command(w, w + 1)) return;
     if (len == 3 && w[0] >> 26 == 0x7C >> 2) { /* (a 16x16 sprite alone, the page as it is: a spell's particles, thousands a frame in Holy) */
         const unsigned int t[4] = {gp0_state.texpage & 0xFFFFFF, w[0], w[1], w[2]};
-        if (gp0_tpage_sprite16(t)) return;
+        if (draw_sprite16_command(t, w)) return;
     }
     if (len == 5 && w[0] >> 24 == 0xE1 && !w[1] && w[2] >> 26 == 0x7C >> 2) { /* (MargePrim's: the sprite's tag is a NOP between) */
         const unsigned int t[4] = {w[0], w[2], w[3], w[4]};
-        if (gp0_tpage_sprite16(t)) return;
+        if (draw_sprite16_command(t, w + 2)) return;
     }
     draw_packet_rest(w, len);
 }
@@ -758,6 +777,7 @@ void DrawPrim(void *p) {
     if (port_frame_skipped) return;
     SYNC();
     draw_packet(p);
+    psx_gpu_packet = NULL;
 }
 
 /* Port markers: native memory an OT may link into (registered by port code, port/game/field_bg.c), each packet there
@@ -897,6 +917,7 @@ static void ot_walk_begin(const OtWalk *s) {
 }
 static void ot_walk_end(void) {
     psx_gpu_ot_done();
+    psx_gpu_packet = NULL;
     psx_ot_entry = -1;
     psx_ot_side = 0;
 }

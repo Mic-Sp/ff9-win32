@@ -28,6 +28,7 @@ typedef struct {
     int import_models;                /* Model and weapon textures */
     int import_battlebg;              /* Battle arena textures */
     int import_worldmap;              /* World terrain, effects and actor textures */
+    int import_ui;                    /* UI portraits, cursor and icons */
     int moguri_overlay_only;         /* With is_moguri, use only the dedicated Moguri source */
 } FF9ImportOptions;
 

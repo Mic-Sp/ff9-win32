@@ -209,7 +209,13 @@ static inline __attribute__((always_inline)) unsigned int poly_command(const uns
 #endif
     if (gp0_backend && gp0_backend->poly) {
         ++psx_gpu_scene_prims;
+#ifdef _WIN32
+        psx_gpu_ui_command = w;
+#endif
         gp0_backend->poly(&m, v, nv);
+#ifdef _WIN32
+        psx_gpu_ui_command = NULL;
+#endif
     }
     return need;
 }
@@ -340,7 +346,13 @@ PORT_HOT_ANCHOR(0) GP0_HOT_THUMB static unsigned int command(const unsigned int 
                 psx_gp0_font_probe[9]=gp0_state.area_y1;
             }
             ++psx_gpu_scene_prims;
+#ifdef _WIN32
+            psx_gpu_ui_command = w;
+#endif
             gp0_backend->rect(&m, &v, wd, ht);
+#ifdef _WIN32
+            psx_gpu_ui_command = NULL;
+#endif
             if (!m.textured || m.ty != 256 || (m.tx != 896 && m.tx != 960)) return need; /* no font page */
             /* Battle names (F2DC0) and HP/MP strings (F2ED0/F3A8C)
              * are cached sprites, so their original glyphs are not emitted

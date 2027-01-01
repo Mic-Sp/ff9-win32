@@ -268,7 +268,17 @@ static int is_audio_asset(const char *path) {
         || (n >= 10 && !_stricmp(path + n - 10, ".loop.json"));
 }
 
-enum IndexDepth { INDEX_SHALLOW, INDEX_RECURSIVE, INDEX_AUDIO, INDEX_PNG_TREE };
+enum IndexDepth { INDEX_SHALLOW, INDEX_RECURSIVE, INDEX_AUDIO, INDEX_PNG_TREE, INDEX_UI };
+
+static int index_asset(enum IndexDepth depth, const char *path) {
+    if (depth == INDEX_AUDIO)
+        return is_audio_asset(path);
+    if (depth == INDEX_PNG_TREE || depth == INDEX_UI) {
+        const char *ext = strrchr(path, '.');
+        return ext && (!_stricmp(ext, ".png") || (depth == INDEX_UI && !_stricmp(ext, ".rect")));
+    }
+    return 1;
+}
 
 static int index_directory(Registry *r, int owner, const char *rel, const char *pattern, enum IndexDepth recursive) {
     char search[MOD_REGISTRY_PATH_SIZE], spec[MOD_REGISTRY_PATH_SIZE];
@@ -292,9 +302,7 @@ static int index_directory(Registry *r, int owner, const char *rel, const char *
         if (item.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
             if (recursive && !(item.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
                 ok = index_directory(r, owner, child, "*", recursive);
-        } else if ((recursive != INDEX_AUDIO || is_audio_asset(child)) &&
-                   (recursive != INDEX_PNG_TREE ||
-                    (strlen(child) >= 4 && !_stricmp(child + strlen(child) - 4, ".png")))) {
+        } else if (index_asset(recursive, child)) {
             ok = index_file(r, owner, child, &item);
         }
     } while (ok && FindNextFileA(dir, &item));
@@ -323,6 +331,7 @@ static int index_overrides(Registry *r) {
             !index_directory(r, i, "battlemap/battlemodel/6", "*", INDEX_PNG_TREE) ||
             !index_directory(r, i, "battlebg", "*", INDEX_PNG_TREE) ||
             !index_directory(r, i, "worldmap", "*", INDEX_PNG_TREE) ||
+            !index_directory(r, i, "ui", "*", INDEX_UI) ||
             !index_directory(r, i, "textures", "*.png", INDEX_SHALLOW) ||
             !index_directory(r, i, "backgrounds", "*", INDEX_RECURSIVE) ||
             !index_directory(r, i, "audio", "*", INDEX_AUDIO) ||
@@ -629,6 +638,42 @@ int mod_registry_resolve(const char *rel_path, char *out, size_t size) {
     return found;
 }
 
+int mod_registry_resolve_ui(const char *folder, const char *sprite,
+                            char image[MOD_REGISTRY_PATH_SIZE], char rect[MOD_REGISTRY_PATH_SIZE]) {
+    char png[MOD_REGISTRY_PATH_SIZE], sidecar[MOD_REGISTRY_PATH_SIZE];
+    const char *sheet = "ui/portraits/face_atlas.png";
+    snprintf(png, sizeof(png), "ui/%s/%s.png", folder, sprite);
+    snprintf(sidecar, sizeof(sidecar), "ui/%s/%s.rect", folder, sprite);
+    rect[0] = 0;
+
+    AcquireSRWLockShared(&registry_lock);
+    const Registry *r = &registry;
+    size_t i = lower_bound(r, png);
+    const OverrideFile *direct = i < r->file_count && !_stricmp(r->files[i].path, png) ? &r->files[i] : NULL;
+    int found = 0;
+    if (!_stricmp(folder, "portraits")) {
+        size_t s = lower_bound(r, sheet);
+        for (size_t j = lower_bound(r, sidecar); j < r->file_count && !_stricmp(r->files[j].path, sidecar); j++) {
+            const OverrideFile *candidate = &r->files[j];
+            if (direct && candidate->owner > direct->owner)
+                break;
+            while (s < r->file_count && !_stricmp(r->files[s].path, sheet) && r->files[s].owner < candidate->owner)
+                s++;
+            if (s < r->file_count && !_stricmp(r->files[s].path, sheet) && r->files[s].owner == candidate->owner) {
+                found = full_path(r, candidate->owner, r->files[s].path, image, MOD_REGISTRY_PATH_SIZE) &&
+                        full_path(r, candidate->owner, candidate->path, rect, MOD_REGISTRY_PATH_SIZE);
+                break;
+            }
+        }
+    }
+    if (!found) {
+        rect[0] = 0;
+        found = direct && full_path(r, direct->owner, direct->path, image, MOD_REGISTRY_PATH_SIZE);
+    }
+    ReleaseSRWLockShared(&registry_lock);
+    return found;
+}
+
 int mod_registry_next_path(const char *prefix, size_t *cursor, char out[MOD_REGISTRY_PATH_SIZE]) {
     AcquireSRWLockShared(&registry_lock);
     size_t pos = *cursor ? *cursor : lower_bound(&registry, prefix);
@@ -721,13 +766,17 @@ static int watch_audio(const char *path) {
     return _strnicmp(path, "audio/", 6) == 0 || _strnicmp(path, "sounds/", 7) == 0;
 }
 
+static int watch_ui(const char *path) {
+    return !_strnicmp(path, "ui/", 3);
+}
+
 static int watch_asset(const char *path) {
     return _strnicmp(path, "models/", 7) == 0 ||
            _strnicmp(path, "battlemap/battlemodel/6/", 24) == 0 ||
            _strnicmp(path, "battlebg/", 9) == 0 ||
            _strnicmp(path, "worldmap/", 9) == 0 ||
            _strnicmp(path, "backgrounds/", 12) == 0 ||
-           _strnicmp(path, "textures/", 9) == 0 || watch_audio(path);
+           _strnicmp(path, "textures/", 9) == 0 || watch_audio(path) || watch_ui(path);
 }
 
 static int same_stamp(const OverrideFile *a, const OverrideFile *b) {
@@ -748,7 +797,7 @@ static int scans_match(const Registry *a, const Registry *b, int compare_stamps)
         if (left->owner != right->owner || strcmp(left->path, right->path))
             return 0;
         if (compare_stamps && watch_asset(left->path) &&
-            (watch_audio(left->path) || !i || _stricmp(a->files[i - 1].path, left->path)) &&
+            (watch_audio(left->path) || watch_ui(left->path) || !i || _stricmp(a->files[i - 1].path, left->path)) &&
             !same_stamp(left, right))
             return 0;
     }
@@ -770,9 +819,9 @@ static size_t next_winner(const Registry *r, size_t i) {
     return i;
 }
 
-/* An OGG and its sidecar come from one provider. A sidecar shadowed by a
- * standalone sidecar in another mod can still be the one in active use. */
-static int audio_providers_changed(const Registry *old, size_t a, size_t b) {
+/* Paired assets come from one provider, so a shadowed sheet or sidecar can
+ * still be in use. */
+static int paired_providers_changed(const Registry *old, size_t a, size_t b) {
     const size_t end_a = next_winner(old, a), end_b = next_winner(&registry, b);
     if (end_a - a != end_b - b)
         return 1;
@@ -806,7 +855,7 @@ int mod_registry_publish_scan(ModRegistryScan *scan, void (*changed)(const char 
         if (watch_asset(path) &&
             (cmp || !same_stamp(left, right) || strcmp(left->path, right->path) ||
              strcmp(owner_folder(&old, left->owner), owner_folder(&registry, right->owner)) ||
-             (watch_audio(path) && audio_providers_changed(&old, a, b))))
+             ((watch_audio(path) || watch_ui(path)) && paired_providers_changed(&old, a, b))))
             changed(path, ctx);
         if (cmp <= 0)
             a = next_winner(&old, a);

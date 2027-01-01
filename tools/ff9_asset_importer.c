@@ -24,6 +24,8 @@
 #include <stdarg.h>
 #include "ff9_asset_importer.h"
 #include "ff9_field_map_table.h"
+#define FF9_UI_ASSET_NAMES
+#include "../include/ff9_ui_assets.h"
 
 /* =========================================================================
  * 1. Endian-Safe Binary Readers & Path Helpers
@@ -683,6 +685,10 @@ typedef struct {
     int  import_models;
     int  import_battlebg;
     int  import_worldmap;
+    int  import_ui;
+    int  ui_loose_face;
+    int  ui_atlases_found;
+    int  ui_failed;
     int  quiet_stdout;
     int  camera; /* -1 exports every camera */
     volatile int *cancel_requested;
@@ -713,10 +719,10 @@ static int import_is_cancelled(ImportContext *ctx) {
 }
 
 static void select_texture_categories(ImportContext *ctx) {
-    if (ctx->import_models || ctx->import_battlebg || ctx->import_worldmap)
+    if (ctx->import_models || ctx->import_battlebg || ctx->import_worldmap || ctx->import_ui)
         ctx->import_textures = 0;
     else if (ctx->import_textures)
-        ctx->import_models = ctx->import_battlebg = ctx->import_worldmap = 1;
+        ctx->import_models = ctx->import_battlebg = ctx->import_worldmap = ctx->import_ui = 1;
 }
 
 static void import_fill_progress(const ImportContext *ctx, FF9ImportProgress *p) {
@@ -1496,6 +1502,134 @@ static const uint8_t *object_bytes(const uint8_t *sf, size_t size, uint32_t data
     return obj->byte_size <= size - offset ? sf + offset : NULL;
 }
 
+static int read_ui_string(Reader *r, char *out, size_t capacity) {
+    if (r->pos + 4 > r->size)
+        return 0;
+    uint32_t length = r_u32(r);
+    if (length >= capacity || length > r->size - r->pos)
+        return 0;
+    memcpy(out, r->base + r->pos, length);
+    out[length] = 0;
+    r->pos = align4(r->pos + length);
+    return r->pos <= r->size;
+}
+
+static int export_ui_sprite(ImportContext *ctx, const ParsedTexture2D *atlas,
+                            const uint8_t *rgba, const char *folder, const char *name,
+                            const unsigned rect[4], const unsigned pad[4]) {
+    char rel[96], path[640];
+    snprintf(rel, sizeof(rel), "ui/%s/%s.png", folder, name);
+    if (!asset_matches(ctx, rel, name) && !asset_matches(ctx, atlas->name, ""))
+        return 1;
+    if (ctx->list_only) {
+        printf("  [UI] %s (%u,%u %ux%u; padding %u,%u,%u,%u)\n",
+               rel, rect[0], rect[1], rect[2], rect[3], pad[0], pad[1], pad[2], pad[3]);
+        return 1;
+    }
+    const unsigned x = rect[0], y = rect[1], w = rect[2], h = rect[3];
+    if (!w || !h || x >= (unsigned)atlas->width || y >= (unsigned)atlas->height ||
+        w > (unsigned)atlas->width - x || h > (unsigned)atlas->height - y ||
+        pad[0] > 512 || pad[1] > 512 || pad[2] > 512 || pad[3] > 512)
+        return 0;
+    unsigned width = w + pad[0] + pad[1], height = h + pad[2] + pad[3];
+    size_t stride = (size_t)width * 4;
+    uint8_t *sprite = calloc(height, stride);
+    if (!sprite)
+        return 0;
+    for (unsigned row = 0; row < h; row++)
+        memcpy(sprite + (row + pad[2]) * stride + pad[0] * 4,
+               rgba + ((size_t)(y + row) * atlas->width + x) * 4, w * 4);
+    snprintf(path, sizeof(path), "%s/%s", ctx->out_mod_dir, rel);
+    int ok = dilate_layer_rgb(sprite, stride, width, height) &&
+             write_png_rgba8(path, width, height, sprite);
+    free(sprite);
+    if (ok)
+        ctx->stat_tex_ok++;
+    else
+        import_logf(ctx, 1, "Could not export %s", rel);
+    return ok;
+}
+
+/* Unity 5.2 standalone assets have stripped type trees. Resolve the local
+ * material PPtr in the UIAtlas MonoBehaviour, then read its mSprites vector.
+ * UISpriteData stores top-left coordinates, borders, then left/right/top/bottom
+ * padding. */
+static void export_ui_atlases(ImportContext *ctx, const uint8_t *sf, size_t size, uint32_t data,
+                              const UnityObj *objects, unsigned count, int big_endian,
+                              const UnityTypeDesc *tex_type) {
+    static const char *atlas_names[] = {"Face Atlas", "Icon Atlas"};
+    for (unsigned a = 0; a < sizeof(atlas_names) / sizeof(*atlas_names); a++) {
+        if (a == 0 && ctx->ui_loose_face)
+            continue;
+        ParsedTexture2D atlas;
+        const UnityObj *material = NULL;
+        int have_texture = 0;
+        for (unsigned i = 0; i < count; i++) {
+            const UnityObj *obj = &objects[i];
+            if (obj->class_id != 21 && obj->class_id != 28)
+                continue;
+            const uint8_t *bytes = object_bytes(sf, size, data, obj);
+            Reader r = {bytes, obj->byte_size, 0, big_endian};
+            char name[256];
+            if (!bytes || !read_ui_string(&r, name, sizeof(name)) || strcmp(name, atlas_names[a]))
+                continue;
+            if (obj->class_id == 21)
+                material = obj;
+            else
+                have_texture = parse_texture2d_obj(bytes, obj->byte_size, big_endian, tex_type, &atlas);
+        }
+        if (!material || !have_texture)
+            continue;
+        for (unsigned i = 0; i < count && !import_is_cancelled(ctx); i++) {
+            const UnityObj *obj = &objects[i];
+            if (obj->class_id != 114 || obj->byte_size < 48)
+                continue;
+            const uint8_t *bytes = object_bytes(sf, size, data, obj);
+            Reader r = {bytes, obj->byte_size, 28, big_endian};
+            char name[256];
+            if (!bytes || !read_ui_string(&r, name, sizeof(name)) || r.pos + 16 > r.size)
+                continue;
+            unsigned file = r_u32(&r);
+            int64_t path = (int64_t)r_u64(&r);
+            unsigned sprites = r_u32(&r);
+            if (file || path != material->path_id || !sprites || sprites > (r.size - r.pos) / 52)
+                continue;
+            uint8_t *rgba = ctx->list_only ? NULL : decode_unity_texture2d(atlas.width, atlas.height,
+                                    atlas.texture_format, atlas.image_data, atlas.image_data_len);
+            int ok = ctx->list_only || rgba != NULL;
+            unsigned exported = 0;
+            for (unsigned j = 0; ok && j < sprites && !import_is_cancelled(ctx); j++) {
+                if (!read_ui_string(&r, name, sizeof(name)) || r.pos + 48 > r.size) {
+                    ok = 0;
+                    break;
+                }
+                unsigned rect[4], pad[4];
+                for (unsigned k = 0; k < 4; k++) rect[k] = r_u32(&r);
+                r.pos += 16;
+                for (unsigned k = 0; k < 4; k++) pad[k] = r_u32(&r);
+                int category = a == 0 ? FF9_UI_PORTRAIT : FF9_UI_ICON;
+                int limit = a == 0 ? FF9_UI_FACE_COUNT : FF9_UI_ICON_LIMIT;
+                for (int id = 0; id < limit; id++) {
+                    char allowed[24];
+                    if (!ff9_ui_sprite_name(category, id, allowed) || strcmp(name, allowed))
+                        continue;
+                    ok = export_ui_sprite(ctx, &atlas, rgba, a == 0 ? "portraits" : "icons", name, rect, pad);
+                    exported++;
+                    break;
+                }
+            }
+            free(rgba);
+            if (exported && ok)
+                ctx->ui_atlases_found++;
+            if (!ok) {
+                ctx->ui_failed = 1;
+                import_logf(ctx, 1, "Could not read UI sprites from %s", atlas.name);
+            }
+            break;
+        }
+    }
+}
+
 static const uint8_t *text_payload(const uint8_t *data, size_t len, int big_endian, uint32_t *size) {
     if (!data || len < 4) return NULL;
     uint32_t name_len = big_endian ? rd_u32_be(data) : rd_u32_le(data);
@@ -1645,6 +1779,8 @@ static void process_serialized_file(ImportContext *ctx, const uint8_t *sf, size_
     for (uint32_t t = 0; t < type_count; t++) {
         if (types[t].class_id == 28) { tex2d_td = &types[t]; break; }
     }
+    if (loose && ctx->import_ui && !ctx->moguri_overlay_only)
+        export_ui_atlases(ctx, sf, sf_size, data_offset, objs, obj_count, r.big_endian, tex2d_td);
 
     /* Pass 2: Extract or list assets */
     for (uint32_t i = 0; i < obj_count; i++) {
@@ -2280,6 +2416,76 @@ static int copy_loose_png(ImportContext *ctx, const wchar_t *source, const char 
     return 0;
 }
 
+static int import_moguri_face_sheet(ImportContext *ctx, const wchar_t *game_dir) {
+    /* Moguri has no face .tpsheet. Its 1024x512 PNG uses the verified
+     * Steam rects with zero Unity padding, including the four one-pixel borders. */
+    static const unsigned short xy[FF9_UI_FACE_COUNT][2] = {
+        {268,322}, {804,322}, {268,130}, {134,130}, {670,322}, {0,130}, {0,322},
+        {536,322}, {134,322}, {402,322}, {536,130}, {670,130}, {402,130}
+    };
+    wchar_t source[2048] = {0};
+    for (size_t i = 0; i < sizeof(moguri_folders) / sizeof(*moguri_folders); i++) {
+        swprintf(source, 2048, L"%ls\\%ls\\FF9_Data\\EmbeddedAsset\\ui\\atlas\\face atlas.png",
+                 game_dir, moguri_folders[i]);
+        if (file_exists_w(source))
+            break;
+        source[0] = 0;
+    }
+    if (!source[0])
+        return 1;
+    HANDLE file = CreateFileW(source, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    uint8_t header[24];
+    DWORD read = 0;
+    if (file != INVALID_HANDLE_VALUE) {
+        ReadFile(file, header, sizeof(header), &read, NULL);
+        CloseHandle(file);
+    }
+    if (read != sizeof(header) || memcmp(header, "\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR", 16) ||
+        rd_u32_be(header + 16) != 1024 || rd_u32_be(header + 20) != 512) {
+        import_logf(ctx, 1, "Unexpected Moguri Face Atlas PNG header.");
+        return 0;
+    }
+    unsigned mask = 0;
+    for (int id = 0; id < FF9_UI_FACE_COUNT; id++) {
+        char name[24], rel[96];
+        ff9_ui_sprite_name(FF9_UI_PORTRAIT, id, name);
+        snprintf(rel, sizeof(rel), "ui/portraits/%s.rect", name);
+        if (asset_matches(ctx, rel, name) || asset_matches(ctx, "ui/portraits/face_atlas.png", "Face Atlas"))
+            mask |= 1u << id;
+    }
+    ctx->ui_loose_face = 1;
+    ctx->ui_atlases_found++;
+    if (!mask)
+        return 1;
+    /* Copy once even when a filter selects just one rectangle. */
+    const char *rel = "ui/portraits/face_atlas.png";
+    char dest[640];
+    snprintf(dest, sizeof(dest), "%s/%s", ctx->out_mod_dir, rel);
+    if (ctx->list_only) {
+        printf("  [UI sheet] %s\n", rel);
+    } else {
+        wchar_t dest_w[1024];
+        ensure_parent_dirs(dest);
+        if (!MultiByteToWideChar(CP_UTF8, 0, dest, -1, dest_w, 1024) || !CopyFileW(source, dest_w, FALSE))
+            return 0;
+        ctx->stat_tex_ok++;
+    }
+    for (int id = 0; id < FF9_UI_FACE_COUNT && !import_is_cancelled(ctx); id++) {
+        if (!(mask & (1u << id)))
+            continue;
+        char name[24], rect[64];
+        ff9_ui_sprite_name(FF9_UI_PORTRAIT, id, name);
+        snprintf(dest, sizeof(dest), "%s/ui/portraits/%s.rect", ctx->out_mod_dir, name);
+        int length = snprintf(rect, sizeof(rect), "%u %u 132 190 0 0 0 0\n",
+                              (unsigned)xy[id][0], (unsigned)xy[id][1]);
+        if (ctx->list_only)
+            printf("    %s %s", name, rect);
+        else if (!write_binary_file(dest, rect, (size_t)length))
+            return 0;
+    }
+    return 1;
+}
+
 static int copy_world_pngs(ImportContext *ctx, const wchar_t *root, const wchar_t *folder,
                             const wchar_t *pattern, const char *output_folder, const char *output_path) {
     wchar_t source[2048];
@@ -2455,12 +2661,16 @@ static int scan_import_source(ImportContext *ctx, const wchar_t *input) {
         *name = L'\0';
         moguri_overlay = 1;
     }
+    if (ctx->is_moguri && ctx->import_ui && !import_moguri_face_sheet(ctx, game_dir)) {
+        import_logf(ctx, 1, "Could not export the Moguri Face Atlas.");
+        return 0;
+    }
     wchar_t loose_resources[2048] = {0};
     const int want_loose = ctx->is_moguri &&
         (ctx->import_worldmap || ctx->import_models || ctx->import_battlebg || ctx->list_only);
     if (want_loose)
         find_loose_resources(ctx, streaming, loose_resources);
-    if ((ctx->moguri_overlay_only && !loose_resources[0] && !is_moguri_streaming_dir(streaming)) ||
+    if ((ctx->moguri_overlay_only && !is_moguri_streaming_dir(streaming)) ||
         (want_loose && !loose_resources[0] && !moguri_overlay)) {
         int found_streaming = 0;
         for (size_t i = 0; i < sizeof(moguri_folders) / sizeof(*moguri_folders); i++) {
@@ -2478,14 +2688,27 @@ static int scan_import_source(ImportContext *ctx, const wchar_t *input) {
             }
         }
     }
-    if (ctx->moguri_overlay_only && !loose_resources[0] && !is_moguri_streaming_dir(streaming)) {
+    if (ctx->moguri_overlay_only && !loose_resources[0] && !ctx->ui_loose_face && !is_moguri_streaming_dir(streaming)) {
         import_logf(ctx, 1, "Overlay mode requires a dedicated Moguri StreamingAssets folder.");
         return 0;
     }
 
+    wchar_t ui_assets[2048] = {0};
+    if (ctx->import_ui && !ctx->moguri_overlay_only) {
+        static const wchar_t *locations[] = {L"x64\\FF9_Data", L"x86\\FF9_Data", L"FF9_Data"};
+        for (size_t i = 0; i < sizeof(locations) / sizeof(*locations); i++) {
+            swprintf(probe, 2048, L"%ls\\%ls\\sharedassets2.assets", game_dir, locations[i]);
+            if (file_exists_w(probe)) {
+                wcscpy(ui_assets, probe);
+                break;
+            }
+        }
+    }
+
     swprintf(probe, 2048, L"%ls\\p0data*.bin", streaming);
     WIN32_FIND_DATAW fd;
-    HANDLE find = FindFirstFileW(probe, &fd);
+    HANDLE find = !ctx->moguri_overlay_only || is_moguri_streaming_dir(streaming)
+        ? FindFirstFileW(probe, &fd) : INVALID_HANDLE_VALUE;
     wchar_t (*files)[260] = (wchar_t (*)[260])calloc(128, sizeof(*files));
     if (!files) {
         if (find != INVALID_HANDLE_VALUE) FindClose(find);
@@ -2543,7 +2766,8 @@ static int scan_import_source(ImportContext *ctx, const wchar_t *input) {
             }
         }
     }
-    if (find == INVALID_HANDLE_VALUE && !base_battle[0] && !world_bundle[0] && !resources[0] && !loose_resources[0]) {
+    if (find == INVALID_HANDLE_VALUE && !base_battle[0] && !world_bundle[0] && !resources[0] &&
+        !loose_resources[0] && !ui_assets[0] && !ctx->ui_loose_face) {
         import_logf(ctx, 1, "No p0data*.bin archives found in %ls", streaming);
         free(files);
         return 0;
@@ -2557,7 +2781,7 @@ static int scan_import_source(ImportContext *ctx, const wchar_t *input) {
         }
     }
     ctx->bundle_count = count + (base_battle[0] != 0) + (world_bundle[0] != 0) +
-                        (resources[0] != 0) + (loose_resources[0] != 0);
+                        (resources[0] != 0) + (loose_resources[0] != 0) + (ui_assets[0] != 0);
     for (uint32_t i = 0; i < count && !import_is_cancelled(ctx); i++) {
         ctx->bundle_index++;
         swprintf(probe, 2048, L"%ls\\%ls", streaming, files[i]);
@@ -2576,6 +2800,13 @@ static int scan_import_source(ImportContext *ctx, const wchar_t *input) {
         ctx->bundle_index++;
         process_unity_file(ctx, resources);
     }
+    if (ui_assets[0] && !import_is_cancelled(ctx)) {
+        ctx->bundle_index++;
+        if (!process_unity_file(ctx, ui_assets))
+            return 0;
+    }
+    if (ctx->import_ui && !ctx->moguri_overlay_only && !ctx->ui_atlases_found)
+        import_logf(ctx, 1, "No supported UIAtlas records found.");
     if (loose_resources[0] && !import_is_cancelled(ctx)) {
         ctx->bundle_index++;
         ctx->object_index = ctx->object_count = 0;
@@ -2609,6 +2840,7 @@ int ff9_importer_run(const FF9ImportOptions *opts, FF9ImportProgressFn cb, void 
     ctx.import_models      = opts->import_models;
     ctx.import_battlebg    = opts->import_battlebg;
     ctx.import_worldmap    = opts->import_worldmap;
+    ctx.import_ui          = opts->import_ui;
     ctx.moguri_overlay_only = ctx.is_moguri && opts->moguri_overlay_only;
     select_texture_categories(&ctx);
     ctx.loose_layers       = opts->loose_layers ? 1 : 0;
@@ -2646,7 +2878,7 @@ int ff9_importer_run(const FF9ImportOptions *opts, FF9ImportProgressFn cb, void 
     }
 
     if (out_final) import_fill_progress(&ctx, out_final);
-    return !ctx.cancelled && ctx.stat_fields_failed == 0;
+    return !ctx.cancelled && !ctx.ui_failed && ctx.stat_fields_failed == 0;
 }
 
 /* =========================================================================
@@ -2666,6 +2898,7 @@ static void print_usage(void) {
            "  --models          Include model and weapon textures\n"
            "  --battlebg        Include battle arena textures\n"
            "  --worldmap        Include world terrain, effects and actor textures\n"
+           "  --ui              Export UI portraits, cursor and icons (skip default field/audio export)\n"
            "                    Category flags limit textures to the selected categories\n"
            "  --help            Show this help\n"
            "  --filter <text>   Only extract/list assets matching substring (e.g. fbg_n02 or music)\n"
@@ -2696,6 +2929,7 @@ int wmain(int argc, wchar_t **argv) {
         else if (!wcscmp(argv[i], L"--models")) ctx.import_models = 1;
         else if (!wcscmp(argv[i], L"--battlebg")) ctx.import_battlebg = 1;
         else if (!wcscmp(argv[i], L"--worldmap")) ctx.import_worldmap = 1;
+        else if (!wcscmp(argv[i], L"--ui")) ctx.import_ui = 1;
         else if (!wcscmp(argv[i], L"--help")) { print_usage(); return 0; }
         else if (wcscmp(argv[i], L"--list") == 0) ctx.list_only = 1;
         else if (wcscmp(argv[i], L"--all-bytes") == 0) ctx.dump_raw_bytes = 1;
@@ -2719,6 +2953,10 @@ int wmain(int argc, wchar_t **argv) {
         }
     }
 
+    if (ctx.import_ui) {
+        ctx.import_backgrounds = ctx.raw_field || ctx.keep_atlas || ctx.loose_layers;
+        ctx.import_audio = 0;
+    }
     select_texture_categories(&ctx);
     snprintf(ctx.mod_id, sizeof(ctx.mod_id), "%s", ctx.is_moguri ? "moguri_imported" : "steam_imported");
     if (ctx.out_mod_dir[0] == '\0') {
@@ -2735,7 +2973,7 @@ int wmain(int argc, wchar_t **argv) {
                ctx.stat_fields_ok, ctx.stat_tex_ok, ctx.stat_ogg_ok, ctx.stat_bgs_ok,
                ctx.stat_bytes_ok, ctx.out_mod_dir);
     }
-    return ctx.stat_fields_failed != 0;
+    return ctx.ui_failed || ctx.stat_fields_failed != 0;
 }
 
 #endif /* !FF9_IMPORTER_LIBRARY */
