@@ -4,9 +4,10 @@
 #if defined(_WIN32) && defined(PORT_SINGLE_SCREEN)
 #include "ff9_ui_assets.h"
 
-/* Crop rows are expressed in native pixels so a split sprite samples the
- * same logical point on both quads. Span zero uses the complete replacement. */
+/* Crop rows/columns are expressed in native pixels so a split sprite samples the
+ * same logical point on each quad. Span zero uses the complete replacement. */
 void port_ui_tag_sprite(const void *packet, int category, int id, int row, int span);
+void port_ui_tag_sprite_rect(const void *packet, int category, int id, int col, int span_x, int row, int span_y);
 
 static inline void port_ui_tag_builtin_sprite(const void *packet, int id) {
     if (id == FF9_UI_HAND ||

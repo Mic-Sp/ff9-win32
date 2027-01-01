@@ -1,4 +1,7 @@
 #include "ovl_0d.h"
+#if defined(_WIN32) && defined(PORT_SINGLE_SCREEN)
+#include "ui_sprite.h"
+#endif
 
 void tm_mainLoop(void) {
     /* tm.animFrame is never initialised: on the PS1 it starts as stack residue, the first row of ovl_0a
@@ -551,6 +554,10 @@ void *tm_drawBoard(u32 *ot, SPRT_16 *prim, TmState *tm) {
             prim->u0 = x * 16;
             prim->clut = getClut(0, TM_CLUT_BOARD);
             AddPrim(ot + TM_OT_BOARD, prim);
+#if defined(_WIN32) && defined(PORT_SINGLE_SCREEN)
+            port_ui_tag_sprite_rect(prim, FF9_UI_QUADMIST, FF9_UI_QM_BOARD,
+                                    x * 16, TM_BOARD_PIC_TILES * 16, y * 16, TM_BG_TILES_Y * 16);
+#endif
             prim++;
         }
     }
@@ -2313,6 +2320,13 @@ void *tm_drawCards(u32 *ot, void *prim, TmState *tm) {
             }
             ((SPRT *)prim)->clut = getClut(0, TM_CLUT_PARTS);
             AddPrim(ot + z, prim);
+#if defined(_WIN32) && defined(PORT_SINGLE_SCREEN)
+            port_ui_tag_sprite(prim, FF9_UI_QUADMIST,
+                               cards[i].hidden == 1 ? FF9_UI_QM_CARD_BACK
+                                   : cards[i].owner == TM_PLAYER ? FF9_UI_QM_FRAME_PLAYER
+                                                                 : FF9_UI_QM_FRAME_ENEMY,
+                               0, 0);
+#endif
             prim = (SPRT *)prim + 1;
         } else {
             SetPolyFT4((POLY_FT4 *)prim);
@@ -2338,6 +2352,9 @@ void *tm_drawCards(u32 *ot, void *prim, TmState *tm) {
             ((POLY_FT4 *)prim)->b0 = faceBright;
             ((POLY_FT4 *)prim)->clut = getClut(0, TM_CLUT_PARTS);
             AddPrim(ot + z, prim);
+#if defined(_WIN32) && defined(PORT_SINGLE_SCREEN)
+            port_ui_tag_sprite(prim, FF9_UI_QUADMIST, FF9_UI_QM_FRAME_PLAYER, 0, 0);
+#endif
             prim = (POLY_FT4 *)prim + 1;
         }
         setDrawTPage((DR_TPAGE *)prim, 0, 0, GetTPage(1, 0, TM_VRAM_PARTS_X, TM_VRAM_PARTS_Y));
@@ -3705,6 +3722,10 @@ void *tm_drawBlocks(u32 *ot, void *prim, TmState *tm) {
             ((POLY_FT4 *)prim)->tpage = getTPage(1, 0, TM_VRAM_PARTS_X, TM_VRAM_PARTS_Y);
             ((POLY_FT4 *)prim)->clut = getClut(0, TM_CLUT_PARTS);
             AddPrim(ot + TM_OT_BLOCK_ZOOM, prim);
+#if defined(_WIN32) && defined(PORT_SINGLE_SCREEN)
+            port_ui_tag_sprite(prim, FF9_UI_QUADMIST,
+                               blockArr[i].style == 0 ? FF9_UI_QM_BLOCK_A : FF9_UI_QM_BLOCK_B, 0, 0);
+#endif
             prim = (POLY_FT4 *)prim + 1;
         } else {
             setSprt((SPRT *)prim);
@@ -3727,6 +3748,10 @@ void *tm_drawBlocks(u32 *ot, void *prim, TmState *tm) {
             ((SPRT *)prim)->w = TM_CARD_W;
             ((SPRT *)prim)->h = TM_CARD_H;
             AddPrim(ot + TM_OT_BLOCK, prim);
+#if defined(_WIN32) && defined(PORT_SINGLE_SCREEN)
+            port_ui_tag_sprite(prim, FF9_UI_QUADMIST,
+                               blockArr[i].style == 0 ? FF9_UI_QM_BLOCK_A : FF9_UI_QM_BLOCK_B, 0, 0);
+#endif
             prim = (SPRT *)prim + 1;
             setDrawTPage((DR_TPAGE *)prim, 0, 0, GetTPage(1, 1, TM_VRAM_PARTS_X, TM_VRAM_PARTS_Y));
             AddPrim(ot + TM_OT_BLOCK, prim);
@@ -4127,6 +4152,9 @@ void *tm_drawArrows(u32 *ot, SPRT_16 *prim, TmState *tm, s32 x, s32 y, u8 arrowM
             prim->v0 = tbl.v[i].v;
             prim->clut = getClut(0, TM_CLUT_PARTS);
             AddPrim(ot, prim);
+#if defined(_WIN32) && defined(PORT_SINGLE_SCREEN)
+            port_ui_tag_sprite(prim, FF9_UI_QUADMIST, FF9_UI_QM_ARROW_FIRST + i, 0, 0);
+#endif
             prim++;
             setDrawTPage((DR_TPAGE *)prim, 0, 0, GetTPage(1, 0, TM_VRAM_PARTS_X, TM_VRAM_PARTS_Y));
             AddPrim(ot, prim);
@@ -4785,6 +4813,9 @@ void *tm_drawCardFace(u32 *ot, void *prim, TmState *tm, TmCard *card, u8 bright,
         ((SPRT *)prim)->v0 = v;
         ((SPRT *)prim)->clut = getClut(TM_CLUT_CARDS_X, id + TM_CLUT_CARDS_Y);
         AddPrim(ot, prim);
+#if defined(_WIN32) && defined(PORT_SINGLE_SCREEN)
+        port_ui_tag_sprite(prim, FF9_UI_QUADMIST, FF9_UI_QM_CARD_FIRST + id, 0, 0);
+#endif
         prim = (SPRT *)prim + 1;
         setDrawTPage((DR_TPAGE *)prim, 1, 0, GetTPage(1, 0, page * TM_CARD_PAGE_W, TM_VRAM_CARDS_Y));
         AddPrim(ot, prim);
@@ -4813,6 +4844,9 @@ void *tm_drawCardFace(u32 *ot, void *prim, TmState *tm, TmCard *card, u8 bright,
         ((POLY_FT4 *)prim)->clut = getClut(TM_CLUT_CARDS_X, id + TM_CLUT_CARDS_Y);
         ((POLY_FT4 *)prim)->tpage = ((page * 2) & 0xE) | TPAGE_8BIT | TPAGE_Y_BIT; /* x = page * 128 */
         AddPrim(ot, prim);
+#if defined(_WIN32) && defined(PORT_SINGLE_SCREEN)
+        port_ui_tag_sprite(prim, FF9_UI_QUADMIST, FF9_UI_QM_CARD_FIRST + id, 0, 0);
+#endif
         prim = (POLY_FT4 *)prim + 1;
     }
     return prim;

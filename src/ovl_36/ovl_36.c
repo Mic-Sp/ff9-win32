@@ -1,4 +1,7 @@
 #include "ovl_36.h"
+#if defined(_WIN32) && defined(PORT_SINGLE_SCREEN)
+#include "ui_sprite.h"
+#endif
 
 #if !VERSION_JP /* (JP: "P" is a literal of menuCard_drawInfo, the RECTs and the text bank come after its labels) */
 INCLUDE_RODATA("asm/us/ovl_36/nonmatchings/ovl_36", s_menuCardPointsUnit);
@@ -426,6 +429,10 @@ void menuCard_drawFace(s32 x, s32 y, s32 z, s32 dim) {
     sprt->uvclut = clut;
     g_primPtr = (u8 *)(sprt + 1);
     addPrim(&g_ot[z], sprt);
+#if defined(_WIN32) && defined(PORT_SINGLE_SCREEN)
+    if (s_menuCard.cache.shown < FF9_UI_QM_CARD_COUNT)
+        port_ui_tag_sprite_rect(sprt, FF9_UI_QUADMIST, FF9_UI_QM_CARD_FIRST + s_menuCard.cache.shown, 2, 42, 2, 51);
+#endif
     SetDrawTPage(g_primPtr, 1, 1, getTPage(1, 1, 0x3C0, 0x100));
     addPrim(&g_ot[z], g_primPtr);
     g_primPtr += 8;
@@ -469,6 +476,16 @@ void menuCard_drawSprite(s32 x, s32 y, s32 z, s32 idx, s32 rgbc) {
     sprt->wh = sprDef->w | (sprDef->h << 16);
     g_primPtr = (u8 *)(sprt + 1);
     addPrim(&g_ot[z], sprt);
+#if defined(_WIN32) && defined(PORT_SINGLE_SCREEN)
+    if (idx == CARD_SPR_FRAME)
+        port_ui_tag_sprite(sprt, FF9_UI_QUADMIST, FF9_UI_QM_FRAME_PLAYER, 0, 0);
+    else if (idx == CARD_SPR_BACK)
+        port_ui_tag_sprite(sprt, FF9_UI_QUADMIST, FF9_UI_QM_CARD_BACK, 0, 0);
+    else if (idx >= 2 && idx <= 9) {
+        static const unsigned char arrow_dir[8] = {7, 0, 1, 5, 4, 3, 6, 2};
+        port_ui_tag_sprite(sprt, FF9_UI_QUADMIST, FF9_UI_QM_ARROW_FIRST + arrow_dir[idx - 2], 0, 0);
+    }
+#endif
     SetDrawTPage(g_primPtr, 1, 1, sprDef->tpage | TPAGE_ABR_ADD);
     addPrim(&g_ot[z], g_primPtr);
     g_primPtr += 8;

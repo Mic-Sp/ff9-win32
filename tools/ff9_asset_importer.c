@@ -690,6 +690,11 @@ typedef struct {
     int  ui_loose_face;
     int  ui_atlases_found;
     int  ui_failed;
+    struct {
+        unsigned rect[4];
+        int64_t  tex_path_id;
+        int      found;
+    } qm_sprites[FF9_UI_QM_COUNT + 2];
     int  quiet_stdout;
     int  camera; /* -1 exports every camera */
     volatile int *cancel_requested;
@@ -1631,6 +1636,220 @@ static void export_ui_atlases(ImportContext *ctx, const uint8_t *sf, size_t size
     }
 }
 
+enum {
+    QM_SPRITE_PLAYER_BG = FF9_UI_QM_COUNT,
+    QM_SPRITE_ENEMY_BG  = FF9_UI_QM_COUNT + 1,
+    QM_SPRITE_TOTAL     = FF9_UI_QM_COUNT + 2
+};
+
+static int read_ui_float_round(Reader *r, unsigned *out) {
+    if (r->pos + 4 > r->size)
+        return 0;
+    uint32_t bits = r_u32(r);
+    float v;
+    memcpy(&v, &bits, sizeof(v));
+    if (!(v >= 0.0f && v < 16384.0f))
+        return 0;
+    *out = (unsigned)(v + 0.5f);
+    return 1;
+}
+
+static int quadmist_sprite_name(int id, char name[24]) {
+    if (id == QM_SPRITE_PLAYER_BG) {
+        snprintf(name, 24, "card_player_bg");
+        return 1;
+    }
+    if (id == QM_SPRITE_ENEMY_BG) {
+        snprintf(name, 24, "card_opponent_bg");
+        return 1;
+    }
+    return ff9_ui_sprite_name(FF9_UI_QUADMIST, id, name);
+}
+
+static void collect_quadmist_sprites(ImportContext *ctx, const uint8_t *sf, size_t size, uint32_t data,
+                                     const UnityObj *objects, unsigned count, int big_endian) {
+    for (unsigned i = 0; i < count && !import_is_cancelled(ctx); i++) {
+        const UnityObj *obj = &objects[i];
+        if (obj->class_id != 213 || obj->byte_size < 68)
+            continue;
+        const uint8_t *bytes = object_bytes(sf, size, data, obj);
+        if (!bytes)
+            continue;
+        Reader r = {bytes, obj->byte_size, 0, big_endian};
+        char name[256];
+        if (!read_ui_string(&r, name, sizeof(name)))
+            continue;
+        size_t nlen = strlen(name);
+        if (nlen > 4 && !_stricmp(name + nlen - 4, ".png"))
+            name[nlen - 4] = '\0';
+
+        int id = -1;
+        for (int s = 0; s < QM_SPRITE_TOTAL; s++) {
+            char target[24];
+            if (quadmist_sprite_name(s, target) && !strcmp(name, target)) {
+                id = s;
+                break;
+            }
+        }
+        if (id < 0)
+            continue;
+
+        unsigned rect[4];
+        if (!read_ui_float_round(&r, &rect[0]) || !read_ui_float_round(&r, &rect[1]) ||
+            !read_ui_float_round(&r, &rect[2]) || !read_ui_float_round(&r, &rect[3]))
+            continue;
+        /* Unity 5.2 Sprite: m_Offset (8) + m_Border (16) + m_PixelsToUnits (4) + m_Extrude (4) = 32 bytes */
+        if (r.pos + 32 + 12 > r.size)
+            continue;
+        r.pos += 32;
+        int32_t file_id = r_i32(&r);
+        int64_t tex_path_id = (int64_t)r_u64(&r);
+        if (!file_id || !rect[2] || !rect[3])
+            continue;
+        if (!ctx->qm_sprites[id].found) {
+            memcpy(ctx->qm_sprites[id].rect, rect, sizeof(rect));
+            ctx->qm_sprites[id].tex_path_id = tex_path_id;
+            ctx->qm_sprites[id].found = 1;
+        }
+    }
+}
+
+static int export_quadmist_frame_composite(ImportContext *ctx, const ParsedTexture2D *atlas,
+                                           const uint8_t *rgba, const char *name,
+                                           const unsigned frame_rect[4], const unsigned bg_rect[4]) {
+    char rel[96], path[640];
+    snprintf(rel, sizeof(rel), "ui/quadmist/%s.png", name);
+    if (!asset_matches(ctx, rel, name) && !asset_matches(ctx, atlas->name, ""))
+        return 1;
+    if (ctx->list_only) {
+        printf("  [UI] %s (%u,%u %ux%u over %u,%u %ux%u)\n",
+               rel, frame_rect[0], frame_rect[1], frame_rect[2], frame_rect[3],
+               bg_rect[0], bg_rect[1], bg_rect[2], bg_rect[3]);
+        return 1;
+    }
+    const unsigned w = frame_rect[2], h = frame_rect[3];
+    if (!w || !h || w != bg_rect[2] || h != bg_rect[3] ||
+        frame_rect[0] >= (unsigned)atlas->width || frame_rect[1] >= (unsigned)atlas->height ||
+        w > (unsigned)atlas->width - frame_rect[0] || h > (unsigned)atlas->height - frame_rect[1] ||
+        bg_rect[0] >= (unsigned)atlas->width || bg_rect[1] >= (unsigned)atlas->height ||
+        w > (unsigned)atlas->width - bg_rect[0] || h > (unsigned)atlas->height - bg_rect[1])
+        return 0;
+    size_t stride = (size_t)w * 4;
+    uint8_t *out = calloc(h, stride);
+    if (!out)
+        return 0;
+    for (unsigned row = 0; row < h; row++) {
+        const uint8_t *bg = rgba + ((size_t)(bg_rect[1] + row) * atlas->width + bg_rect[0]) * 4;
+        const uint8_t *fg = rgba + ((size_t)(frame_rect[1] + row) * atlas->width + frame_rect[0]) * 4;
+        uint8_t *dst = out + row * stride;
+        for (unsigned col = 0; col < w; col++) {
+            float sa = fg[col * 4 + 3] / 255.0f;
+            float da = bg[col * 4 + 3] / 255.0f;
+            float oa = sa + da * (1.0f - sa);
+            if (oa <= 0.0f) {
+                dst[col * 4 + 0] = dst[col * 4 + 1] = dst[col * 4 + 2] = dst[col * 4 + 3] = 0;
+            } else {
+                for (int c = 0; c < 3; c++) {
+                    float v = (fg[col * 4 + c] * sa + bg[col * 4 + c] * da * (1.0f - sa)) / oa;
+                    if (v < 0.0f) v = 0.0f;
+                    if (v > 255.0f) v = 255.0f;
+                    dst[col * 4 + c] = (uint8_t)(v + 0.5f);
+                }
+                dst[col * 4 + 3] = (uint8_t)(oa * 255.0f + 0.5f);
+            }
+        }
+    }
+    snprintf(path, sizeof(path), "%s/%s", ctx->out_mod_dir, rel);
+    int ok = dilate_layer_rgb(out, stride, w, h) && write_png_rgba8(path, w, h, out);
+    free(out);
+    if (ok)
+        ctx->stat_tex_ok++;
+    else
+        import_logf(ctx, 1, "Could not export %s", rel);
+    return ok;
+}
+
+static void export_quadmist_sprites(ImportContext *ctx, const uint8_t *sf, size_t size, uint32_t data,
+                                    const UnityObj *objects, unsigned count, int big_endian,
+                                    const UnityTypeDesc *tex_type) {
+    static const char *const sheet_names[] = {"quadmist_image0", "quadmist_image1"};
+    for (unsigned s = 0; s < sizeof(sheet_names) / sizeof(*sheet_names); s++) {
+        ParsedTexture2D atlas;
+        const UnityObj *tex_obj = NULL;
+        for (unsigned i = 0; i < count; i++) {
+            const UnityObj *obj = &objects[i];
+            if (obj->class_id != 28)
+                continue;
+            const uint8_t *bytes = object_bytes(sf, size, data, obj);
+            Reader r = {bytes, obj->byte_size, 0, big_endian};
+            char name[256];
+            if (!bytes || !read_ui_string(&r, name, sizeof(name)) || strcmp(name, sheet_names[s]))
+                continue;
+            if (parse_texture2d_obj(bytes, obj->byte_size, big_endian, tex_type, &atlas)) {
+                tex_obj = obj;
+                break;
+            }
+        }
+        if (!tex_obj)
+            continue;
+        uint8_t *rgba = ctx->list_only ? NULL : decode_unity_texture2d(atlas.width, atlas.height,
+                                atlas.texture_format, atlas.image_data, atlas.image_data_len);
+        int ok = ctx->list_only || rgba != NULL;
+        unsigned exported = 0;
+        for (int id = 0; ok && id < FF9_UI_QM_COUNT && !import_is_cancelled(ctx); id++) {
+            if (!ctx->qm_sprites[id].found || ctx->qm_sprites[id].tex_path_id != tex_obj->path_id)
+                continue;
+            const unsigned *r = ctx->qm_sprites[id].rect;
+            if (r[1] + r[3] > (unsigned)atlas.height) {
+                ok = 0;
+                break;
+            }
+            unsigned top_rect[4] = {r[0], (unsigned)atlas.height - (r[1] + r[3]), r[2], r[3]};
+            char name[24];
+            if (!ff9_ui_sprite_name(FF9_UI_QUADMIST, id, name))
+                continue;
+            if (id == FF9_UI_QM_FRAME_PLAYER || id == FF9_UI_QM_FRAME_ENEMY) {
+                int bg_id = id == FF9_UI_QM_FRAME_PLAYER ? QM_SPRITE_PLAYER_BG : QM_SPRITE_ENEMY_BG;
+                if (!ctx->qm_sprites[bg_id].found || ctx->qm_sprites[bg_id].tex_path_id != tex_obj->path_id) {
+                    ok = 0;
+                    break;
+                }
+                const unsigned *br = ctx->qm_sprites[bg_id].rect;
+                if (br[1] + br[3] > (unsigned)atlas.height) {
+                    ok = 0;
+                    break;
+                }
+                unsigned bg_top[4] = {br[0], (unsigned)atlas.height - (br[1] + br[3]), br[2], br[3]};
+                ok = export_quadmist_frame_composite(ctx, &atlas, rgba, name, top_rect, bg_top);
+            } else {
+                unsigned pad[4] = {0, 0, 0, 0};
+                if (id >= FF9_UI_QM_CARD_FIRST && id < FF9_UI_QM_CARD_FIRST + FF9_UI_QM_CARD_COUNT) {
+                    if (top_rect[2] > 204 || top_rect[3] > 248) {
+                        ok = 0;
+                        break;
+                    }
+                    unsigned dw = 204 - top_rect[2];
+                    unsigned dh = 248 - top_rect[3];
+                    pad[0] = dw / 2;
+                    pad[1] = dw - pad[0];
+                    pad[2] = dh / 2;
+                    pad[3] = dh - pad[2];
+                }
+                ok = export_ui_sprite(ctx, &atlas, rgba, "quadmist", name, top_rect, pad);
+            }
+            if (ok)
+                exported++;
+        }
+        free(rgba);
+        if (exported && ok)
+            ctx->ui_atlases_found++;
+        if (!ok) {
+            ctx->ui_failed = 1;
+            import_logf(ctx, 1, "Could not export QuadMist sprites from %s", atlas.name);
+        }
+    }
+}
+
 static const uint8_t *text_payload(const uint8_t *data, size_t len, int big_endian, uint32_t *size) {
     if (!data || len < 4) return NULL;
     uint32_t name_len = big_endian ? rd_u32_be(data) : rd_u32_le(data);
@@ -1780,8 +1999,11 @@ static void process_serialized_file(ImportContext *ctx, const uint8_t *sf, size_
     for (uint32_t t = 0; t < type_count; t++) {
         if (types[t].class_id == 28) { tex2d_td = &types[t]; break; }
     }
-    if (loose && ctx->import_ui && !ctx->moguri_overlay_only)
+    if (loose && ctx->import_ui && !ctx->moguri_overlay_only) {
+        collect_quadmist_sprites(ctx, sf, sf_size, data_offset, objs, obj_count, r.big_endian);
         export_ui_atlases(ctx, sf, sf_size, data_offset, objs, obj_count, r.big_endian, tex2d_td);
+        export_quadmist_sprites(ctx, sf, sf_size, data_offset, objs, obj_count, r.big_endian, tex2d_td);
+    }
 
     /* Pass 2: Extract or list assets */
     for (uint32_t i = 0; i < obj_count; i++) {
@@ -2894,10 +3116,10 @@ static int scan_import_source(ImportContext *ctx, const wchar_t *input) {
 
     wchar_t resources[2048] = {0}, base_battle[2048] = {0}, world_bundle[2048] = {0};
     if (!ctx->moguri_overlay_only &&
-        (ctx->import_models || ctx->import_battlebg || ctx->import_worldmap || ctx->list_only)) {
-        int scan_resources = (ctx->import_models || ctx->list_only) &&
+        (ctx->import_models || ctx->import_battlebg || ctx->import_worldmap || ctx->import_ui || ctx->list_only)) {
+        int scan_resources = ctx->import_ui || ((ctx->import_models || ctx->list_only) &&
             (asset_matches(ctx, "models/2/5414/db_0.png", steam_zidane_textures[0]) ||
-             asset_matches(ctx, "models/2/5414/db_1.png", steam_zidane_textures[1]));
+             asset_matches(ctx, "models/2/5414/db_1.png", steam_zidane_textures[1])));
         if (ctx->import_worldmap || ctx->list_only)
             for (size_t i = 0; i < sizeof(world_atlases) / sizeof(*world_atlases); i++)
                 scan_resources |= asset_matches(ctx, world_atlases[i].path, world_atlases[i].name);

@@ -345,7 +345,7 @@ enum { UI_PACKET_BUCKETS = 2048, UI_PACKET_WAYS = 4 };
 typedef struct {
     const unsigned int *command;
     unsigned int words[9];
-    unsigned short id, row, span;
+    unsigned short id, col, span_x, row, span;
     unsigned char category, length;
 } UiSpritePacket;
 
@@ -386,8 +386,14 @@ void port_ui_forget_sprite(const void *packet) {
     }
 }
 
-void port_ui_tag_sprite(const void *packet, int category, int id, int row, int span) {
-    if (id < 0 || (category == FF9_UI_PORTRAIT ? id >= FF9_UI_FACE_COUNT : id >= FF9_UI_ICON_LIMIT))
+void port_ui_tag_sprite_rect(const void *packet, int category, int id, int col, int span_x, int row, int span_y) {
+    int valid = 0;
+    if (id >= 0) {
+        if (category == FF9_UI_PORTRAIT) valid = id < FF9_UI_FACE_COUNT;
+        else if (category == FF9_UI_ICON) valid = id < FF9_UI_ICON_LIMIT;
+        else if (category == FF9_UI_QUADMIST) valid = id < FF9_UI_QM_COUNT;
+    }
+    if (!valid)
         return;
     unsigned length;
     const unsigned int *command = ui_packet_command(packet, &length);
@@ -403,8 +409,13 @@ void port_ui_tag_sprite(const void *packet, int category, int id, int row, int s
         }
     }
     *tag = (UiSpritePacket){.command = command, .category = category, .id = id,
-                           .length = length, .row = row, .span = span};
+                           .length = length, .col = col, .span_x = span_x,
+                           .row = row, .span = span_y};
     memcpy(tag->words, command, length * sizeof(*command));
+}
+
+void port_ui_tag_sprite(const void *packet, int category, int id, int row, int span) {
+    port_ui_tag_sprite_rect(packet, category, id, 0, 0, row, span);
 }
 
 static const UiSpritePacket *ui_sprite_packet(void) {
@@ -2221,7 +2232,8 @@ typedef struct {
     int width, height;
 } UiSpriteJob;
 
-static UiSpriteTexture ui_portraits[FF9_UI_FACE_COUNT], ui_icons[FF9_UI_ICON_LIMIT];
+static UiSpriteTexture ui_portraits[FF9_UI_FACE_COUNT], ui_icons[FF9_UI_ICON_LIMIT],
+                       ui_quadmist[FF9_UI_QM_COUNT];
 
 static void ui_sprite_job_run(ModJob *base) {
     UiSpriteJob *job = (UiSpriteJob *)base;
@@ -2230,7 +2242,7 @@ static void ui_sprite_job_run(ModJob *base) {
     if (!image)
         return;
     if (!job->rect[0]) {
-        if (w <= 512 && h <= 512) {
+        if (w <= 2048 && h <= 2048) {
             job->pixels = image;
             job->width = w;
             job->height = h;
@@ -2284,10 +2296,20 @@ static void ui_sprite_job_complete(ModJob *base) {
 }
 
 static GLuint ui_sprite_texture(const UiSpritePacket *tag) {
-    if (!tag || !backend_active || !hd_ui_enabled || !ui_sprite_paths)
+    if (!tag || !backend_active || !overrides_enabled || !hd_ui_enabled || !ui_sprite_paths)
         return 0;
-    const int portrait = tag->category == FF9_UI_PORTRAIT;
-    UiSpriteTexture *entry = portrait ? &ui_portraits[tag->id] : &ui_icons[tag->id];
+    const char *folder;
+    UiSpriteTexture *entry;
+    if (tag->category == FF9_UI_PORTRAIT) {
+        folder = "portraits";
+        entry = &ui_portraits[tag->id];
+    } else if (tag->category == FF9_UI_QUADMIST) {
+        folder = "quadmist";
+        entry = &ui_quadmist[tag->id];
+    } else {
+        folder = "icons";
+        entry = &ui_icons[tag->id];
+    }
     if (entry->checked)
         return entry->texture;
     char name[24];
@@ -2297,7 +2319,7 @@ static GLuint ui_sprite_texture(const UiSpritePacket *tag) {
     if (!job)
         return 0;
     entry->checked = 1;
-    if (!mod_registry_resolve_ui(portrait ? "portraits" : "icons", name, job->image, job->rect)) {
+    if (!mod_registry_resolve_ui(folder, name, job->image, job->rect)) {
         free(job);
         return 0;
     }
@@ -2312,8 +2334,12 @@ static GLuint ui_sprite_texture(const UiSpritePacket *tag) {
 
 void gl_backend_reload_ui_sprites(void) {
     gl_backend_flush();
-    for (int i = 0; i < FF9_UI_FACE_COUNT + FF9_UI_ICON_LIMIT; i++) {
-        UiSpriteTexture *entry = i < FF9_UI_FACE_COUNT ? &ui_portraits[i] : &ui_icons[i - FF9_UI_FACE_COUNT];
+    for (int i = 0; i < FF9_UI_FACE_COUNT + FF9_UI_ICON_LIMIT + FF9_UI_QM_COUNT; i++) {
+        UiSpriteTexture *entry = i < FF9_UI_FACE_COUNT
+            ? &ui_portraits[i]
+            : i < FF9_UI_FACE_COUNT + FF9_UI_ICON_LIMIT
+                ? &ui_icons[i - FF9_UI_FACE_COUNT]
+                : &ui_quadmist[i - FF9_UI_FACE_COUNT - FF9_UI_ICON_LIMIT];
         if (entry->texture)
             p_glDeleteTextures(1, &entry->texture);
         memset(entry, 0, sizeof(*entry));
@@ -4878,8 +4904,8 @@ static void emit_rect_gl(const Gp0Mode *m, const Gp0Vtx *v, int w, int h,
     const float y0 = (float)v->y;
     const float x1 = (float)(v->x + w);
     const float y1 = (float)(v->y + h);
-    const float u0 = ui ? 0.0f : (float)v->u;
-    const float u1 = ui ? 1.0f : (float)(v->u + w);
+    const float u0 = ui ? (ui->span_x ? (float)ui->col / ui->span_x : 0.0f) : (float)v->u;
+    const float u1 = ui ? (ui->span_x ? (float)(ui->col + w) / ui->span_x : 1.0f) : (float)(v->u + w);
     const float v0 = ui ? (ui->span ? (float)ui->row / ui->span : 0.0f) : (float)v->v;
     const float v1 = ui ? (ui->span ? (float)(ui->row + h) / ui->span : 1.0f) : (float)(v->v + h);
     GLuint stp_tex = 0;
@@ -4888,9 +4914,9 @@ static void emit_rect_gl(const Gp0Mode *m, const Gp0Vtx *v, int w, int h,
     if (ui && m->semi) {
         int native_override;
         stp_tex = get_gl_texture_mode(m, &native_override, &stp_layer, 1);
-        stp_uv[0] = (float)w;
+        stp_uv[0] = (float)w / (u1 - u0);
         stp_uv[1] = (float)h / (v1 - v0);
-        stp_uv[2] = (float)v->u;
+        stp_uv[2] = v->u - u0 * stp_uv[0];
         stp_uv[3] = v->v - v0 * stp_uv[1];
     }
     prepare_batch(GL_TRIANGLES, m->textured, m->raw, m->semi, m->abr, is_ov, use_array, tex,
@@ -5049,19 +5075,21 @@ static void gl_poly(const Gp0Mode *m, const Gp0Vtx *v, int n) {
             if (u1 > u0 && v1 > v0)
                 tex = ui_sprite_texture(ui);
             if (tex) {
+                const float col = ui->span_x ? (float)ui->col / ui->span_x : 0.0f;
+                const float extent_x = ui->span_x ? (float)(u1 - u0) / ui->span_x : 1.0f;
                 const float row = ui->span ? (float)ui->row / ui->span : 0.0f;
                 const float extent = ui->span ? (float)(v1 - v0) / ui->span : 1.0f;
                 for (int i = 0; i < 4; i++) {
-                    model_u[i] = (float)(v[i].u - u0) / (u1 - u0);
+                    model_u[i] = col + extent_x * (v[i].u - u0) / (u1 - u0);
                     model_v[i] = row + extent * (v[i].v - v0) / (v1 - v0);
                 }
                 if (m->semi) {
                     int native_override;
                     arena_stp_tex = get_gl_texture_mode(m, &native_override, &arena_stp_layer, 1);
                     world_mask = arena_stp_tex != 0;
-                    world_mask_uv[0] = (float)(u1 - u0);
+                    world_mask_uv[0] = (u1 - u0) / extent_x;
                     world_mask_uv[1] = (v1 - v0) / extent;
-                    world_mask_uv[2] = (float)u0;
+                    world_mask_uv[2] = u0 - col * world_mask_uv[0];
                     world_mask_uv[3] = v0 - row * world_mask_uv[1];
                 }
                 is_ov = UI_SPRITE_OVERRIDE;
