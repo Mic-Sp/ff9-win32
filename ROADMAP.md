@@ -18,6 +18,24 @@
 - [x] **Engine-level 16:9 Hor+** — Extended field wings, native widescreen battle arenas, and a wider World Map frustum.
 - [x] **Field emissive masks and dynamic lights** — Additive emissive layers and dynamic point lights for custom and original character models.
 - [x] **World Map dev warp** — Boot into Disc 1's Mist Continent with `--world-map`, or warp there in-game with `Ctrl+F12`.
+- [x] **Stages E1–E4 & World Map HD overrides** — Field backgrounds, 3D models/weapons, Dir 6 battle arenas, World Map `mode 3` terrain/water/effects (non-uniform 2×/4× UV scaling, `Shift+F11` atlas flushing), loose Moguri overrides, and launcher pack presets with live hot-swapping.
+- [x] **Startup Performance & Mod Infrastructure** —
+  - `.ff9_manifest` v1 sequential indexing in `mod_registry.c` (13,584 assets in ~144 ms, generated via `ff9_importer_refresh_manifest` / `--refresh-manifest`).
+  - Quiet summary logging (9,414 lines → 1 line; equal-priority ties and `FF9_MOD_VERBOSE=1` still log details).
+  - `mod_watch.c` switched to `FindFirstChangeNotificationA` + 3-second top-level metadata fallback.
+  - Seamless Moguri Overlay auto-backfill of missing base `steam_imported` categories (with `--no-steam-backfill` opt-out) and auto-enable of both packs in `mods_order.json`.
+- [x] **Stage F1a (Portraits, Cursor & UI Icons)** — 13 Steam portraits, `cursor_hand_choice`, and 213 allowlisted item/status icons + Moguri `face_atlas.png` sheet across `SPRT`, merged `DR_TPAGE`+`SPRT_16`, and `POLY_FT4` paths (including dialogue/battle target cursors in `script_text.c` and `btlui.c`), gated on `hd_ui_enabled && overrides_enabled`.
+- [x] **Stage F1b (Tetra Master / `QuadMist` + Main Menu Card Viewer)** — 114 sprites extracted from `sharedassets2.assets` (`quadmist_image0/1`) via Unity Sprite rects into `ui/quadmist/` under `--ui`, `span_x`/`col` sub-rect tiling, 2048×2048 async UI decode cap, and primitive tagging in both `src/ovl_0d/tm_game.c` and Main Menu Card viewer `src/ovl_36/ovl_36.c`. (Live Tetra Master minigame match test still pending.)
+- [x] **Stage F2 (HD Font Glyphs, `VRAM_UI_SHEET` Digits/Labels & `icon_TIME`)** —
+  - Offline generator `tools/generate_hd_font.py` decrypting Steam's `TBUDGoStd-Bold` from `p_fa.mpc` into 4× RG-mask atlases (`R` = fill, `G` = outline): `font_atlas.png` + `font_metrics.tsv` (178 glyphs) and `ui_digits_atlas.png` + `ui_digits_metrics.tsv` (258 sprites including large/small digits, `HP`/`MP`/`G`/`Lv`, `HELP`, `ui_buildLabel`, `SPRT_8` small glyphs, and `UI_SPRITE_TIME` / `icon_TIME` `0xB1`).
+  - Async `mod_worker` loading and `HD_FONT_OVERRIDE` shader branch in `port/win32/gl_backend.c` reading live `(fill, outline)` RGB values from `psx_vram` across `(0x380, 0x100)` and `(0x3C0, 0x100)`.
+  - Bespoke Title Screen TIM artwork (`TITLE_IMG_NEW_GAME` / `TITLE_IMG_CONTINUE` in `title_menu.c`) intentionally left native PS1.
+
+## Current Priority Queue (Next Up)
+
+- [ ] **Verification** — Live in-game smoke test of an actual Tetra Master match (`ovl_0d/tm_game.c` board tiling, flips, arrows, blocks) and final Stage F2 regression sweep across battle HUD, Items/Abilities, and `F11` / `Shift+F11` / `F7` toggles.
+- [ ] **Optional UI Polish (Stage F3)** — Window borders, corners, scrollbars, and ATB/HP/MP gauge bars on `VRAM_UI_SHEET (0x3C0, 0x100)` (plus optional 4× upscale for Title Screen TIM artwork).
+- [ ] **Alpha Packaging & Launcher UX** — Integrate `tools/generate_hd_font.py` output into release/packaging (keeping `ff9_asset_importer.exe` strictly `KERNEL32.dll` + `msvcrt.dll` only) and run a clean-room end-to-end test from a fresh folder with no `mods/` directory.
 
 ## Planned / Up Next
 
