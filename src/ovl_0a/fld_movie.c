@@ -1,5 +1,8 @@
 #ifndef FLD_MOVIE_PLAY_ONLY
 #include "ovl_0a.h"
+#ifdef _WIN32
+#include "model_texture.h"
+#endif
 
 s32 fld_queueModelBundle(s32 uid) {
     s32 id;
@@ -93,6 +96,9 @@ s32 fld_loadModelBundle(s32 modelId) {
             ent[i].destX = x;
             ent[i].destY = y;
             file_setTimPos(img, cx, cy, x, y);
+#ifdef _WIN32
+            port_model_texture_image(modelId & 0xffff, i, (const void *)img);
+#endif
             file_loadTim(img);
         }
     }
@@ -125,6 +131,9 @@ s32 fld_loadModelBundle(s32 modelId) {
                 }
             }
             file_setTimPos(img, cx2, cy2, x2, y2);
+#ifdef _WIN32
+            port_model_texture_image(modelId & 0xffff, i, (const void *)img);
+#endif
             file_loadTim(img);
         }
     }
@@ -272,6 +281,21 @@ s32 fld_getModelTables(s32 modelId, s32 **outTex, s32 **outUv, s32 **outSpr) {
             *outTex = (s32 *)((u8 *)entry + entry->tableOffset);
             *outUv = *outTex + entry->texCount;
             *outSpr = *outUv + entry->texCount;
+#ifdef _WIN32
+            const WmTexInfo *pages = (const WmTexInfo *)*outTex;
+            const s16 (*offsets)[2] = (const s16 (*)[2])*outUv;
+            const FieldTexEnt *positions = (const FieldTexEnt *)*outSpr;
+            u32 j;
+            for (j = 0; j < entry->texCount; j++) {
+                const int tpage = pages[j].tpage;
+                const int x = tpage_getX(tpage) + offsets[j][0] / 2;
+                const int y = tpage_getY(tpage) + offsets[j][1];
+                const int strip = positions[j].srcX == x && positions[j].srcY == y &&
+                                  (positions[j].destX != x || positions[j].destY != y);
+                port_field_texture_layout((u16)modelId, j, tpage, pages[j].clut,
+                                          offsets[j][0], offsets[j][1], strip);
+            }
+#endif
             break;
         }
         entry++;

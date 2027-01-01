@@ -11,6 +11,9 @@
  * hands every packet to the GP0 decoder (gp0.c), which drives the active renderer backend.
  */
 #include <stdlib.h>
+#ifdef _WIN32
+#include "model_texture.h"
+#endif
 
 #include "psyq_port.h"
 #include "profile.h"
@@ -638,6 +641,9 @@ unsigned int psx_main_ot_n, psx_ot_slot, psx_ot_generation; /* generation: bumpe
 
 u32 *ClearOTagR(u32 *ot, int n) {
     if (n >= 0x1000) {
+#ifdef _WIN32
+        port_model_texture_ot_clear(ot);
+#endif
         psx_main_ot = (unsigned int *)ot; psx_main_ot_n = (unsigned int)n; ++psx_ot_generation;
         if (!ot_job_on) psx_ot_slot = (unsigned int)n; /* (a walk on the worker has it, with the table it began in) */
     }

@@ -33,6 +33,9 @@
  */
 #include "ovl_0b.h"
 #include "../src_equiv.h"
+#ifdef _WIN32
+#include "model_texture.h"
+#endif
 
 #define W(p, o) (*(u32 *)((u8 *)(p) + (o)))
 #define H(p, o) (*(u16 *)((u8 *)(p) + (o)))
@@ -89,6 +92,9 @@ static u8 *meshEmit(BtlModel *m, u32 meshIdx, u8 *out, s32 otOfs, s32 offsetVari
     if (m->prims == 0) {
         m->prims = (s32)out;
     }
+#ifdef _WIN32
+    const int model_id = port_battle_texture_model_id(m);
+#endif
     mesh = &m->header->meshes[meshIdx];
     ot = (u8 *)g_gameState->gameData->ot[g_gameState->gameData->drawBuf] - mesh->otBias * 4;
     if (offsetVariant) {
@@ -138,6 +144,10 @@ static u8 *meshEmit(BtlModel *m, u32 meshIdx, u8 *out, s32 otOfs, s32 offsetVari
         W(out, 0x14) = UV(w0 >> 16) | lo;
         W(out, 0x1C) = UV(w1 & 0xFFFF);
         W(out, 0x24) = UV(w1 >> 16);
+#ifdef _WIN32
+        if (model_id >= 0)
+            port_model_texture_packet(out, model_id, B(src, 0x13), m->texAnims);
+#endif
         meshLink(ot, z << 2, out, 9);
         out += 0x28;
     }
@@ -172,6 +182,10 @@ static u8 *meshEmit(BtlModel *m, u32 meshIdx, u8 *out, s32 otOfs, s32 offsetVari
         W(out, 0xC) = UV(w0 & 0xFFFF) | hi;
         W(out, 0x14) = UV(w0 >> 16) | lo;
         W(out, 0x1C) = UV(H(src, 0x10));
+#ifdef _WIN32
+        if (model_id >= 0)
+            port_model_texture_packet(out, model_id, B(src, 6), m->texAnims);
+#endif
         meshLink(ot, z & ~3, out, 7);
         out += 0x20;
     }
@@ -216,6 +230,10 @@ static u8 *meshEmit(BtlModel *m, u32 meshIdx, u8 *out, s32 otOfs, s32 offsetVari
         W(out, 0x18) = UV(w0 >> 16) | lo;
         W(out, 0x24) = UV(w1 & 0xFFFF);
         W(out, 0x30) = UV(w1 >> 16);
+#ifdef _WIN32
+        if (model_id >= 0)
+            port_model_texture_packet(out, model_id, B(src, 0x1D), m->texAnims);
+#endif
         meshLink(ot, z << 2, out, 0xC);
         out += 0x34;
     }
@@ -253,6 +271,10 @@ static u8 *meshEmit(BtlModel *m, u32 meshIdx, u8 *out, s32 otOfs, s32 offsetVari
         W(out, 0xC) = UV(H(src, 6)) | hi;
         W(out, 0x18) = UV(w0 & 0xFFFF) | lo;
         W(out, 0x24) = UV(w0 >> 16);
+#ifdef _WIN32
+        if (model_id >= 0)
+            port_model_texture_packet(out, model_id, B(src, 0x16), m->texAnims);
+#endif
         meshLink(ot, z & ~3, out, 9);
         out += 0x28;
     }

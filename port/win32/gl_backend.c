@@ -24,6 +24,7 @@
 #include "mod_registry.h"
 #include "mod_watch.h"
 #include "mod_worker.h"
+#include "model_texture.h"
 #include "tex_hash.h"
 #include "vram_dirty.h"
 #include "psx_wide.h"
@@ -330,6 +331,190 @@ static PFNGLSTENCILMASKPROC p_glStencilMask;
 static int initialized;
 static int backend_active;
 static int fbo_scale = 1;
+enum { MODEL_TIM_BUCKETS = 1024, MODEL_TAGS = 32768 };
+typedef struct {
+    int key;
+    uint16_t clut;
+    uint8_t depth, inferred;
+    int x, y, width, height;
+    unsigned short samples[1024];
+} ModelTim;
+typedef struct {
+    const void *packet, *animations;
+    unsigned epoch;
+    uint16_t model;
+    uint8_t slot;
+} ModelTexTag;
+typedef struct {
+    const void *ot;
+    unsigned epoch;
+    ModelTexTag tags[MODEL_TAGS];
+} ModelTexOT;
+
+static ModelTim model_tims[MODEL_TIM_BUCKETS][4];
+static ModelTexOT model_tex_ots[2];
+static unsigned model_tex_epoch;
+static int model_texture_paths;
+static int overrides_enabled = 1;
+
+static ModelTim *model_tim_lookup(int model, int slot, uint16_t clut, int insert) {
+    const int key = ((model << 8) | slot) + 1;
+    const unsigned index = (unsigned)(key * 31u + clut) & (MODEL_TIM_BUCKETS - 1);
+    ModelTim *bucket = model_tims[index];
+    for (int i = 0; i < 4; i++)
+        if ((bucket[i].key == key && bucket[i].clut == clut) || (insert && !bucket[i].key))
+            return &bucket[i];
+    return insert ? &bucket[(clut ^ slot) & 3] : NULL;
+}
+
+static const ModelTim *model_tim_find(int model, int slot, uint16_t clut) {
+    return model_tim_lookup(model, slot, clut, 0);
+}
+
+void port_model_texture_image(int model_id, int slot, const void *data) {
+    const uint8_t *tim = data;
+    if (!tim || (unsigned)model_id >= 65535 || (unsigned)slot > 255 ||
+        *(const uint32_t *)tim != 16)
+        return;
+    const unsigned flags = *(const uint32_t *)(tim + 4);
+    const unsigned depth = flags & 3;
+    if (!(flags & 8) || depth > 1)
+        return;
+    const uint8_t *img = tim + 8 + *(const uint32_t *)(tim + 8);
+    const uint16_t *palette = (const uint16_t *)(tim + 20);
+    const uint8_t *pixels = img + 12;
+    const int words = *(const int16_t *)(img + 8);
+    const int w = words * (4 >> depth), h = *(const int16_t *)(img + 10);
+    if (w <= 0 || h <= 0 || w > 256 || h > 256)
+        return;
+    uint16_t clut = (uint16_t)((*(const uint16_t *)(tim + 14) << 6) |
+                               (*(const uint16_t *)(tim + 12) >> 4));
+    ModelTim *entry = model_tim_lookup(model_id, slot, clut, 1);
+    entry->key = ((model_id << 8) | slot) + 1;
+    entry->clut = clut;
+    entry->depth = (uint8_t)depth;
+    entry->inferred = 0;
+    entry->x = *(const int16_t *)(img + 4);
+    entry->y = *(const int16_t *)(img + 6);
+    entry->width = w;
+    entry->height = h;
+    int i = 0;
+    for (int y = 2; y < h; y += 8)
+        for (int x = 2; x < w; x += 8) {
+            unsigned color = depth == 1 ? pixels[y * words * 2 + x]
+                                        : (pixels[y * words * 2 + x / 2] >> ((x & 1) * 4)) & 15u;
+            entry->samples[i++] = palette[color];
+        }
+}
+
+void port_field_texture_layout(int model_id, int slot, unsigned tpage, unsigned clut,
+                               int u, int v, int strip) {
+    const unsigned depth = (tpage >> 7) & 3;
+    ModelTim *existing = model_tim_lookup(model_id, slot, (uint16_t)clut, 0);
+    if (!psx_vram || depth > 1 || (existing && !existing->inferred))
+        return;
+    const int factor = 4 >> depth;
+    const int x = (int)(tpage & 15) * 64 + u / factor;
+    const int y = (int)((tpage >> 4) & 1) * 256 + v;
+    const int height = strip ? 32 : 128;
+    const int cx = (clut & 63) * 16, cy = clut >> 6;
+    if (x < 0 || y < 0 || x + 128 / factor > VRAM_W || y + height > VRAM_H ||
+        cy >= VRAM_H || cx + (depth ? 256 : 16) > VRAM_W)
+        return;
+    ModelTim *entry = model_tim_lookup(model_id, slot, (uint16_t)clut, 1);
+    entry->key = ((model_id << 8) | slot) + 1;
+    entry->clut = (uint16_t)clut;
+    entry->depth = (uint8_t)depth;
+    entry->inferred = 1;
+    entry->x = x;
+    entry->y = y;
+    entry->width = 128;
+    entry->height = height;
+    const uint16_t *palette = psx_vram + cy * VRAM_W + cx;
+    int i = 0;
+    for (int row = 2; row < height; row += 8)
+        for (int col = 2; col < 128; col += 8) {
+            unsigned word = psx_vram[(y + row) * VRAM_W + x + col / factor];
+            unsigned index = (word >> ((col % factor) * (16 / factor))) & (depth ? 255 : 15);
+            entry->samples[i++] = palette[index];
+        }
+}
+
+void port_model_texture_ot_clear(const void *ot) {
+    ModelTexOT *entry = &model_tex_ots[0];
+    if (model_tex_ots[1].ot == ot || (entry->ot != ot && model_tex_ots[1].epoch < entry->epoch))
+        entry = &model_tex_ots[1];
+    entry->ot = ot;
+    entry->epoch = ++model_tex_epoch;
+}
+
+static ModelTexOT *model_texture_ot(void) {
+    for (int i = 0; i < 2; i++)
+        if (model_tex_ots[i].ot == psx_main_ot && model_tex_ots[i].epoch)
+            return &model_tex_ots[i];
+    return NULL;
+}
+
+static unsigned model_tag_index(const void *packet) {
+    uintptr_t word = (uintptr_t)packet >> 2;
+    return (unsigned)((word * 2654435761u) >> 17);
+}
+
+void port_model_texture_packet(const void *packet, int model_id, int slot, const void *animations) {
+    if (!backend_active || !model_texture_paths || !overrides_enabled ||
+        (unsigned)model_id >= 65535 || (unsigned)slot > 255)
+        return;
+    ModelTexOT *ot = model_texture_ot();
+    if (!ot)
+        return;
+    unsigned index = model_tag_index(packet);
+    for (unsigned i = 0; i < 8; i++) {
+        ModelTexTag *tag = &ot->tags[(index + i) & (MODEL_TAGS - 1)];
+        if (tag->epoch != ot->epoch || tag->packet == packet) {
+            *tag = (ModelTexTag){packet, animations, ot->epoch, (uint16_t)model_id, (uint8_t)slot};
+            return;
+        }
+    }
+}
+
+static const ModelTexTag *model_texture_tag(void) {
+    ModelTexOT *ot = model_texture_ot();
+    if (!ot) return NULL;
+    unsigned index = model_tag_index(psx_gpu_packet);
+    for (unsigned i = 0; i < 8; i++) {
+        const ModelTexTag *tag = &ot->tags[(index + i) & (MODEL_TAGS - 1)];
+        if (tag->epoch != ot->epoch) break;
+        if (tag->packet == psx_gpu_packet) return tag;
+    }
+    return NULL;
+}
+
+static int model_tex_ram(const void *p, size_t bytes) {
+    uintptr_t address = (uintptr_t)p;
+    return address >= 0x10000000 && address < 0x10200000 && bytes <= 0x10200000 - address;
+}
+
+static int model_tex_animated(const uint8_t *set, int x0, int y0, int x1, int y1) {
+    if (!model_tex_ram(set, 4))
+        return 0;
+    unsigned count = *(const uint16_t *)set;
+    if (count > 256 || !model_tex_ram(set + 4, count * 20))
+        return 1;
+    for (unsigned i = 0; i < count; i++) {
+        const uint8_t *anim = set + 4 + i * 20;
+        unsigned n = anim[12];
+        const uint8_t *rects = *(const uint8_t *const *)(anim + 16);
+        if (!n || !model_tex_ram(rects, n * 12))
+            continue;
+        for (unsigned j = 0; j < n; j++) {
+            const int16_t *rect = (const int16_t *)(rects + j * 12);
+            if (x0 < rect[0] + rect[2] && y0 < rect[1] + rect[3] && x1 >= rect[0] && y1 >= rect[1])
+                return 1;
+        }
+    }
+    return 0;
+}
+
 static int shader_mode;
 static int widescreen_on;
 static const Gp0Backend *fallback_ops;
@@ -426,7 +611,6 @@ static int bg_ov_has_dump_ofs;
 static int bg_ov_dump_ofx, bg_ov_dump_ofy;
 static int bg_ov_layer_count;
 static int bg_emissive_on = 1;
-static int overrides_enabled = 1;
 static int fast_forward_on;
 static int interp_subframe_on;
 static float interp_subframe_ofs_x;
@@ -859,7 +1043,7 @@ static GLuint create_program(void) {
         "            texel = vec4(texture(u_tex, v_uv).rgb, 1.0);\n"
         "        } else if (u_is_override == 5) {\n"
         "            texel = texelFetch(u_page_array, ivec3(tc & 255, v_layer), 0);\n"
-        "        } else if (u_is_override == 2 || u_is_override == 6) {\n"
+        "        } else if (u_is_override == 2 || u_is_override == 6 || u_is_override == 7) {\n"
         "            texel = texture(u_tex, v_uv);\n"
         "        } else if (u_is_override != 0) {\n"
         "            vec2 uv = (vec2(tc & 255) + fract(v_uv)) / 256.0;\n"
@@ -871,12 +1055,13 @@ static GLuint create_program(void) {
         "        if (u_stp_pass == 1 && texel.a > 0.75) discard;\n"
         "        if (u_stp_pass == 2 && texel.a <= 0.75) discard;\n"
         "        if (u_stp_pass == 3 && texel.a < 0.5) discard;\n"
-        "        if (u_is_override == 6) texel.rgb = clamp(texel.rgb / texel.a, 0.0, 1.0);\n"
+        "        if (u_is_override == 7 && texel.a < 0.5) discard;\n"
+        "        if (u_is_override == 6 || u_is_override == 7) texel.rgb = clamp(texel.rgb / texel.a, 0.0, 1.0);\n"
         "        col = (u_raw != 0) ? texel.rgb : clamp(texel.rgb * v_color.rgb * (255.0 / 128.0), 0.0, 1.0);\n"
         "    } else {\n"
         "        col = v_color.rgb;\n"
         "    }\n"
-        "    if (u_bg_light_count > 0 && (u_is_override == 0 || u_is_override == 5)) {\n"
+        "    if (u_bg_light_count > 0 && (u_is_override == 0 || u_is_override == 5 || u_is_override == 7)) {\n"
         "        vec3 bounce = vec3(0.0);\n"
         "        int nlights = min(u_bg_light_count, 8);\n"
         "        for (int i = 0; i < nlights; i++) {\n"
@@ -1870,6 +2055,215 @@ static GLuint upload_bg_rgba(const uint8_t *rgba, int w, int h, int mipmapped) {
     }
     p_glBindTexture(GL_TEXTURE_2D, 0);
     return tex;
+}
+
+enum { MODEL_TEX_SLOTS = 96, MODEL_TEX_BUDGET = 48 * 1024 * 1024 };
+typedef struct {
+    uint32_t key, age;
+    ModJob *pending;
+    GLuint texture;
+    int width, height;
+    size_t bytes;
+} ModelTexture;
+typedef struct {
+    ModJob job;
+    ModelTexture *entry;
+    char path[MOD_REGISTRY_PATH_SIZE];
+    uint8_t *rgba;
+    int width, height;
+    ModelTim tim;
+} ModelTextureJob;
+
+static ModelTexture model_textures[MODEL_TEX_SLOTS];
+static uint32_t model_texture_age;
+static size_t model_texture_bytes;
+
+static void discard_model_texture(ModelTexture *entry) {
+    if (entry->texture) {
+        gl_backend_flush();
+        p_glDeleteTextures(1, &entry->texture);
+        model_texture_bytes -= entry->bytes;
+    }
+    memset(entry, 0, sizeof(*entry));
+}
+
+static ModelTexture *oldest_model_texture(const ModelTexture *keep) {
+    ModelTexture *oldest = NULL;
+    for (int i = 0; i < MODEL_TEX_SLOTS; i++) {
+        ModelTexture *entry = &model_textures[i];
+        if (entry != keep && !entry->pending && (!oldest || entry->age < oldest->age))
+            oldest = entry;
+    }
+    return oldest;
+}
+
+static void model_texture_clear(void) {
+    for (int i = 0; i < MODEL_TEX_SLOTS; i++)
+        discard_model_texture(&model_textures[i]);
+}
+
+static void model_texture_job_run(ModJob *base) {
+    ModelTextureJob *job = (ModelTextureJob *)base;
+    job->rgba = decode_bg_png(job->path, 0, 0, 1, &job->width, &job->height, NULL);
+}
+
+static void model_texture_job_discard(ModJob *base) {
+    ModelTextureJob *job = (ModelTextureJob *)base;
+    free(job->rgba);
+    free(job);
+}
+
+static int model_texture_layout_matches(const ModelTextureJob *job, int scale) {
+    int count = 0, error = 0;
+    for (int y = 2; y < job->tim.height; y += 8) {
+        for (int x = 2; x < job->tim.width; x += 8) {
+            const uint8_t *p = job->rgba + ((size_t)(y * scale + scale / 2) * job->width +
+                                           x * scale + scale / 2) * 4;
+            const unsigned short v = job->tim.samples[count++];
+            if (!v) {
+                error += p[3] > 192 ? 70 : 0;
+                continue;
+            }
+            if (p[3] < 64) {
+                error += 100;
+                continue;
+            }
+            for (int c = 0; c < 3; c++)
+                error += abs(p[c] * 255 / p[3] - ((v >> (c * 5)) & 31) * 255 / 31) / 3;
+        }
+    }
+    return count && error <= count * 42;
+}
+
+static void model_texture_job_complete(ModJob *base) {
+    ModelTextureJob *job = (ModelTextureJob *)base;
+    ModelTexture *entry = job->entry;
+    if (entry->pending == base) {
+        entry->pending = NULL;
+        const int scale = job->width / job->tim.width;
+        if (job->rgba && scale && scale * job->tim.width == job->width &&
+            job->height >= job->tim.height * scale && model_texture_layout_matches(job, scale)) {
+            const size_t bytes = (size_t)job->width * job->height * 4;
+            while (model_texture_bytes + bytes > MODEL_TEX_BUDGET) {
+                ModelTexture *victim = NULL;
+                for (int i = 0; i < MODEL_TEX_SLOTS; i++)
+                    if (model_textures[i].texture && (!victim || model_textures[i].age < victim->age))
+                        victim = &model_textures[i];
+                if (!victim) break;
+                discard_model_texture(victim);
+            }
+            if (model_texture_bytes + bytes <= MODEL_TEX_BUDGET) {
+                entry->texture = upload_bg_rgba(job->rgba, job->width, job->height, 0);
+                if (entry->texture) {
+                    entry->width = job->tim.width;
+                    entry->height = job->height / scale;
+                    entry->bytes = bytes;
+                    model_texture_bytes += bytes;
+                    port_log("gl_model_texture: loaded %s (%dx%d, UV %dx%d)\n",
+                             job->path, job->width, job->height, entry->width, entry->height);
+                }
+            }
+        } else if (job->rgba) {
+            port_log("gl_model_texture: native UV layout differs for %s\n", job->path);
+        }
+    }
+    model_texture_job_discard(base);
+}
+
+static int resolve_model_texture(int model, int slot, char path[MOD_REGISTRY_PATH_SIZE]) {
+    static const int categories[] = {2, 4, 3, 5, 1, 6};
+    char rel[96];
+    for (int i = 0; i < (int)(sizeof(categories) / sizeof(*categories)); i++) {
+        snprintf(rel, sizeof(rel), "models/%d/%d/%d_%d.png", categories[i], model, model, slot);
+        if (mod_registry_resolve(rel, path, MOD_REGISTRY_PATH_SIZE))
+            return 1;
+    }
+    if (!slot) {
+        snprintf(rel, sizeof(rel), "battlemap/battlemodel/6/%d/%d.png", model, model);
+        return mod_registry_resolve(rel, path, MOD_REGISTRY_PATH_SIZE);
+    }
+    return 0;
+}
+
+static ModelTexture *model_texture_get(const ModelTexTag *tag, const ModelTim *tim) {
+    const uint32_t key = ((uint32_t)tag->model << 8 | tag->slot) + 1;
+    for (int i = 0; i < MODEL_TEX_SLOTS; i++) {
+        ModelTexture *entry = &model_textures[i];
+        if (entry->key == key) {
+            entry->age = ++model_texture_age;
+            return entry->texture ? entry : NULL;
+        }
+    }
+    ModelTexture *entry = oldest_model_texture(NULL);
+    if (!entry) return NULL;
+    discard_model_texture(entry);
+    entry->key = key;
+    entry->age = ++model_texture_age;
+    char path[MOD_REGISTRY_PATH_SIZE];
+    if (!resolve_model_texture(tag->model, tag->slot, path))
+        return NULL;
+
+    ModelTextureJob *job = calloc(1, sizeof(*job));
+    if (!job) return NULL;
+    job->job.run = model_texture_job_run;
+    job->job.complete = model_texture_job_complete;
+    job->job.discard = model_texture_job_discard;
+    job->entry = entry;
+    job->tim = *tim;
+    strcpy(job->path, path);
+    entry->pending = &job->job;
+    mod_worker_submit(&job->job, 1);
+    return NULL;
+}
+
+static GLuint bind_model_texture(const Gp0Mode *mode, const Gp0Vtx *v, int n,
+                                 float *u, float *t) {
+    if (!backend_active || !overrides_enabled || !model_texture_paths ||
+        !ot_bg_active || mode->semi || gp0_state.twin_mask_x || gp0_state.twin_mask_y)
+        return 0;
+    const ModelTexTag *tag = model_texture_tag();
+    if (!tag)
+        return 0;
+    int factor = 4 >> mode->depth;
+    uint16_t clut = (uint16_t)((mode->clut_y << 6) | (mode->clut_x >> 4));
+    const ModelTim *tim = model_tim_find(tag->model, tag->slot, clut);
+    if (!tim || mode->depth != tim->depth)
+        return 0;
+
+    int min_x = INT_MAX, min_y = INT_MAX, max_x = INT_MIN, max_y = INT_MIN;
+    for (int i = 0; i < n; i++) {
+        int x = (mode->tx - tim->x) * factor + v[i].u;
+        int y = mode->ty - tim->y + v[i].v;
+        if (x < 0 || y < 0 || x > tim->width || y > tim->height)
+            return 0;
+        if (x < min_x) min_x = x;
+        if (x > max_x) max_x = x;
+        if (y < min_y) min_y = y;
+        if (y > max_y) max_y = y;
+        u[i] = fminf(x + 0.5f, tim->width - 0.5f);
+        t[i] = fminf(y + 0.5f, tim->height - 0.5f);
+    }
+    if (model_tex_animated(tag->animations, tim->x + min_x / factor, tim->y + min_y,
+                           tim->x + max_x / factor, tim->y + max_y))
+        return 0;
+    ModelTexture *entry = model_texture_get(tag, tim);
+    if (!entry || entry->width != tim->width || entry->height < tim->height)
+        return 0;
+    for (int i = 0; i < n; i++) {
+        u[i] /= entry->width;
+        t[i] /= entry->height;
+    }
+    return entry->texture;
+}
+
+void gl_backend_reload_model_texture(const char *path) {
+    int category, model;
+    if (sscanf(path, "models/%d/%d/", &category, &model) != 2 &&
+        sscanf(path, "battlemap/battlemodel/%d/%d/", &category, &model) != 2)
+        return;
+    for (int i = 0; i < MODEL_TEX_SLOTS; i++)
+        if (model_textures[i].key && (int)((model_textures[i].key - 1) >> 8) == model)
+            discard_model_texture(&model_textures[i]);
 }
 
 static int save_rgba_png(const char *path, int w, int h, const uint32_t *rgba) {
@@ -2969,7 +3363,7 @@ static inline BatchState capture_state(GLenum mode, int textured, int raw, int s
     s.raw = (textured && raw) ? 1 : 0;
     s.semi = semi ? 1 : 0;
     s.abr = semi ? (abr & 3) : 0;
-    s.is_override = (textured && is_override) ? 1 : 0;
+    s.is_override = (textured && is_override) ? (is_override == 7 ? 7 : 1) : 0;
     s.use_array = (textured && use_array) ? 1 : 0;
     s.check_mask = gp0_state.check_mask ? 1 : 0;
     s.set_mask = gp0_state.set_mask ? 1 : 0;
@@ -4018,6 +4412,7 @@ static void gl_poly(const Gp0Mode *m, const Gp0Vtx *v, int n) {
     GLuint tex = 0;
     int is_ov = 0;
     int tex_layer = -1;
+    float model_u[4], model_v[4];
     int is_fb_feedback = 0;
     int fb_src_x = 0, fb_src_y = 0, fb_src_w = 0, fb_src_h = 0;
     if (m->textured) {
@@ -4040,7 +4435,11 @@ static void gl_poly(const Gp0Mode *m, const Gp0Vtx *v, int n) {
                 }
             }
         }
-        if (is_fb_feedback &&
+        tex = bind_model_texture(m, v, n, model_u, model_v);
+        if (tex) {
+            is_ov = 7;
+            is_fb_feedback = 0;
+        } else if (is_fb_feedback &&
             capture_fb_sample(fb_src_x, fb_src_y, fb_src_w, fb_src_h, wide_native_mode()) &&
             fb_sample_tex != 0) {
             tex = fb_sample_tex;
@@ -4133,7 +4532,7 @@ static void gl_poly(const Gp0Mode *m, const Gp0Vtx *v, int n) {
     const int apply_bg_lights = (ot_bg_active && ot_bg_field_id >= 0 &&
                                  ot_bg_light_count > 0 &&
                                  !psx_ot_side && wd == 1 &&
-                                 !is_ov && !is_large_fade &&
+                                 (!is_ov || is_ov == 7) && !is_large_fade &&
                                  !(m->semi && (m->abr & 3) != 0));
     const int use_array = (m->textured && tex_layer >= 0);
     const uint8_t va = use_array ? (uint8_t)tex_layer : 255u;
@@ -4141,6 +4540,12 @@ static void gl_poly(const Gp0Mode *m, const Gp0Vtx *v, int n) {
 
     float fu[4] = { (float)v[0].u, (float)v[1].u, (float)v[2].u, (n == 4) ? (float)v[3].u : 0.0f };
     float fv[4] = { (float)v[0].v, (float)v[1].v, (float)v[2].v, (n == 4) ? (float)v[3].v : 0.0f };
+    if (is_ov == 7) {
+        for (int k = 0; k < n; k++) {
+            fu[k] = model_u[k];
+            fv[k] = model_v[k];
+        }
+    }
     if (is_fb_feedback) {
         int min_u = v[0].u, max_u = v[0].u;
         int min_v = v[0].v, max_v = v[0].v;
@@ -4833,8 +5238,14 @@ static void refresh_override_paths(void) {
     tex_override_dir_exists = mod_registry_next_path("textures/", &cursor, rel);
     cursor = 0;
     bg_override_dir_exists = mod_registry_next_path("backgrounds/", &cursor, rel);
+    cursor = 0;
+    model_texture_paths = mod_registry_next_path("models/", &cursor, rel);
+    if (!model_texture_paths) {
+        cursor = 0;
+        model_texture_paths = mod_registry_next_path("battlemap/battlemodel/6/", &cursor, rel);
+    }
     /* Initialize GDI+ on the GL thread before queuing image jobs. */
-    if (tex_override_dir_exists || bg_override_dir_exists)
+    if (tex_override_dir_exists || bg_override_dir_exists || model_texture_paths)
         ensure_gdiplus();
 }
 
@@ -7489,6 +7900,7 @@ static void async_stop(void) {
     mod_watch_reset();
     bg_cache_invalidate_all();
     tex_ov_cache_clear();
+    model_texture_clear();
 }
 
 void gl_backend_refresh_mods(void) {

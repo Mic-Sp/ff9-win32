@@ -239,7 +239,7 @@ static int is_audio_asset(const char *path) {
         || (n >= 10 && !_stricmp(path + n - 10, ".loop.json"));
 }
 
-enum IndexDepth { INDEX_SHALLOW, INDEX_RECURSIVE, INDEX_AUDIO };
+enum IndexDepth { INDEX_SHALLOW, INDEX_RECURSIVE, INDEX_AUDIO, INDEX_MODEL_TEXTURES };
 
 static int index_directory(Registry *r, int owner, const char *rel, const char *pattern, enum IndexDepth recursive) {
     char search[MOD_REGISTRY_PATH_SIZE], spec[MOD_REGISTRY_PATH_SIZE];
@@ -263,7 +263,9 @@ static int index_directory(Registry *r, int owner, const char *rel, const char *
         if (item.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
             if (recursive && !(item.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
                 ok = index_directory(r, owner, child, "*", recursive);
-        } else if (recursive != INDEX_AUDIO || is_audio_asset(child)) {
+        } else if ((recursive != INDEX_AUDIO || is_audio_asset(child)) &&
+                   (recursive != INDEX_MODEL_TEXTURES ||
+                    (strlen(child) >= 4 && !_stricmp(child + strlen(child) - 4, ".png")))) {
             ok = index_file(r, owner, child, &item);
         }
     } while (ok && FindNextFileA(dir, &item));
@@ -288,6 +290,8 @@ static int index_overrides(Registry *r) {
             continue;
         if (!index_directory(r, i, "models", "*.glb", INDEX_SHALLOW) ||
             !index_directory(r, i, "models", "*.json", INDEX_SHALLOW) ||
+            !index_directory(r, i, "models", "*", INDEX_MODEL_TEXTURES) ||
+            !index_directory(r, i, "battlemap/battlemodel/6", "*", INDEX_MODEL_TEXTURES) ||
             !index_directory(r, i, "textures", "*.png", INDEX_SHALLOW) ||
             !index_directory(r, i, "backgrounds", "*", INDEX_RECURSIVE) ||
             !index_directory(r, i, "audio", "*", INDEX_AUDIO) ||
@@ -609,6 +613,7 @@ static int watch_audio(const char *path) {
 
 static int watch_asset(const char *path) {
     return _strnicmp(path, "models/", 7) == 0 ||
+           _strnicmp(path, "battlemap/battlemodel/6/", 24) == 0 ||
            _strnicmp(path, "backgrounds/", 12) == 0 ||
            _strnicmp(path, "textures/", 9) == 0 || watch_audio(path);
 }

@@ -1401,6 +1401,30 @@ static void build_export_stem(const ImportContext *ctx, const UnityObj *obj,
     snprintf(out_stem, cap, "%s/%s", ctx->out_mod_dir, rel);
 }
 
+/* Unity's weapon textures live in p0data2 under BattleModel/6. Some
+ * model textures use a GEO name (or an FBM directory) for the same slot. */
+static void model_texture_stem(const ImportContext *ctx, const char *asset,
+                               char *stem, size_t capacity) {
+    const char *path = asset;
+    if (!_strnicmp(path, "assets/resources/", 17)) path += 17;
+    int category, model, used = 0;
+    if (sscanf(path, "models/%d/%d/%n", &category, &model, &used) != 2 || !used) {
+        used = 0;
+        if (sscanf(path, "battlemap/battlemodel/%d/%d/%n", &category, &model, &used) != 2 || !used)
+            return;
+    }
+    if (category < 1 || category > 6 || (unsigned)model >= 65535)
+        return;
+    const char *file = strrchr(path + used - 1, '/') + 1;
+    const char *suffix = strrchr(file, '_');
+    char *end;
+    long slot = strtol(suffix ? suffix + 1 : file, &end, 10);
+    if (end == (suffix ? suffix + 1 : file) || _stricmp(end, ".png") ||
+        (!suffix && (category != 6 || slot != model)) || (suffix && (unsigned long)slot > 255))
+        return;
+    snprintf(stem, capacity, "%s/models/%d/%d/%d_%ld", ctx->out_mod_dir, category, model, model, suffix ? slot : 0);
+}
+
 static int asset_matches(const ImportContext *ctx, const char *path, const char *name) {
     if (!ctx->filter_substr[0]) return 1;
     size_t len = strlen(ctx->filter_substr);
@@ -1621,6 +1645,7 @@ static void process_serialized_file(ImportContext *ctx, const uint8_t *sf, size_
                     if (want_tex) {
                         char stem[1024], png_path[1024];
                         build_export_stem(ctx, o, "textures", tex.name, stem, sizeof(stem));
+                        model_texture_stem(ctx, o->container_path, stem, sizeof(stem));
                         snprintf(png_path, sizeof(png_path), "%s.png", stem);
                         if (write_png_rgba8(png_path, (uint32_t)tex.width, (uint32_t)tex.height, rgba)) {
                             ctx->stat_tex_ok++;
@@ -1665,7 +1690,9 @@ static void process_serialized_file(ImportContext *ctx, const uint8_t *sf, size_
             /* Case B: Field Background .bgs layout or raw .bytes */
             int is_bgs = has_suffix(o->container_path, ".bgs") ||
                          has_suffix(o->container_path, ".bgs.bytes") || has_suffix(m_name, ".bgs");
-            if (is_bgs ? ctx->raw_field : ctx->dump_raw_bytes) {
+            const int is_model_tab = !_strnicmp(o->container_path, "assets/resources/models/geotexanim/", 35) &&
+                                     has_suffix(o->container_path, ".tab.bytes");
+            if (is_bgs ? ctx->raw_field : (ctx->dump_raw_bytes || (is_model_tab && ctx->import_textures))) {
                 char out_path[1024];
                 snprintf(out_path, sizeof(out_path), "%s.%s", stem, is_bgs ? "bgs" : "bytes");
                 if (write_binary_file(out_path, sbytes, slen)) {
@@ -2085,12 +2112,14 @@ int ff9_importer_autodetect_steam(FF9DetectedInstall *out) {
 
 /* Decide if a p0dataNN.bin file can be skipped fast based on selected categories */
 static int should_scan_bundle_name(const ImportContext *ctx, const wchar_t *fname) {
-    if (ctx->list_only || ctx->dump_raw_bytes || ctx->raw_field) return 1;
+    if (ctx->list_only || ctx->dump_raw_bytes) return 1;
     /* Parse number after "p0data" */
     if (_wcsnicmp(fname, L"p0data", 6) != 0) return 1;
     wchar_t *end = NULL;
     unsigned long num = wcstoul(fname + 6, &end, 10);
-    if (end == fname + 6) return 1;
+    if (end == fname + 6 || _wcsicmp(end, L".bin")) return 1;
+    if (num == 5) return 0;
+    if (ctx->raw_field) return 1;
 
     /* In FF9 Unity port:
      *   p0data11..19 = FieldMaps (.bgs + field background atlases)
@@ -2179,7 +2208,9 @@ int ff9_importer_run(const FF9ImportOptions *opts, FF9ImportProgressFn cb, void 
     } else {
         ctx.bundle_count = 1;
         ctx.bundle_index = 1;
-        process_p0data_bundle(&ctx, input_w);
+        const wchar_t *filename = wcsrchr(input_w, L'\\');
+        if (should_scan_bundle_name(&ctx, filename ? filename + 1 : input_w))
+            process_p0data_bundle(&ctx, input_w);
     }
 
     if (import_is_cancelled(&ctx)) {
@@ -2274,12 +2305,15 @@ int wmain(int argc, wchar_t **argv) {
             if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
                 wchar_t full[1024];
                 swprintf(full, 1024, L"%ls\\%ls", input_w, fd.cFileName);
-                process_p0data_bundle(&ctx, full);
+                if (should_scan_bundle_name(&ctx, fd.cFileName))
+                    process_p0data_bundle(&ctx, full);
             }
         } while (FindNextFileW(hfind, &fd));
         FindClose(hfind);
     } else {
-        process_p0data_bundle(&ctx, input_w);
+        const wchar_t *filename = wcsrchr(input_w, L'\\');
+        if (should_scan_bundle_name(&ctx, filename ? filename + 1 : input_w))
+            process_p0data_bundle(&ctx, input_w);
     }
 
     write_mod_manifest(&ctx);

@@ -1,4 +1,7 @@
 #include "ovl_0b.h"
+#ifdef _WIN32
+#include "model_texture.h"
+#endif
 
 #if VERSION_ES
 static const char s_btlDiscCoverText[32] = "CIERRA LA CUBIERTA DEL DISCO.\0qp";
@@ -815,6 +818,9 @@ loop:
                     tim = db_lookup(dst, DB_GET_AT, (texCount & 0xFFFF) | DB_TIM, 0);
                     clutX = clut_getX(pages[texCount].clut);
                     file_setTimPos(tim, clutX, clut_getY(pages[texCount].clut), texPos[texCount].x, texPos[texCount].y);
+#ifdef _WIN32
+                    port_model_texture_image(task->fileId & 0xffff, texCount, (const void *)tim);
+#endif
                     file_loadTim(tim);
                 }
                 break;
@@ -1131,6 +1137,9 @@ s32 btl_uploadModelTextures(Unk800AA958 *task, Unk800AA958Req *req, s32 slot, s3
                 texY = 0x1D0;
             }
             file_setTimPos(tim, VRAM_MODEL_CLUT_X, clutY, x, texY);
+#ifdef _WIN32
+            port_model_texture_image(te->modelId, texCount, (const void *)tim);
+#endif
             file_loadTim(tim);
             pages[texCount].tpage = getTPage(1, 0, x, texY);
             pages[texCount].clut = getClut(VRAM_MODEL_CLUT_X, clutY);
@@ -1450,6 +1459,9 @@ s32 btl_swapPartyModelStep(s32 slot, s32 flags) {
                     h = (texPos[j].y << 7) + 0x80;
                     x = (slot << 6) + 0xC0;
                     file_setTimPos(w, VRAM_MODEL_CLUT_X, y, x, h);
+#ifdef _WIN32
+                    port_model_texture_image(id & 0xffff, j, (const void *)w);
+#endif
                     file_loadTim(w);
                     pages[j].tpage = ((h & 0x100) >> 4) | (s16)(((x & 0x3FF) >> 6) | 0x80) | ((h & 0x200) << 2);
                     pages[j].clut = getClut(VRAM_MODEL_CLUT_X, y);

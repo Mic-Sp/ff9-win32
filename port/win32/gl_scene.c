@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include "gte.h"
 #include "native_mesh.h"
+#include "model_texture.h"
 #include "gl_scene.h"
 #include "gl_model.h"
 #include "gl_battle_interp.h"
@@ -385,11 +386,54 @@ static int record_field_mesh(GlSceneFrame *fr, const void **keys, uint8_t *suppr
     return suppress ? 1 : 0;
 }
 
+static void tag_field_textures(const NativeFieldMesh *m, const GameData *gd) {
+    if (!gl_backend_is_active())
+        return;
+    const BtlModel *mdl = m->model;
+    const ModelSlot *slot = find_field_slot(gd, mdl);
+    if (!slot && m->mirror && mdl->unk60)
+        slot = find_field_slot(gd, mdl->unk60);
+    if (!slot)
+        return;
+    const uint8_t *src = *(const uint8_t *const *)(m->group + 0x1c);
+    const uint8_t *packet = m->packets;
+    static const uint8_t src_size[] = {24, 20, 32, 24};
+    static const uint8_t pkt_size[] = {40, 32, 52, 40};
+    static const uint8_t slot_offset[] = {0x13, 6, 0x1d, 0x16};
+    for (int type = 0; type < 4; type++) {
+        unsigned count = *(const uint16_t *)(m->group + 2 + type * 2);
+        for (unsigned i = 0; i < count; i++) {
+            port_model_texture_packet(packet, (uint16_t)slot->modelId, src[slot_offset[type]],
+                                      slot->model->texAnims);
+            packet += pkt_size[type];
+            src += src_size[type];
+        }
+    }
+}
+
+int port_battle_texture_model_id(const void *model) {
+    if (!gl_backend_is_active() || !g_gameState || !g_gameState->gameData ||
+        g_gameState->mode != GS_MODE_BATTLE)
+        return -1;
+    const Battle *bt = g_gameState->gameData->ctx.battle;
+    if (!is_valid_psx_ptr(bt, sizeof(*bt)))
+        return -1;
+    for (int i = 0; i < 8; i++) {
+        const BtlUnit *unit = &bt->units[i];
+        if (unit->model == model)
+            return unit->modelId;
+        if (unit->weaponModel == model && is_valid_psx_ptr(unit->weapon, sizeof(WeaponEntry)))
+            return ((const WeaponEntry *)unit->weapon)->modelId;
+    }
+    return -1;
+}
+
 int port_native_field_mesh(const NativeFieldMesh *m) {
     if (!m || !m->model || !g_gameState || !g_gameState->gameData)
         return 0;
 
     const GameData *gd = g_gameState->gameData;
+    tag_field_textures(m, gd);
     if (gl_field_interp_in_subframe()) {
         if (!fld_interp_frame_copy.valid)
             return 0;

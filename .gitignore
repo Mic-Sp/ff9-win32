@@ -49,7 +49,7 @@
 __pycache__/
 *.py[cod]
 /fastvideo
-
+AGENTS.md
 
 # Mod assets (keep local, don't bloat git or commit game-derived textures)
 mods/models/*
