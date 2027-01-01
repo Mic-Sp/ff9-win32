@@ -58,6 +58,8 @@ mods/backgrounds/*
 /mods/mods_order.json
 /mods/_importer_test/
 mods/example_*
+mods/steam_imported/
+mods/moguri_imported/
 
 # Optional: keep folder structure in git
 !mods/models/.gitkeep

@@ -2125,6 +2125,7 @@ typedef struct {
     ModJob *pending;
     GLuint texture;
     int width, height;
+    int pixel_width, pixel_height;
     size_t bytes;
 } ModelTexture;
 typedef struct {
@@ -2134,7 +2135,7 @@ typedef struct {
     uint8_t *rgba;
     int width, height;
     ModelTim tim;
-    int arena, world, normalized_height;
+    int arena, world, world_width_step, normalized_height;
     int expected_width, expected_height;
 } ModelTextureJob;
 
@@ -2221,8 +2222,11 @@ static void model_texture_job_complete(ModJob *base) {
         entry->pending = NULL;
         const int scale = job->width / job->expected_width;
         const int layout_ok = job->rgba && (job->world
-            ? scale > 0 && job->width == scale * job->expected_width &&
-              job->height == scale * job->expected_height
+            ? job->world_width_step
+              ? job->width >= job->world_width_step && job->width % job->world_width_step == 0 &&
+                job->height >= job->expected_height && job->height % job->expected_height == 0
+              : scale > 0 && job->width == scale * job->expected_width &&
+                job->height == scale * job->expected_height
             : job->arena
             ? scale > 0 && job->width == scale * 256 && job->height == job->width
             : scale > 0 && scale * job->tim.width == job->width &&
@@ -2244,6 +2248,8 @@ static void model_texture_job_complete(ModJob *base) {
                     entry->width = job->expected_width;
                     entry->height = job->world ? job->expected_height :
                         job->normalized_height ? job->tim.height : job->height / scale;
+                    entry->pixel_width = job->width;
+                    entry->pixel_height = job->height;
                     entry->bytes = bytes;
                     model_texture_bytes += bytes;
                     port_log("%s: loaded %s (%dx%d, UV %dx%d)\n",
@@ -2274,7 +2280,11 @@ static int resolve_model_texture(int model, int slot, char path[MOD_REGISTRY_PAT
             snprintf(rel, sizeof(rel), "worldmap/%s_%d.png", file->stem, slot);
         else
             snprintf(rel, sizeof(rel), "worldmap/%s.png", file->stem);
-        return mod_registry_resolve(rel, path, MOD_REGISTRY_PATH_SIZE);
+        if (mod_registry_resolve(rel, path, MOD_REGISTRY_PATH_SIZE))
+            return 1;
+        return model == WORLD_TEXTURE_BASE + WORLD_SKY &&
+               mod_registry_resolve("worldmap/effectmodels/ex/kworldpackeffectsky.png",
+                                    path, MOD_REGISTRY_PATH_SIZE);
     }
     if (model >= BATTLE_BG_MODEL_BASE) {
         snprintf(rel, sizeof(rel), "battlebg/%d/%d.png", model - BATTLE_BG_MODEL_BASE, slot);
@@ -2342,9 +2352,12 @@ static ModelTexture *model_texture_get(const ModelTexTag *tag, const ModelTim *t
     if (tag->model >= WORLD_ACTOR_BASE) {
         job->expected_width = job->expected_height = 64;
     } else if (job->world) {
-        const WorldTextureFile *file = &world_texture_files[tag->model - WORLD_TEXTURE_BASE];
+        const int index = tag->model - WORLD_TEXTURE_BASE;
+        const WorldTextureFile *file = &world_texture_files[index];
         job->expected_width = file->width;
         job->expected_height = file->height;
+        /* The reference atlas includes the horizontal doubling of 8-bit tiles. */
+        job->world_width_step = index == WORLD_TERRAIN_ATLAS ? file->width / 2 : file->width;
     } else if (tim) {
         job->tim = *tim;
         job->expected_width = tim->width;
@@ -2562,13 +2575,17 @@ static GLuint bind_world_texture(const Gp0Mode *mode, const Gp0Vtx *v, int n,
     ModelTexture *entry = model_texture_get(&key, NULL);
     if (!entry)
         return 0;
+    const float inset_x = 0.5f * entry->width / entry->pixel_width;
+    const float inset_y = 0.5f * entry->height / entry->pixel_height;
     for (int i = 0; i < n; i++) {
-        /* Clamp inside each source rectangle, even when a UV names its outer edge.
-         * A bilinear footprint therefore cannot reach a neighbouring atlas tile. */
-        u[i] = (tile->atlas_x + tile->scale_x *
-                fminf(x[i] - tile->x * factor + 0.5f, tile->width - 0.5f)) / entry->width;
-        t[i] = 1.0f - (tile->atlas_y +
-                fminf(y[i] - tile->y + 0.5f, tile->height - 0.5f)) / entry->height;
+        /* Tile positions use the reference atlas. Clamp each edge by
+         * half a texel of the loaded image. */
+        const float local_x = tile->scale_x * (x[i] - tile->x * factor + 0.5f);
+        const float local_y = y[i] - tile->y + 0.5f;
+        u[i] = (tile->atlas_x + fminf(fmaxf(local_x, inset_x),
+                                     tile->scale_x * tile->width - inset_x)) / entry->width;
+        t[i] = 1.0f - (tile->atlas_y + fminf(fmaxf(local_y, inset_y),
+                                            tile->height - inset_y)) / entry->height;
     }
     return entry->texture;
 }

@@ -1418,29 +1418,30 @@ static void build_export_stem(const ImportContext *ctx, const UnityObj *obj,
 
 /* Unity's weapon textures live in p0data2 under BattleModel/6. Some
  * model textures use a GEO name (or an FBM directory) for the same slot. */
-static void model_texture_stem(const ImportContext *ctx, const char *asset,
-                               char *stem, size_t capacity) {
+static int model_texture_stem(const ImportContext *ctx, const char *asset,
+                              char *stem, size_t capacity) {
     const char *path = asset;
     if (!_strnicmp(path, "assets/resources/", 17)) path += 17;
     int category, model, used = 0;
     if (sscanf(path, "models/%d/%d/%n", &category, &model, &used) != 2 || !used) {
         used = 0;
         if (sscanf(path, "battlemap/battlemodel/%d/%d/%n", &category, &model, &used) != 2 || !used)
-            return;
+            return 0;
     }
     if (category < 1 || category > 6 || (unsigned)model >= 65535)
-        return;
+        return 0;
     const char *file = strrchr(path + used - 1, '/') + 1;
     const char *suffix = strrchr(file, '_');
     char *end;
     long slot = strtol(suffix ? suffix + 1 : file, &end, 10);
     if (end == (suffix ? suffix + 1 : file) || _stricmp(end, ".png") ||
         (!suffix && (category != 6 || slot != model)) || (suffix && (unsigned long)slot > 255))
-        return;
+        return 0;
     /* Trance Garnet's first two Steam pages are in body/head order. */
     if (category == 2 && model == 583 && suffix && slot <= 1)
         slot = 1 - slot;
     snprintf(stem, capacity, "%s/models/%d/%d/%d_%ld", ctx->out_mod_dir, category, model, model, suffix ? slot : 0);
+    return 1;
 }
 
 static const char *const steam_zidane_textures[] = {
@@ -1453,9 +1454,11 @@ static int battle_bg_texture_stem(const ImportContext *ctx, const char *asset,
     if (!_strnicmp(asset, "assets/resources/", 17)) asset += 17;
     if (_strnicmp(asset, prefix, sizeof(prefix) - 1)) return 0;
     unsigned id, slot;
+    char separator;
     int used = 0;
-    if (sscanf(asset + sizeof(prefix) - 1, "%3u/image%3u%n", &id, &slot, &used) != 2 ||
-        !used || id > 999 || slot > 255 || _stricmp(asset + sizeof(prefix) - 1 + used, ".png"))
+    if (sscanf(asset + sizeof(prefix) - 1, "%3u%cimage%3u%n", &id, &separator, &slot, &used) != 3 ||
+        !used || (separator != '/' && separator != '-') ||
+        id > 999 || slot > 255 || _stricmp(asset + sizeof(prefix) - 1 + used, ".png"))
         return 0;
     snprintf(stem, capacity, "%s/battlebg/%u/%u", ctx->out_mod_dir, id, slot);
     return 1;
@@ -2251,6 +2254,164 @@ static int is_moguri_streaming_dir(wchar_t *path) {
     return result;
 }
 
+/* Loose Memoria PNGs already use the exporter's row order. */
+static int copy_loose_png(ImportContext *ctx, const wchar_t *source, const char *asset,
+                          const char *name, const char *rel) {
+    if (!asset_matches(ctx, asset, name) && !asset_matches(ctx, rel, ""))
+        return 1;
+    if (ctx->list_only) {
+        printf("  [Loose PNG] name='%s' path='%s'\n", name, rel);
+        return 1;
+    }
+    char dest[1024];
+    int length = snprintf(dest, sizeof(dest), "%s/%s", ctx->out_mod_dir, rel);
+    wchar_t dest_w[1024];
+    if (length > 0 && (size_t)length < sizeof(dest) &&
+        MultiByteToWideChar(CP_UTF8, 0, dest, -1, dest_w, 1024)) {
+        ensure_parent_dirs(dest);
+        if (CopyFileW(source, dest_w, FALSE)) {
+            ctx->stat_tex_ok++;
+            snprintf(ctx->current_item, sizeof(ctx->current_item), "%.127s", name);
+            if ((ctx->stat_tex_ok % 32u) == 0u) import_notify(ctx, NULL);
+            return 1;
+        }
+    }
+    import_logf(ctx, 1, "Could not copy %ls to %s", source, dest);
+    return 0;
+}
+
+static int copy_world_pngs(ImportContext *ctx, const wchar_t *root, const wchar_t *folder,
+                            const wchar_t *pattern, const char *output_folder, const char *output_path) {
+    wchar_t source[2048];
+    swprintf(source, 2048, L"%ls\\%ls\\%ls", root, folder, pattern);
+    WIN32_FIND_DATAW fd;
+    HANDLE find = FindFirstFileW(source, &fd);
+    if (find == INVALID_HANDLE_VALUE) {
+        DWORD error = GetLastError();
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND)
+            return 1;
+        import_logf(ctx, 1, "Could not enumerate %ls (error %lu)", source, (unsigned long)error);
+        return 0;
+    }
+
+    int ok = 1;
+    do {
+        if (import_is_cancelled(ctx)) break;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        char name[1040], rel[1100];
+        if (!WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1, name, sizeof(name), NULL, NULL) ||
+            !has_suffix(name, ".png"))
+            continue;
+        if (output_path)
+            snprintf(rel, sizeof(rel), "%s", output_path);
+        else
+            snprintf(rel, sizeof(rel), "worldmap/%s/%s", output_folder, name);
+        swprintf(source, 2048, L"%ls\\%ls\\%ls", root, folder, fd.cFileName);
+        ok &= copy_loose_png(ctx, source, rel, name, rel);
+    } while (FindNextFileW(find, &fd));
+    if (!ctx->cancelled && GetLastError() != ERROR_NO_MORE_FILES) {
+        import_logf(ctx, 1, "Could not finish scanning %ls\\%ls", root, folder);
+        ok = 0;
+    }
+    FindClose(find);
+    return ok;
+}
+
+static int import_loose_worldmap(ImportContext *ctx, const wchar_t *root) {
+    int ok = 1;
+    for (size_t i = 0; i < sizeof(world_atlases) / sizeof(*world_atlases); i++) {
+        char png[64];
+        wchar_t name[64];
+        snprintf(png, sizeof(png), "%s.png", world_atlases[i].name);
+        utf8_to_wide_buf(png, name, 64);
+        ok &= copy_world_pngs(ctx, root, L"textures", name, NULL, world_atlases[i].path);
+    }
+    ok &= copy_world_pngs(ctx, root, L"textures", L"10_*.png", "textures", NULL);
+    ok &= copy_world_pngs(ctx, root, L"textures", L"11_*.png", "textures", NULL);
+    ok &= copy_world_pngs(ctx, root, L"materials", L"*.png", "materials", NULL);
+    wchar_t sky[2048];
+    swprintf(sky, 2048, L"%ls\\materials\\kworldpackeffectsky.png", root);
+    if (!file_exists_w(sky))
+        ok &= copy_world_pngs(ctx, root, L"effectmodels\\ex", L"kworldpackeffectsky.png",
+                              NULL, "worldmap/materials/kworldpackeffectsky.png");
+    return ok;
+}
+
+static const wchar_t arena_folder[] = L"battlemap\\battlemodel\\battlemap_all";
+
+static int copy_loose_model_textures(ImportContext *ctx, const wchar_t *root,
+                                     const wchar_t *folder, int depth, int arena) {
+    wchar_t source[2048];
+    swprintf(source, 2048, L"%ls\\%ls\\*", root, folder);
+    WIN32_FIND_DATAW fd;
+    HANDLE find = FindFirstFileW(source, &fd);
+    if (find == INVALID_HANDLE_VALUE) {
+        DWORD error = GetLastError();
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND)
+            return 1;
+        import_logf(ctx, 1, "Could not enumerate %ls (error %lu)", source, (unsigned long)error);
+        return 0;
+    }
+
+    int ok = 1;
+    do {
+        if (import_is_cancelled(ctx)) break;
+        const wchar_t *name = fd.cFileName;
+        wchar_t child[1024];
+        if (name[0] == L'.' || swprintf(child, 1024, L"%ls\\%ls", folder, name) < 0)
+            continue;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (depth)
+                ok &= copy_loose_model_textures(ctx, root, child, depth - 1, arena);
+            continue;
+        }
+        char utf8[1024], asset[1024], dest[1024];
+        if (!WideCharToMultiByte(CP_UTF8, 0, child, -1, utf8, sizeof(utf8), NULL, NULL))
+            continue;
+        sanitize_rel_path(utf8, asset, sizeof(asset));
+        _strlwr(asset);
+        if (!(arena ? battle_bg_texture_stem(ctx, asset, dest, sizeof(dest))
+                    : model_texture_stem(ctx, asset, dest, sizeof(dest))))
+            continue;
+
+        /* Prefer the nested Unity resource path over its flattened alias. */
+        if (arena && !_wcsnicmp(name, L"bbg_b", 5) && wcslen(name) > 8 && name[8] == L'-') {
+            wchar_t nested[MAX_PATH];
+            wcscpy(nested, name);
+            nested[8] = L'\\';
+            swprintf(source, 2048, L"%ls\\%ls\\%ls", root, folder, nested);
+            if (file_exists_w(source))
+                continue;
+        }
+        swprintf(source, 2048, L"%ls\\%ls", root, child);
+        char rel[sizeof(dest) + sizeof(".png")];
+        snprintf(rel, sizeof(rel), "%s.png", dest + strlen(ctx->out_mod_dir) + 1);
+        ok &= copy_loose_png(ctx, source, asset, strrchr(asset, '/') + 1, rel);
+    } while (FindNextFileW(find, &fd));
+    if (!ctx->cancelled && GetLastError() != ERROR_NO_MORE_FILES) {
+        import_logf(ctx, 1, "Could not finish scanning %ls\\%ls", root, folder);
+        ok = 0;
+    }
+    FindClose(find);
+    return ok;
+}
+
+static int find_loose_resources(const ImportContext *ctx, const wchar_t *streaming, wchar_t root[2048]) {
+    swprintf(root, 2048, L"%ls\\Assets\\Resources", streaming);
+    wchar_t path[2048];
+    const wchar_t *folders[] = {L"worldmap", L"Models", arena_folder};
+    const int selected[] = {ctx->import_worldmap, ctx->import_models, ctx->import_battlebg};
+    for (size_t i = 0; i < sizeof(folders) / sizeof(*folders); i++) {
+        if (!selected[i] && !ctx->list_only)
+            continue;
+        swprintf(path, 2048, L"%ls\\%ls", root, folders[i]);
+        if (dir_exists_w(path))
+            return 1;
+    }
+    root[0] = L'\0';
+    return 0;
+}
+
 static int scan_import_source(ImportContext *ctx, const wchar_t *input) {
     wchar_t path[1024];
     DWORD len = GetFullPathNameW(input, 1024, path, NULL);
@@ -2294,18 +2455,32 @@ static int scan_import_source(ImportContext *ctx, const wchar_t *input) {
         *name = L'\0';
         moguri_overlay = 1;
     }
-    if (ctx->moguri_overlay_only && !is_moguri_streaming_dir(streaming)) {
+    wchar_t loose_resources[2048] = {0};
+    const int want_loose = ctx->is_moguri &&
+        (ctx->import_worldmap || ctx->import_models || ctx->import_battlebg || ctx->list_only);
+    if (want_loose)
+        find_loose_resources(ctx, streaming, loose_resources);
+    if ((ctx->moguri_overlay_only && !loose_resources[0] && !is_moguri_streaming_dir(streaming)) ||
+        (want_loose && !loose_resources[0] && !moguri_overlay)) {
+        int found_streaming = 0;
         for (size_t i = 0; i < sizeof(moguri_folders) / sizeof(*moguri_folders); i++) {
             swprintf(probe, 2048, L"%ls\\%ls\\StreamingAssets", game_dir, moguri_folders[i]);
-            if (wcslen(probe) < 1024 && dir_exists_w(probe)) {
+            if (wcslen(probe) >= 1024 || !dir_exists_w(probe)) continue;
+            if (ctx->moguri_overlay_only && !found_streaming)
                 wcscpy(streaming, probe);
+            found_streaming = 1;
+            if (!want_loose)
+                break;
+            if (find_loose_resources(ctx, probe, loose_resources)) {
+                if (ctx->moguri_overlay_only)
+                    wcscpy(streaming, probe);
                 break;
             }
         }
-        if (!is_moguri_streaming_dir(streaming)) {
-            import_logf(ctx, 1, "Overlay mode requires a dedicated Moguri StreamingAssets folder.");
-            return 0;
-        }
+    }
+    if (ctx->moguri_overlay_only && !loose_resources[0] && !is_moguri_streaming_dir(streaming)) {
+        import_logf(ctx, 1, "Overlay mode requires a dedicated Moguri StreamingAssets folder.");
+        return 0;
     }
 
     swprintf(probe, 2048, L"%ls\\p0data*.bin", streaming);
@@ -2368,7 +2543,7 @@ static int scan_import_source(ImportContext *ctx, const wchar_t *input) {
             }
         }
     }
-    if (find == INVALID_HANDLE_VALUE && !base_battle[0] && !world_bundle[0] && !resources[0]) {
+    if (find == INVALID_HANDLE_VALUE && !base_battle[0] && !world_bundle[0] && !resources[0] && !loose_resources[0]) {
         import_logf(ctx, 1, "No p0data*.bin archives found in %ls", streaming);
         free(files);
         return 0;
@@ -2381,7 +2556,8 @@ static int scan_import_source(ImportContext *ctx, const wchar_t *input) {
             }
         }
     }
-    ctx->bundle_count = count + (base_battle[0] != 0) + (world_bundle[0] != 0) + (resources[0] != 0);
+    ctx->bundle_count = count + (base_battle[0] != 0) + (world_bundle[0] != 0) +
+                        (resources[0] != 0) + (loose_resources[0] != 0);
     for (uint32_t i = 0; i < count && !import_is_cancelled(ctx); i++) {
         ctx->bundle_index++;
         swprintf(probe, 2048, L"%ls\\%ls", streaming, files[i]);
@@ -2399,6 +2575,22 @@ static int scan_import_source(ImportContext *ctx, const wchar_t *input) {
     if (resources[0] && !import_is_cancelled(ctx)) {
         ctx->bundle_index++;
         process_unity_file(ctx, resources);
+    }
+    if (loose_resources[0] && !import_is_cancelled(ctx)) {
+        ctx->bundle_index++;
+        ctx->object_index = ctx->object_count = 0;
+        snprintf(ctx->current_bundle, sizeof(ctx->current_bundle), "Loose Moguri textures");
+        import_notify(ctx, NULL);
+        int ok = 1;
+        if (ctx->import_models || ctx->list_only)
+            ok &= copy_loose_model_textures(ctx, loose_resources, L"Models", 2, 0);
+        if (ctx->import_battlebg || ctx->list_only)
+            ok &= copy_loose_model_textures(ctx, loose_resources, arena_folder, 1, 1);
+        if (ctx->import_worldmap || ctx->list_only) {
+            swprintf(probe, 2048, L"%ls\\worldmap", loose_resources);
+            ok &= import_loose_worldmap(ctx, probe);
+        }
+        return ok;
     }
     return 1;
 }
