@@ -1,0 +1,24 @@
+{
+  "field_id": 1251,
+  "camera_id": 0,
+  "dump_ofx": 336,
+  "dump_ofy": 240,
+  "has_overlay_mask": true,
+  "atlases": [
+    {"id": 0, "file": "bg_atlas_0.png", "width": 1024, "height": 3712, "padding": 4}
+  ],
+  "layers": [
+    {"index": 0, "atlas": 0, "rect": [4, 948, 736, 352], "ot_slot": 4043, "semi": 0, "abr": 0, "origin_x": -184, "origin_y": -72, "width": 368, "height": 176, "tiles": 111, "overlay": 0, "overlay_tiles": 111, "rel_x": 0, "rel_y": 0, "rel_ot": 0, "dynamic": true},
+    {"index": 1, "atlas": 0, "rect": [4, 1308, 736, 352], "ot_slot": 4043, "semi": 0, "abr": 0, "origin_x": -184, "origin_y": -72, "width": 368, "height": 176, "tiles": 111, "overlay": 1, "overlay_tiles": 111, "rel_x": 0, "rel_y": 0, "rel_ot": 0, "dynamic": true},
+    {"index": 2, "atlas": 0, "rect": [4, 1668, 736, 352], "ot_slot": 4043, "semi": 0, "abr": 0, "origin_x": -184, "origin_y": -72, "width": 368, "height": 176, "tiles": 111, "overlay": 2, "overlay_tiles": 111, "rel_x": 0, "rel_y": 0, "rel_ot": 0, "dynamic": true},
+    {"index": 3, "atlas": 0, "rect": [4, 2028, 736, 352], "ot_slot": 4043, "semi": 0, "abr": 0, "origin_x": -184, "origin_y": -72, "width": 368, "height": 176, "tiles": 111, "overlay": 3, "overlay_tiles": 111, "rel_x": 0, "rel_y": 0, "rel_ot": 0, "dynamic": true},
+    {"index": 4, "atlas": 0, "rect": [4, 2388, 736, 352], "ot_slot": 4043, "semi": 0, "abr": 0, "origin_x": -184, "origin_y": -72, "width": 368, "height": 176, "tiles": 111, "overlay": 4, "overlay_tiles": 111, "rel_x": 0, "rel_y": 0, "rel_ot": 0, "dynamic": true},
+    {"index": 5, "atlas": 0, "rect": [4, 2748, 736, 352], "ot_slot": 4043, "semi": 0, "abr": 0, "origin_x": -184, "origin_y": -72, "width": 368, "height": 176, "tiles": 111, "overlay": 5, "overlay_tiles": 111, "rel_x": 0, "rel_y": 0, "rel_ot": 0, "dynamic": true},
+    {"index": 6, "atlas": 0, "rect": [4, 3108, 736, 352], "ot_slot": 4043, "semi": 0, "abr": 0, "origin_x": -184, "origin_y": -72, "width": 368, "height": 176, "tiles": 111, "overlay": 6, "overlay_tiles": 111, "rel_x": 0, "rel_y": 0, "rel_ot": 0, "dynamic": true},
+    {"index": 7, "atlas": 0, "rect": [4, 3636, 96, 64], "ot_slot": 343, "semi": 0, "abr": 0, "origin_x": -88, "origin_y": 104, "width": 48, "height": 32, "tiles": 6, "overlay": 7, "overlay_tiles": 6, "rel_x": 0, "rel_y": 0, "rel_ot": 0},
+    {"index": 8, "atlas": 0, "rect": [492, 3468, 448, 64], "ot_slot": 8, "semi": 1, "abr": 1, "origin_x": -120, "origin_y": -24, "width": 224, "height": 32, "tiles": 28, "overlay": 8, "overlay_tiles": 28, "rel_x": 0, "rel_y": 0, "rel_ot": 0},
+    {"index": 9, "atlas": 0, "rect": [4, 3468, 480, 160], "ot_slot": 52, "semi": 1, "abr": 2, "origin_x": -120, "origin_y": -40, "width": 240, "height": 80, "tiles": 63, "overlay": 9, "overlay_tiles": 63, "rel_x": 0, "rel_y": 0, "rel_ot": 0},
+    {"index": 10, "atlas": 0, "rect": [4, 492, 736, 448], "ot_slot": 943, "semi": 0, "abr": 0, "origin_x": -184, "origin_y": -88, "width": 368, "height": 224, "tiles": 154, "overlay": 10, "overlay_tiles": 154, "rel_x": 0, "rel_y": 0, "rel_ot": 0},
+    {"index": 11, "atlas": 0, "rect": [4, 4, 736, 480], "ot_slot": 4088, "semi": 0, "abr": 0, "origin_x": -184, "origin_y": -136, "width": 368, "height": 240, "tiles": 298, "overlay": 11, "overlay_tiles": 298, "rel_x": 0, "rel_y": 0, "rel_ot": 0}
+  ]
+}

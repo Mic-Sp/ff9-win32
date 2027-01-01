@@ -8,6 +8,8 @@
 #include "ovl_0c.h"
 #include "port_hw.h"
 #include "native_mesh.h"
+#include "model_texture.h"
+#include <stddef.h>
 
 void o0c_wm_projectMesh(ModelObj *arg0, u8 arg1);
 
@@ -60,11 +62,36 @@ PORT_OVERLAY_CODE(0c) void o0c_wm_projectMesh(ModelObj *arg0, u8 arg1) {
 /* a world map model's mesh group just drawn (wm_drawMesh, wm_drawMeshClipY): its packets, the half of the group's
  * buffer for the frame buffer drawn into, registered as a model's (render.c: in stereo one depth, not grown) */
 void port_model_packets(const void *lo, const void *hi);
-void port_wm_mesh_packets(ModelObj *model, u8 group) {
-    u8 *m = (u8 *)model;
-    u8 *grp = *(u8 **)(*(u8 **)(m + 8) + 0x10) + group * 0x28;
-    u8 *pkt = *(u8 **)(*(u8 **)(m + 0x44) + group * 12 + 4);
-    u16 half = *(u16 *)grp;
+void port_wm_mesh_packets(ModelObj *model, u8 group, int model_id, int actor_type) {
+    const WmModelGroup *grp = &model->model->groups[group];
+    u8 *pkt = model->groupOut[group].prims;
+    const u16 half = grp->packetSize;
     if (g_gameState->gameData->drawBuf != 0) pkt += half;
     port_model_packets(pkt, pkt + half);
+#ifdef _WIN32
+    /* Alternate Chocobo colours are runtime PS1 CLUT replacements. */
+    if (!port_world_model_textures_enabled() ||
+        (actor_type >= WM_ACTOR_CHOCOBO0 && actor_type <= WM_ACTOR_CHOCOBO4 &&
+         (actor_type != WM_ACTOR_CHOCOBO0 || g_worldMountPaletteOverride > 1)))
+        return;
+    const struct {
+        unsigned count, source_size, packet_size, slot_offset;
+    } textured[] = {
+        {grp->ft4Count, sizeof(WmSrcFT4), sizeof(POLY_FT4), offsetof(WmSrcFT4, texture)},
+        {grp->ft3Count, sizeof(WmSrcFT3), sizeof(POLY_FT3), offsetof(WmSrcFT3, texture)},
+        {grp->gt4Count, sizeof(WmSrcGT4), sizeof(POLY_GT4), offsetof(WmSrcGT4, texture)},
+        {grp->gt3Count, sizeof(WmSrcGT3), sizeof(POLY_GT3), offsetof(WmSrcGT3, texture)},
+    };
+    const u8 *src = grp->prims;
+    for (size_t kind = 0; kind < sizeof(textured) / sizeof(*textured); kind++) {
+        for (unsigned i = 0; i < textured[kind].count; i++) {
+            port_world_model_texture_packet(pkt, (u16)model_id, src[textured[kind].slot_offset]);
+            pkt += textured[kind].packet_size;
+            src += textured[kind].source_size;
+        }
+    }
+#else
+    (void)model_id;
+    (void)actor_type;
+#endif
 }

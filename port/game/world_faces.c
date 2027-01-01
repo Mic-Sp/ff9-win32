@@ -13,6 +13,7 @@
 #include "ovl_0c.h"
 #include "port_hw.h"
 #include "native_mesh.h"
+#include "model_texture.h"
 #include "psx_wide.h"
 #include <stdint.h>
 
@@ -209,6 +210,9 @@ static inline __attribute__((always_inline)) s32 wf_mesh(u8 *o, s32 pkt, s32 ot,
             uv1 = (((uv1 & 0xFEFE) >> 1) | tp) + b;
             uv2 = ((uv2 & 0xFEFE) >> 1) + b;
         } else {
+#ifdef _WIN32
+            port_world_terrain_lod_packet(p, f + 1);
+#endif
             uv0 = ((uv0 & 0xFEFE) >> 1) | ((uv0 & 0xFFFF0000) - 0x10000);
             uv1 = ((uv1 & 0xFEFE) >> 1) | (uv1 & 0xFE7F0000);
             uv2 = (uv2 & 0xFEFE) >> 1;

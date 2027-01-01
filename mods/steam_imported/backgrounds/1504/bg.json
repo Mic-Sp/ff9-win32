@@ -1,0 +1,15 @@
+{
+  "field_id": 1504,
+  "camera_id": 0,
+  "dump_ofx": 408,
+  "dump_ofy": 264,
+  "has_overlay_mask": true,
+  "atlases": [
+    {"id": 0, "file": "bg_atlas_0.png", "width": 2048, "height": 1344, "padding": 4}
+  ],
+  "layers": [
+    {"index": 0, "atlas": 0, "rect": [4, 4, 1024, 640], "ot_slot": 3798, "semi": 1, "abr": 1, "origin_x": -256, "origin_y": -160, "width": 512, "height": 320, "tiles": 399, "overlay": 0, "overlay_tiles": 399, "rel_x": 0, "rel_y": 0, "rel_ot": 0},
+    {"index": 1, "atlas": 0, "rect": [1036, 652, 192, 384], "ot_slot": 298, "semi": 0, "abr": 0, "origin_x": -256, "origin_y": -112, "width": 96, "height": 192, "tiles": 43, "overlay": 1, "overlay_tiles": 43, "rel_x": 0, "rel_y": 0, "rel_ot": 0},
+    {"index": 2, "atlas": 0, "rect": [4, 652, 1024, 640], "ot_slot": 4088, "semi": 0, "abr": 0, "origin_x": -256, "origin_y": -160, "width": 512, "height": 320, "tiles": 617, "overlay": 2, "overlay_tiles": 617, "rel_x": 0, "rel_y": 0, "rel_ot": 0}
+  ]
+}

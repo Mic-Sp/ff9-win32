@@ -1,0 +1,13 @@
+{
+  "field_id": 2934,
+  "camera_id": 0,
+  "dump_ofx": 312,
+  "dump_ofy": 356,
+  "has_overlay_mask": true,
+  "atlases": [
+    {"id": 0, "file": "bg_atlas_0.png", "width": 1024, "height": 832, "padding": 4}
+  ],
+  "layers": [
+    {"index": 0, "atlas": 0, "rect": [4, 4, 640, 800], "ot_slot": 3967, "semi": 0, "abr": 0, "origin_x": -160, "origin_y": -252, "width": 320, "height": 400, "tiles": 500, "overlay": 0, "overlay_tiles": 500, "rel_x": 0, "rel_y": 0, "rel_ot": 0}
+  ]
+}

@@ -66,7 +66,8 @@ static void apply_change(const char *path, void *ctx) {
         } else if (end != name && *end == '/') {
             gl_backend_reload_model_texture(path);
         }
-    } else if (!_strnicmp(path, "battlemap/battlemodel/6/", 24) || !_strnicmp(path, "battlebg/", 9)) {
+    } else if (!_strnicmp(path, "battlemap/battlemodel/6/", 24) || !_strnicmp(path, "battlebg/", 9) ||
+               !_strnicmp(path, "worldmap/", 9)) {
         gl_backend_reload_model_texture(path);
     } else if (_strnicmp(path, "backgrounds/", 12) == 0) {
         const char *file = strrchr(path, '/') + 1;

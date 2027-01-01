@@ -1450,6 +1450,20 @@ static int battle_bg_texture_stem(const ImportContext *ctx, const char *asset,
     return 1;
 }
 
+static const struct {
+    const char *name, *path;
+} world_atlases[] = {
+    {"res(1_24)_terrain", "worldmap/atlases/terrain.png"},
+    {"res(1_24)_objects", "worldmap/atlases/objects.png"},
+};
+
+static int active_world_texture(const char *path) {
+    return has_suffix(path, ".png") &&
+           (!_strnicmp(path, "textures/", 9) ||
+            (!_strnicmp(path, "materials/", 10) && !has_suffix(path, "_clut.png")) ||
+            !_strnicmp(path, "effectmodels/", 13));
+}
+
 static int asset_matches(const ImportContext *ctx, const char *path, const char *name) {
     if (!ctx->filter_substr[0]) return 1;
     size_t len = strlen(ctx->filter_substr);
@@ -1635,10 +1649,23 @@ static void process_serialized_file(ImportContext *ctx, const uint8_t *sf, size_
         char m_name[256] = {0};
         memcpy(m_name, obuf + 4, nlen < 255 ? nlen : 255);
         char loose_rel[64] = {0};
+        const char world_prefix[] = "assets/resources/worldmap/";
+        int world_texture = o->class_id == 28 &&
+                            !_strnicmp(o->container_path, world_prefix, sizeof(world_prefix) - 1);
+        if (!ctx->list_only && world_texture &&
+            !active_world_texture(o->container_path + sizeof(world_prefix) - 1))
+            continue;
         if (loose && o->class_id == 28) {
             for (unsigned slot = 0; slot < sizeof(steam_zidane_textures) / sizeof(*steam_zidane_textures); slot++)
                 if (!_stricmp(m_name, steam_zidane_textures[slot]))
                     snprintf(loose_rel, sizeof(loose_rel), "models/2/5414/db_%u.png", slot);
+            for (size_t j = 0; j < sizeof(world_atlases) / sizeof(*world_atlases); j++) {
+                if (!_stricmp(m_name, world_atlases[j].name)) {
+                    snprintf(loose_rel, sizeof(loose_rel), "%s", world_atlases[j].path);
+                    world_texture = 1;
+                    break;
+                }
+            }
         }
         if (loose && !ctx->list_only && !loose_rel[0]) continue;
 
@@ -1678,6 +1705,9 @@ static void process_serialized_file(ImportContext *ctx, const uint8_t *sf, size_
                     }
                     if (want_tex) {
                         char png_path[1024];
+                        if ((world_texture || !_strnicmp(o->container_path, "assets/resources/models/5/", 26)) &&
+                            tex.texture_format != UTEX_RGB24)
+                            dilate_layer_rgb(rgba, (size_t)tex.width * 4, tex.width, tex.height);
                         if (loose) {
                             snprintf(png_path, sizeof(png_path), "%s/%s", ctx->out_mod_dir, loose_rel);
                         } else {
@@ -2225,27 +2255,28 @@ static int scan_import_source(ImportContext *ctx, const wchar_t *input) {
     swprintf(probe, 2048, L"%ls\\p0data*.bin", streaming);
     WIN32_FIND_DATAW fd;
     HANDLE find = FindFirstFileW(probe, &fd);
-    if (find == INVALID_HANDLE_VALUE) {
-        import_logf(ctx, 1, "No p0data*.bin archives found in %ls", streaming);
-        return 0;
-    }
     wchar_t (*files)[260] = (wchar_t (*)[260])calloc(128, sizeof(*files));
     if (!files) {
-        FindClose(find);
+        if (find != INVALID_HANDLE_VALUE) FindClose(find);
         return 0;
     }
     uint32_t count = 0;
-    do {
-        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && count < 128 &&
-            should_scan_bundle_name(ctx, fd.cFileName))
-            wcscpy(files[count++], fd.cFileName);
-    } while (FindNextFileW(find, &fd));
-    FindClose(find);
+    if (find != INVALID_HANDLE_VALUE) {
+        do {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && count < 128 &&
+                should_scan_bundle_name(ctx, fd.cFileName))
+                wcscpy(files[count++], fd.cFileName);
+        } while (FindNextFileW(find, &fd));
+        FindClose(find);
+    }
 
-    wchar_t resources[2048] = {0}, base_battle[2048] = {0};
+    wchar_t resources[2048] = {0}, base_battle[2048] = {0}, world_bundle[2048] = {0};
     if (ctx->import_textures || ctx->list_only) {
-        if (asset_matches(ctx, "models/2/5414/db_0.png", steam_zidane_textures[0]) ||
-            asset_matches(ctx, "models/2/5414/db_1.png", steam_zidane_textures[1])) {
+        int scan_resources = asset_matches(ctx, "models/2/5414/db_0.png", steam_zidane_textures[0]) ||
+                             asset_matches(ctx, "models/2/5414/db_1.png", steam_zidane_textures[1]);
+        for (size_t i = 0; i < sizeof(world_atlases) / sizeof(*world_atlases); i++)
+            scan_resources |= asset_matches(ctx, world_atlases[i].path, world_atlases[i].name);
+        if (scan_resources) {
             static const wchar_t *locations[] = {L"x64\\FF9_Data", L"x86\\FF9_Data", L"FF9_Data"};
             for (size_t i = 0; i < sizeof(locations) / sizeof(*locations); i++) {
                 swprintf(probe, 2048, L"%ls\\%ls\\resources.assets", game_dir, locations[i]);
@@ -2262,9 +2293,37 @@ static int scan_import_source(ImportContext *ctx, const wchar_t *input) {
                 if (file_exists_w(probe))
                     wcscpy(base_battle, probe);
             }
+            swprintf(probe, 2048, L"%ls\\p0data3.bin", streaming);
+            if (!file_exists_w(probe)) {
+                swprintf(probe, 2048, L"%ls\\StreamingAssets\\p0data3.bin", game_dir);
+                if (file_exists_w(probe))
+                    wcscpy(world_bundle, probe);
+            }
+        } else if (ctx->is_moguri) {
+            static const wchar_t *const moguri_dirs[] = {L"MoguriMain", L"MoguriFiles", L"Moguri"};
+            for (size_t i = 0; i < sizeof(moguri_dirs) / sizeof(*moguri_dirs); i++) {
+                swprintf(probe, 2048, L"%ls\\%ls\\StreamingAssets\\p0data3.bin", game_dir, moguri_dirs[i]);
+                if (file_exists_w(probe)) {
+                    wcscpy(world_bundle, probe);
+                    break;
+                }
+            }
         }
     }
-    ctx->bundle_count = count + (base_battle[0] != 0) + (resources[0] != 0);
+    if (find == INVALID_HANDLE_VALUE && !base_battle[0] && !world_bundle[0] && !resources[0]) {
+        import_logf(ctx, 1, "No p0data*.bin archives found in %ls", streaming);
+        free(files);
+        return 0;
+    }
+    if (world_bundle[0]) {
+        for (uint32_t i = 0; i < count; i++) {
+            if (!_wcsicmp(files[i], L"p0data3.bin")) {
+                wcscpy(files[i], files[--count]);
+                break;
+            }
+        }
+    }
+    ctx->bundle_count = count + (base_battle[0] != 0) + (world_bundle[0] != 0) + (resources[0] != 0);
     for (uint32_t i = 0; i < count && !import_is_cancelled(ctx); i++) {
         ctx->bundle_index++;
         swprintf(probe, 2048, L"%ls\\%ls", streaming, files[i]);
@@ -2274,6 +2333,10 @@ static int scan_import_source(ImportContext *ctx, const wchar_t *input) {
     if (base_battle[0] && !import_is_cancelled(ctx)) {
         ctx->bundle_index++;
         process_unity_file(ctx, base_battle);
+    }
+    if (world_bundle[0] && !import_is_cancelled(ctx)) {
+        ctx->bundle_index++;
+        process_unity_file(ctx, world_bundle);
     }
     if (resources[0] && !import_is_cancelled(ctx)) {
         ctx->bundle_index++;

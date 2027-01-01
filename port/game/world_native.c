@@ -4,7 +4,18 @@
 #include "psyq_port.h"
 #include "ovl_0c.h"
 #include "native_mesh.h"
+#include "model_texture.h"
 #include "port_hw.h"
+
+#ifdef _WIN32
+int port_world_texture_dataset(void) {
+    return g_worldDataSet == WM_DATASET_DISC4 ? 2 : 1;
+}
+
+int port_world_texture_palette_frame(int animation) {
+    return g_worldClutAnimFrame[animation];
+}
+#endif
 
 void o0c_wm_blockVertsFog(void *o);
 void o0c_wm_blockVertsNear(void *o);
