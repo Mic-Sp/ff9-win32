@@ -296,7 +296,7 @@ def collect_ui_sheet_sprites(vram, get_sprite):
         entries.append((f"digit_{ch}", u, 0x40, 8, 10, 2, 1, 4, ch, (1, 2, 3), 7.5))
 
     # 2. Status tag sprites sharing 0x3EE4 (clut_row=2, fill=1, outline=4)
-    #    Do NOT replace UI_SPRITE_TIME (0xB1), which is a clock icon.
+    #    Includes UI_SPRITE_TIME (0xB1) clock icon (indices 0..4 only: face/AA/hand/outline).
     for name, idx, txt, cap in [
         ("tag_HP", 0xAF, "HP", 6.0),
         ("tag_MP", 0xB0, "MP", 6.0),
@@ -305,6 +305,8 @@ def collect_ui_sheet_sprites(vram, get_sprite):
     ]:
         u, v, _clut, w, h, _b6, _b7 = get_sprite(idx)
         entries.append((name, u, v, w, h, 2, 1, 4, txt, (1, 2, 3), cap))
+    u, v, _clut, w, h, _b6, _b7 = get_sprite(0xB1)
+    entries.append(("icon_TIME", u, v, w, h, 2, 1, 4, None, (1, 2, 3), 0.0))
 
     # 3. HELP tag (g_uiSprites[0xB7], 0x3EA4, fill=10, outline=5)
     u, v, _clut, w, h, _b6, _b7 = get_sprite(0xB7)
