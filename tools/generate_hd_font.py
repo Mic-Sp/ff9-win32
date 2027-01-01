@@ -23,7 +23,7 @@ from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from encounter_catalog import Img, db_find, find_image, u16, u32
+from encounter_catalog import Img, db_find, db_items, find_image, u16, u32
 from ff9text import CHARMAP
 
 DEFAULT_STEAM_ASSETS = (
@@ -89,7 +89,355 @@ def load_ps1_font():
             "advance": (g >> 28) & 0xF,
         })
 
-    return glyphs, pix, px_w, px_h
+    return glyphs, pix, px_w, px_h, d
+
+
+UI_SHEET_X = 0x3C0
+UI_SHEET_Y = 0x100
+UI_ATLAS_W = 1024
+UI_ATLAS_H = 512
+UI_PACK_PAD = 4
+
+# Exact first 16 bytes of g_uiSprites in NTSC-U SLUS_012.51 (0x58ED0)
+G_UI_SPRITES_SIG = bytes([
+    0x00, 0x00, 0x24, 0x38, 0x00, 0x00, 0x1F, 0x00,
+    0xE3, 0x15, 0x24, 0x3B, 0x17, 0x0D, 0x1F, 0x00,
+])
+
+# text_buildSmall codes in 0x01..0x3F that are NOT literal ASCII (bar, solid block, arrow)
+SMALL_FONT_NON_ASCII = {0x20, 0x3C, 0x3E}
+
+
+def load_ui_vram_from_db(db_data):
+    """Unpack all TIM blocks in DB 0x271A into a 1024x512 16-bit virtual VRAM buffer."""
+    vram = bytearray(1024 * 512 * 2)
+    for key, off in db_items(db_data):
+        if (key >> 16) != 4:
+            continue
+        flags = u32(db_data, off + 4)
+        p = off + 8
+        if flags & 8:
+            cb = u32(db_data, p)
+            cx, cy, cw, ch = u16(db_data, p + 4), u16(db_data, p + 6), u16(db_data, p + 8), u16(db_data, p + 10)
+            for y in range(ch):
+                src = p + 12 + y * cw * 2
+                dst = ((cy + y) * 1024 + cx) * 2
+                vram[dst : dst + cw * 2] = db_data[src : src + cw * 2]
+            p += cb
+        px, py, pw, ph = u16(db_data, p + 4), u16(db_data, p + 6), u16(db_data, p + 8), u16(db_data, p + 10)
+        for y in range(ph):
+            src = p + 12 + y * pw * 2
+            dst = ((py + y) * 1024 + px) * 2
+            vram[dst : dst + pw * 2] = db_data[src : src + pw * 2]
+    return vram
+
+
+def vram_ui_4bpp(vram, u, v):
+    word = struct.unpack_from("<H", vram, ((UI_SHEET_Y + v) * 1024 + UI_SHEET_X + (u >> 2)) * 2)[0]
+    return (word >> ((u & 3) * 4)) & 0xF
+
+
+def load_ui_sprites_table():
+    """Load g_uiSprites SpriteDef array from disks/us/SLUS_012.51."""
+    exe_path = os.path.join(ROOT, "disks", "us", "SLUS_012.51")
+    with open(exe_path, "rb") as f:
+        exe = f.read()
+    base = exe.find(G_UI_SPRITES_SIG)
+    if base < 0:
+        raise RuntimeError(f"Could not locate g_uiSprites signature in {exe_path}")
+
+    def get(idx):
+        return struct.unpack_from("<BBHBBBB", exe, base + idx * 8)
+
+    return get
+
+
+def build_ui_outline_from_fill(fill_img, scale=SCALE):
+    """Build crisp rim + subtle drop-shadow outline alpha suited to compact UI sprites."""
+    w, h = fill_img.size
+    # Compact 1 HD px + slight blur rim keeps small 6x7..8x10 glyphs sharp and legible
+    rim_radius = 3 if scale <= 2 else 5
+    rim = fill_img.filter(ImageFilter.MaxFilter(rim_radius))
+
+    shadow = Image.new("L", (w, h), 0)
+    shadow_steps = max(1, scale - 1)
+    for step in range(1, shadow_steps + 1):
+        shifted = ImageChops.offset(fill_img, step, step)
+        dr = ImageDraw.Draw(shifted)
+        dr.rectangle([0, 0, w - 1, step - 1], fill=0)
+        dr.rectangle([0, 0, step - 1, h - 1], fill=0)
+        shadow = ImageChops.lighter(shadow, shifted)
+
+    outline = ImageChops.lighter(rim, shadow)
+    outline = ImageChops.lighter(outline, fill_img)
+    return outline
+
+
+def render_ui_ps1_fallback_fill(vram, u, v, w, h, clut_row, ps1_fill_indices, scale=SCALE):
+    """Smooth 4x upscaling of a VRAM_UI_SHEET 4bpp sprite fill mask."""
+    src = Image.new("L", (w, h), 0)
+    sp = src.load()
+    for yy in range(h):
+        for xx in range(w):
+            raw = vram_ui_4bpp(vram, u + xx, v + yy)
+            if clut_row in (0, 1):
+                val = (raw >> 2) & 3 if clut_row else (raw & 3)
+                if val == 1:
+                    sp[xx, yy] = 255
+                elif val == 2:
+                    sp[xx, yy] = 160
+            else:
+                if raw == ps1_fill_indices[0]:
+                    sp[xx, yy] = 255
+                elif raw in ps1_fill_indices[1:]:
+                    sp[xx, yy] = 180
+
+    ss = 2
+    hi = src.resize((w * scale * ss, h * scale * ss), Image.Resampling.LANCZOS)
+    hi = hi.point(lambda x: 0 if x < 70 else (255 if x > 185 else int((x - 70) * 255 / 115)))
+    return hi.resize((w * scale, h * scale), Image.Resampling.LANCZOS)
+
+
+def render_ui_ttf_fill(sfnt_bytes, text, vram, u, v, w, h, clut_row, ps1_fill_indices,
+                       target_cap_px, scale=SCALE, font_cache=None):
+    """Render single glyph or short label word from TBUDGoStd-Bold into (w*scale, h*scale) L mask."""
+    ss = 2
+    tw = w * scale
+    th = h * scale
+    cw = tw * ss
+    ch_h = th * ss
+
+    # Compute PS1 fill bounds to match optical placement
+    ps1_xs, ps1_ys = [], []
+    for yy in range(h):
+        for xx in range(w):
+            raw = vram_ui_4bpp(vram, u + xx, v + yy)
+            if clut_row in (0, 1):
+                val = (raw >> 2) & 3 if clut_row else (raw & 3)
+                hit = val in ps1_fill_indices
+            else:
+                hit = raw in ps1_fill_indices
+            if hit:
+                ps1_xs.append(xx)
+                ps1_ys.append(yy)
+
+    # Calibrate font for target cap height (in 2x supersampled pixels)
+    target_cap_ss = target_cap_px * scale * ss
+    if font_cache is not None and target_cap_ss in font_cache:
+        font_ss = font_cache[target_cap_ss]
+    else:
+        best_err = 1e9
+        font_ss = None
+        for sz in range(max(8, int(target_cap_ss * 0.95)), int(target_cap_ss * 1.7) + 2):
+            f = ImageFont.truetype(io.BytesIO(sfnt_bytes), sz)
+            bb = f.getbbox("H", anchor="ls")
+            cap_h = -bb[1]
+            err = abs(cap_h - target_cap_ss)
+            if err < best_err:
+                best_err = err
+                font_ss = f
+        if font_cache is not None:
+            font_cache[target_cap_ss] = font_ss
+
+    pad = 128
+    scratch = Image.new("L", (pad * 4, pad * 3), 0)
+    dr = ImageDraw.Draw(scratch)
+    dr.text((pad, pad), text, fill=255, font=font_ss, anchor="ls")
+    bbox = scratch.getbbox()
+    if bbox is None:
+        return Image.new("L", (tw, th), 0)
+
+    crop = scratch.crop(bbox)
+    bw, bh = crop.size
+
+    # Leave crisp rim/outline padding inside the cell so outlines never clip at cell edge
+    rim_x = max(2, int(round(scale * ss * 0.75)))
+    rim_y_top = max(2, int(round(scale * ss * 0.5)))
+    rim_y_bot = max(2, int(round(scale * ss * 0.75)))
+    avail_w = max(4 * ss, cw - rim_x * 2)
+    avail_h = max(4 * ss, ch_h - rim_y_top - rim_y_bot)
+
+    new_w, new_h = bw, bh
+    if new_w > avail_w:
+        new_w = avail_w
+    if new_h > avail_h:
+        ratio = avail_h / float(new_h)
+        new_h = avail_h
+        new_w = max(2, min(new_w, int(round(bw * ratio))))
+    if (new_w, new_h) != (bw, bh):
+        crop = crop.resize((new_w, new_h), Image.Resampling.LANCZOS)
+
+    # Center optically inside the PS1 fill bbox (clamped to rim margins)
+    if ps1_xs and ps1_ys:
+        cx = ((min(ps1_xs) + max(ps1_xs) + 1) * 0.5) * scale * ss
+        cy = ((min(ps1_ys) + max(ps1_ys) + 1) * 0.5) * scale * ss
+        x_left = int(round(cx - new_w * 0.5))
+        y_top = int(round(cy - new_h * 0.5))
+    else:
+        x_left = rim_x + (avail_w - new_w) // 2
+        y_top = rim_y_top + (avail_h - new_h) // 2
+
+    x_left = max(rim_x, min(x_left, cw - rim_x - new_w))
+    y_top = max(rim_y_top, min(y_top, ch_h - rim_y_bot - new_h))
+
+    canvas = Image.new("L", (cw, ch_h), 0)
+    canvas.paste(crop, (x_left, y_top))
+    return canvas.resize((tw, th), Image.Resampling.LANCZOS)
+
+
+def collect_ui_sheet_sprites(vram, get_sprite):
+    """Collect all target VRAM_UI_SHEET (0x3C0, 0x100) digit, label, and small-font sprites."""
+    entries = []
+
+    # 1. text_buildDigits (8x10, v=0x40, clut_row=2, fill=1, outline=4)
+    #    Note: ':' (0x3A * 8 - 0x1E8 = 0xE8) shares u=0xE8 with '/'.
+    for ch in "0123456789/":
+        u = 0xE8 if ch == "/" else ((ord(ch) * 8 - 0x1E8) & 0xFF)
+        entries.append((f"digit_{ch}", u, 0x40, 8, 10, 2, 1, 4, ch, (1, 2, 3), 7.5))
+
+    # 2. Status tag sprites sharing 0x3EE4 (clut_row=2, fill=1, outline=4)
+    #    Do NOT replace UI_SPRITE_TIME (0xB1), which is a clock icon.
+    for name, idx, txt, cap in [
+        ("tag_HP", 0xAF, "HP", 6.0),
+        ("tag_MP", 0xB0, "MP", 6.0),
+        ("tag_G", 0xB2, "G", 6.5),
+        ("tag_Lv", 0xB4, "Lv", 6.5),
+    ]:
+        u, v, _clut, w, h, _b6, _b7 = get_sprite(idx)
+        entries.append((name, u, v, w, h, 2, 1, 4, txt, (1, 2, 3), cap))
+
+    # 3. HELP tag (g_uiSprites[0xB7], 0x3EA4, fill=10, outline=5)
+    u, v, _clut, w, h, _b6, _b7 = get_sprite(0xB7)
+    entries.append(("tag_HELP", u, v, w, h, 2, 10, 5, "HELP", (10, 11), 5.5))
+
+    # 4. ui_buildDigits (g_uiSprites[0x22..0x2D], 0x3924, fill=8, outline=6)
+    for i, ch in enumerate("0123456789%/"):
+        u, v, _clut, w, h, _b6, _b7 = get_sprite(0x22 + i)
+        entries.append((f"sdigit_{ch}", u, v, w, h, 2, 8, 6, ch, (8, 1, 2, 3), 5.0))
+
+    # 5. ui_buildLabel (0x38A4 / 0x38E4, fill=1, outline=9)
+    label_items = [(str(i), 0x2E + i) for i in range(10)]
+    label_items += [("&", 0x38)]
+    label_items += [(chr(ord("A") + i), 0x39 + i) for i in range(26)]
+    label_items += [(".", 0xC2), ("_", 0xDF)]
+    for ch, idx in label_items:
+        u, v, _clut, w, h, _b6, _b7 = get_sprite(idx)
+        entries.append((f"label_{ch}", u, v, w, h, 2, 1, 9, ch, (1, 2, 3), 5.0))
+
+    # 6. text_buildSmall (SPRT_8, 8x8, v=0x80, 0x88, 0x90, clut_row=0 and 1)
+    for clut_row in (0, 1):
+        fill_idx = 4 if clut_row else 1
+        outline_idx = 12 if clut_row else 3
+        for row_idx in range(3):
+            v = 0x80 + row_idx * 8
+            for col in range(32):
+                u = col * 8
+                non_empty = False
+                for yy in range(8):
+                    for xx in range(8):
+                        raw = vram_ui_4bpp(vram, u + xx, v + yy)
+                        val = (raw >> 2) & 3 if clut_row else (raw & 3)
+                        if val != 0:
+                            non_empty = True
+                            break
+                    if non_empty:
+                        break
+                if not non_empty:
+                    continue
+                code = row_idx * 32 + col
+                txt = None
+                if clut_row == 0 and 0x01 <= code <= 0x3F and code not in SMALL_FONT_NON_ASCII:
+                    txt = chr(0x20 + code)
+                name = f"small_{clut_row}_{u:02X}_{v:02X}"
+                entries.append((name, u, v, 8, 8, clut_row, fill_idx, outline_idx, txt, (1, 2), 6.0))
+
+    # Guarantee no duplicate (ps1_u, ps1_v, clut_row) keys
+    seen = set()
+    for e in entries:
+        key = (e[1], e[2], e[5])
+        if key in seen:
+            raise RuntimeError(f"Duplicate UI sprite key {key} for {e[0]}")
+        seen.add(key)
+
+    return entries
+
+
+def generate_ui_digits_atlas(db_data, sfnt_bytes, supported_cps, out_dir, scale=SCALE):
+    """Render and shelf-pack VRAM_UI_SHEET digits/labels into ui_digits_atlas.png + metrics TSV."""
+    vram = load_ui_vram_from_db(db_data)
+    get_sprite = load_ui_sprites_table()
+    entries = collect_ui_sheet_sprites(vram, get_sprite)
+
+    atlas_r = Image.new("L", (UI_ATLAS_W, UI_ATLAS_H), 0)
+    atlas_g = Image.new("L", (UI_ATLAS_W, UI_ATLAS_H), 0)
+    atlas_b = Image.new("L", (UI_ATLAS_W, UI_ATLAS_H), 0)
+    atlas_a = Image.new("L", (UI_ATLAS_W, UI_ATLAS_H), 0)
+
+    font_cache = {}
+    cur_x = UI_PACK_PAD
+    cur_y = UI_PACK_PAD
+    shelf_h = 0
+    rows = []
+    ttf_count = 0
+    fallback_count = 0
+
+    for name, u, v, w, h, clut_row, fill_idx, outline_idx, txt, ps1_fill_idx, cap_px in entries:
+        aw = w * scale
+        ah = h * scale
+        if cur_x + aw + UI_PACK_PAD > UI_ATLAS_W:
+            cur_x = UI_PACK_PAD
+            cur_y += shelf_h + UI_PACK_PAD
+            shelf_h = 0
+        if cur_y + ah + UI_PACK_PAD > UI_ATLAS_H:
+            raise RuntimeError(f"ui_digits_atlas ({UI_ATLAS_W}x{UI_ATLAS_H}) overflowed at {name}")
+
+        use_ttf = (
+            sfnt_bytes is not None
+            and txt is not None
+            and all(ord(c) in supported_cps for c in txt)
+        )
+        if use_ttf:
+            fill_img = render_ui_ttf_fill(
+                sfnt_bytes, txt, vram, u, v, w, h, clut_row, ps1_fill_idx,
+                cap_px, scale=scale, font_cache=font_cache,
+            )
+            ttf_count += 1
+        else:
+            fill_img = render_ui_ps1_fallback_fill(
+                vram, u, v, w, h, clut_row, ps1_fill_idx, scale=scale,
+            )
+            fallback_count += 1
+
+        outline_img = build_ui_outline_from_fill(fill_img, scale=scale)
+        alpha_img = ImageChops.lighter(fill_img, outline_img)
+
+        atlas_r.paste(fill_img, (cur_x, cur_y))
+        atlas_g.paste(outline_img, (cur_x, cur_y))
+        atlas_a.paste(alpha_img, (cur_x, cur_y))
+
+        rows.append((name, u, v, w, h, clut_row, fill_idx, outline_idx, cur_x, cur_y, aw, ah))
+        cur_x += aw + UI_PACK_PAD
+        if ah > shelf_h:
+            shelf_h = ah
+
+    os.makedirs(out_dir, exist_ok=True)
+    atlas_path = os.path.join(out_dir, "ui_digits_atlas.png")
+    metrics_path = os.path.join(out_dir, "ui_digits_metrics.tsv")
+
+    atlas_rgba = Image.merge("RGBA", (atlas_r, atlas_g, atlas_b, atlas_a))
+    atlas_rgba.save(atlas_path, optimize=True)
+
+    with open(metrics_path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(f"# ff9_ui_digits_metrics v1 atlas_w={UI_ATLAS_W} atlas_h={UI_ATLAS_H} scale={scale}\n")
+        f.write("name\tps1_u\tps1_v\tps1_w\tps1_h\tclut_row\tfill_idx\toutline_idx\tatlas_u\tatlas_v\tatlas_w\tatlas_h\n")
+        for r in rows:
+            f.write("\t".join(str(x) for x in r) + "\n")
+
+    print(
+        f"Generated {atlas_path} ({UI_ATLAS_W}x{UI_ATLAS_H}, {os.path.getsize(atlas_path)} bytes) "
+        f"and {metrics_path} ({len(rows)} sprites: {ttf_count} TTF, {fallback_count} PS1-upscaled, "
+        f"used_y={cur_y + shelf_h + UI_PACK_PAD}/{UI_ATLAS_H})"
+    )
 
 
 def ps1_pixel(pix, px_w, u, v, clut_row):
@@ -457,7 +805,7 @@ def main():
     ap.add_argument("--no-manifest", action="store_true", help="Skip refreshing .ff9_manifest")
     args = ap.parse_args()
 
-    glyphs, pix, px_w, _px_h = load_ps1_font()
+    glyphs, pix, px_w, _px_h, db_data = load_ps1_font()
     if len(glyphs) != 0xB2:
         raise RuntimeError(f"Expected 0xB2 (178) PS1 glyphs, got {len(glyphs)}")
 
@@ -551,6 +899,8 @@ def main():
         f"and {metrics_path} ({len(metrics_rows)} glyphs: {ttf_rendered} TTF, "
         f"{fallback_rendered} PS1-upscaled, {empty_glyphs} empty)"
     )
+
+    generate_ui_digits_atlas(db_data, sfnt_bytes, supported_cps, args.out_dir, scale=SCALE)
 
     if not args.no_manifest:
         n = refresh_manifest_python(args.mod_root)

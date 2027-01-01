@@ -2353,7 +2353,12 @@ static GLuint ui_sprite_texture(const UiSpritePacket *tag) {
     return 0;
 }
 
-enum { HD_FONT_HASH_SIZE = 512, HD_FONT_HASH_MASK = HD_FONT_HASH_SIZE - 1 };
+enum {
+    HD_FONT_HASH_SIZE = 512,
+    HD_FONT_HASH_MASK = HD_FONT_HASH_SIZE - 1,
+    HD_UI_FONT_HASH_SIZE = 1024,
+    HD_UI_FONT_HASH_MASK = HD_UI_FONT_HASH_SIZE - 1
+};
 
 typedef struct {
     uint32_t key;        /* ((clut_row & 1u) << 16) | ((ps1_v & 0xFFu) << 8) | (ps1_u & 0xFFu) */
@@ -2363,8 +2368,18 @@ typedef struct {
 } HdFontGlyph;
 
 typedef struct {
+    uint32_t key;        /* ((clut_row & 3u) << 16) | ((ps1_v & 0xFFu) << 8) | (ps1_u & 0xFFu) */
+    uint8_t valid;
+    uint8_t ps1_w, ps1_h;
+    uint8_t fill_idx, outline_idx;
+    float u0, v0, u1, v1;
+} HdUiFontGlyph;
+
+typedef struct {
     GLuint texture;
     HdFontGlyph *glyphs;
+    GLuint ui_texture;
+    HdUiFontGlyph *ui_glyphs;
     ModJob *pending;
     int checked;
 } HdFontState;
@@ -2377,26 +2392,34 @@ typedef struct {
     int width, height;
     HdFontGlyph *glyphs;
     int glyph_count;
+    char ui_atlas_path[MOD_REGISTRY_PATH_SIZE];
+    char ui_metrics_path[MOD_REGISTRY_PATH_SIZE];
+    uint8_t *ui_pixels;
+    int ui_width, ui_height;
+    HdUiFontGlyph *ui_glyphs;
+    int ui_glyph_count;
 } HdFontJob;
 
 static HdFontState hd_font;
 
-static void hd_font_job_run(ModJob *base) {
-    HdFontJob *job = (HdFontJob *)base;
+static void hd_font_load_ui_digits(HdFontJob *job) {
+    if (!job->ui_atlas_path[0] || !job->ui_metrics_path[0])
+        return;
+
     int w = 0, h = 0;
-    uint8_t *image = decode_bg_png(job->atlas_path, 0, 0, 0, &w, &h, NULL);
+    uint8_t *image = decode_bg_png(job->ui_atlas_path, 0, 0, 0, &w, &h, NULL);
     if (!image || w <= 0 || h <= 0 || w > 4096 || h > 4096) {
         free(image);
         return;
     }
 
-    FILE *f = fopen(job->metrics_path, "r");
+    FILE *f = fopen(job->ui_metrics_path, "r");
     if (!f) {
         free(image);
         return;
     }
 
-    HdFontGlyph *tbl = calloc(HD_FONT_HASH_SIZE, sizeof(*tbl));
+    HdUiFontGlyph *tbl = calloc(HD_UI_FONT_HASH_SIZE, sizeof(*tbl));
     if (!tbl) {
         fclose(f);
         free(image);
@@ -2407,52 +2430,126 @@ static void hd_font_job_run(ModJob *base) {
     int count = 0;
     while (fgets(line, sizeof(line), f)) {
         if (line[0] == '#' || line[0] == '\r' || line[0] == '\n' ||
-            strncmp(line, "code", 4) == 0)
+            strncmp(line, "name", 4) == 0)
             continue;
-        unsigned ps1_u, ps1_v, ps1_clut_row, atlas_u, atlas_v, atlas_w, atlas_h, ps1_w;
-        if (sscanf(line, "%*s %u %u %u %u %u %u %u %u",
-                   &ps1_u, &ps1_v, &ps1_clut_row,
-                   &atlas_u, &atlas_v, &atlas_w, &atlas_h, &ps1_w) != 8)
+        unsigned ps1_u, ps1_v, ps1_w, ps1_h, clut_row, fill_idx, outline_idx;
+        unsigned atlas_u, atlas_v, atlas_w, atlas_h;
+        if (sscanf(line, "%*s %u %u %u %u %u %u %u %u %u %u %u",
+                   &ps1_u, &ps1_v, &ps1_w, &ps1_h,
+                   &clut_row, &fill_idx, &outline_idx,
+                   &atlas_u, &atlas_v, &atlas_w, &atlas_h) != 11)
             continue;
-        /* Skip zero-width dummy/space entries so they never collide with real glyphs. */
-        if (atlas_w == 0 || atlas_h == 0 || ps1_w == 0)
+        if (atlas_w == 0 || atlas_h == 0 || ps1_w == 0 || ps1_h == 0)
             continue;
-        if (ps1_u >= 256 || ps1_v >= 256 || ps1_clut_row > 1 || ps1_w > 16 ||
+        if (ps1_u >= 256 || ps1_v >= 256 || ps1_w > 64 || ps1_h > 32 ||
+            clut_row > 2 || fill_idx >= 16 || outline_idx >= 16 ||
             atlas_u >= (unsigned)w || atlas_v >= (unsigned)h ||
             atlas_w > (unsigned)w - atlas_u || atlas_h > (unsigned)h - atlas_v)
             continue;
 
-        const uint32_t key = (ps1_clut_row << 16) | (ps1_v << 8) | ps1_u;
-        uint32_t slot = ((key * 2654435761u) >> 23) & HD_FONT_HASH_MASK;
-        for (uint32_t probe = 0; probe < HD_FONT_HASH_SIZE; probe++) {
-            HdFontGlyph *g = &tbl[slot];
+        const uint32_t key = (clut_row << 16) | (ps1_v << 8) | ps1_u;
+        uint32_t slot = ((key * 2654435761u) >> 22) & HD_UI_FONT_HASH_MASK;
+        for (uint32_t probe = 0; probe < HD_UI_FONT_HASH_SIZE; probe++) {
+            HdUiFontGlyph *g = &tbl[slot];
             if (!g->valid || g->key == key) {
                 if (!g->valid)
                     count++;
                 g->key = key;
                 g->valid = 1;
                 g->ps1_w = (uint8_t)ps1_w;
+                g->ps1_h = (uint8_t)ps1_h;
+                g->fill_idx = (uint8_t)fill_idx;
+                g->outline_idx = (uint8_t)outline_idx;
                 g->u0 = (float)atlas_u / (float)w;
                 g->v0 = (float)atlas_v / (float)h;
                 g->u1 = (float)(atlas_u + atlas_w) / (float)w;
                 g->v1 = (float)(atlas_v + atlas_h) / (float)h;
                 break;
             }
-            slot = (slot + 1u) & HD_FONT_HASH_MASK;
+            slot = (slot + 1u) & HD_UI_FONT_HASH_MASK;
         }
     }
     fclose(f);
 
     if (count > 0) {
-        job->pixels = image;
-        job->width = w;
-        job->height = h;
-        job->glyphs = tbl;
-        job->glyph_count = count;
+        job->ui_pixels = image;
+        job->ui_width = w;
+        job->ui_height = h;
+        job->ui_glyphs = tbl;
+        job->ui_glyph_count = count;
     } else {
         free(tbl);
         free(image);
     }
+}
+
+static void hd_font_job_run(ModJob *base) {
+    HdFontJob *job = (HdFontJob *)base;
+    if (job->atlas_path[0] && job->metrics_path[0]) {
+        int w = 0, h = 0;
+        uint8_t *image = decode_bg_png(job->atlas_path, 0, 0, 0, &w, &h, NULL);
+        if (image && w > 0 && h > 0 && w <= 4096 && h <= 4096) {
+            FILE *f = fopen(job->metrics_path, "r");
+            HdFontGlyph *tbl = f ? calloc(HD_FONT_HASH_SIZE, sizeof(*tbl)) : NULL;
+            if (f && tbl) {
+                char line[256];
+                int count = 0;
+                while (fgets(line, sizeof(line), f)) {
+                    if (line[0] == '#' || line[0] == '\r' || line[0] == '\n' ||
+                        strncmp(line, "code", 4) == 0)
+                        continue;
+                    unsigned ps1_u, ps1_v, ps1_clut_row, atlas_u, atlas_v, atlas_w, atlas_h, ps1_w;
+                    if (sscanf(line, "%*s %u %u %u %u %u %u %u %u",
+                               &ps1_u, &ps1_v, &ps1_clut_row,
+                               &atlas_u, &atlas_v, &atlas_w, &atlas_h, &ps1_w) != 8)
+                        continue;
+                    /* Skip zero-width dummy/space entries so they never collide with real glyphs. */
+                    if (atlas_w == 0 || atlas_h == 0 || ps1_w == 0)
+                        continue;
+                    if (ps1_u >= 256 || ps1_v >= 256 || ps1_clut_row > 1 || ps1_w > 16 ||
+                        atlas_u >= (unsigned)w || atlas_v >= (unsigned)h ||
+                        atlas_w > (unsigned)w - atlas_u || atlas_h > (unsigned)h - atlas_v)
+                        continue;
+
+                    const uint32_t key = (ps1_clut_row << 16) | (ps1_v << 8) | ps1_u;
+                    uint32_t slot = ((key * 2654435761u) >> 23) & HD_FONT_HASH_MASK;
+                    for (uint32_t probe = 0; probe < HD_FONT_HASH_SIZE; probe++) {
+                        HdFontGlyph *g = &tbl[slot];
+                        if (!g->valid || g->key == key) {
+                            if (!g->valid)
+                                count++;
+                            g->key = key;
+                            g->valid = 1;
+                            g->ps1_w = (uint8_t)ps1_w;
+                            g->u0 = (float)atlas_u / (float)w;
+                            g->v0 = (float)atlas_v / (float)h;
+                            g->u1 = (float)(atlas_u + atlas_w) / (float)w;
+                            g->v1 = (float)(atlas_v + atlas_h) / (float)h;
+                            break;
+                        }
+                        slot = (slot + 1u) & HD_FONT_HASH_MASK;
+                    }
+                }
+                fclose(f);
+                f = NULL;
+
+                if (count > 0) {
+                    job->pixels = image;
+                    job->width = w;
+                    job->height = h;
+                    job->glyphs = tbl;
+                    job->glyph_count = count;
+                    image = NULL;
+                    tbl = NULL;
+                }
+            }
+            if (f) fclose(f);
+            free(tbl);
+        }
+        free(image);
+    }
+
+    hd_font_load_ui_digits(job);
 }
 
 static void hd_font_job_discard(ModJob *base) {
@@ -2461,48 +2558,82 @@ static void hd_font_job_discard(ModJob *base) {
         hd_font.pending = NULL;
     free(job->pixels);
     free(job->glyphs);
+    free(job->ui_pixels);
+    free(job->ui_glyphs);
     free(job);
 }
 
 static void hd_font_job_complete(ModJob *base) {
     HdFontJob *job = (HdFontJob *)base;
-    if (hd_font.pending == base && job->pixels && job->glyphs) {
+    if (hd_font.pending == base &&
+        ((job->pixels && job->glyphs) || (job->ui_pixels && job->ui_glyphs))) {
         gl_backend_flush();
-        GLuint tex = upload_bg_rgba(job->pixels, job->width, job->height, 0);
-        if (tex) {
-            hd_font.texture = tex;
-            hd_font.glyphs = job->glyphs;
-            job->glyphs = NULL;
-            port_log("HD font: loaded %dx%d atlas (%d glyphs)\n",
-                     job->width, job->height, job->glyph_count);
-        } else {
-            port_log("HD font: could not upload %s\n", job->atlas_path);
+        if (job->pixels && job->glyphs) {
+            GLuint tex = upload_bg_rgba(job->pixels, job->width, job->height, 0);
+            if (tex) {
+                hd_font.texture = tex;
+                hd_font.glyphs = job->glyphs;
+                job->glyphs = NULL;
+                port_log("HD font: loaded %dx%d atlas (%d glyphs)\n",
+                         job->width, job->height, job->glyph_count);
+            } else {
+                port_log("HD font: could not upload %s\n", job->atlas_path);
+            }
+        }
+        if (job->ui_pixels && job->ui_glyphs) {
+            GLuint tex = upload_bg_rgba(job->ui_pixels, job->ui_width, job->ui_height, 0);
+            if (tex) {
+                hd_font.ui_texture = tex;
+                hd_font.ui_glyphs = job->ui_glyphs;
+                job->ui_glyphs = NULL;
+                port_log("HD UI font: loaded %dx%d atlas (%d glyphs)\n",
+                         job->ui_width, job->ui_height, job->ui_glyph_count);
+            } else {
+                port_log("HD UI font: could not upload %s\n", job->ui_atlas_path);
+            }
         }
     }
     hd_font_job_discard(base);
 }
 
-static const HdFontGlyph *hd_font_lookup(int u, int v, int clut_row, int ps1_w) {
+static int hd_font_ensure_loaded(void) {
     if (!backend_active || !overrides_enabled || !hd_ui_enabled || !ui_sprite_paths)
-        return NULL;
+        return 0;
     if (!hd_font.checked) {
         hd_font.checked = 1;
         HdFontJob *job = calloc(1, sizeof(*job));
         if (!job)
-            return NULL;
-        if (!mod_registry_resolve("ui/font/font_atlas.png", job->atlas_path, sizeof(job->atlas_path)) ||
-            !mod_registry_resolve("ui/font/font_metrics.tsv", job->metrics_path, sizeof(job->metrics_path))) {
+            return 0;
+        const int have_font =
+            mod_registry_resolve("ui/font/font_atlas.png", job->atlas_path, sizeof(job->atlas_path)) &&
+            mod_registry_resolve("ui/font/font_metrics.tsv", job->metrics_path, sizeof(job->metrics_path));
+        if (!have_font) {
+            job->atlas_path[0] = '\0';
+            job->metrics_path[0] = '\0';
+        }
+        const int have_ui =
+            mod_registry_resolve("ui/font/ui_digits_atlas.png", job->ui_atlas_path, sizeof(job->ui_atlas_path)) &&
+            mod_registry_resolve("ui/font/ui_digits_metrics.tsv", job->ui_metrics_path, sizeof(job->ui_metrics_path));
+        if (!have_ui) {
+            job->ui_atlas_path[0] = '\0';
+            job->ui_metrics_path[0] = '\0';
+        }
+        if (!have_font && !have_ui) {
             free(job);
-            return NULL;
+            return 0;
         }
         job->base.run = hd_font_job_run;
         job->base.complete = hd_font_job_complete;
         job->base.discard = hd_font_job_discard;
         hd_font.pending = &job->base;
         mod_worker_submit(&job->base, 1);
-        return NULL;
+        return 0;
     }
-    if (!hd_font.texture || !hd_font.glyphs)
+    return 1;
+}
+
+static const HdFontGlyph *hd_font_lookup(int u, int v, int clut_row, int ps1_w) {
+    if (!hd_font_ensure_loaded() || !hd_font.texture || !hd_font.glyphs)
         return NULL;
 
     const uint32_t key = ((uint32_t)(clut_row & 1) << 16) |
@@ -2516,6 +2647,25 @@ static const HdFontGlyph *hd_font_lookup(int u, int v, int clut_row, int ps1_w) 
         if (g->key == key)
             return (int)g->ps1_w == ps1_w ? g : NULL;
         slot = (slot + 1u) & HD_FONT_HASH_MASK;
+    }
+    return NULL;
+}
+
+static const HdUiFontGlyph *hd_ui_font_lookup(int u, int v, int clut_row, int ps1_w, int ps1_h) {
+    if (!hd_font_ensure_loaded() || !hd_font.ui_texture || !hd_font.ui_glyphs)
+        return NULL;
+
+    const uint32_t key = ((uint32_t)(clut_row & 3) << 16) |
+                         ((uint32_t)(v & 0xFF) << 8) |
+                         (uint32_t)(u & 0xFF);
+    uint32_t slot = ((key * 2654435761u) >> 22) & HD_UI_FONT_HASH_MASK;
+    for (uint32_t probe = 0; probe < HD_UI_FONT_HASH_SIZE; probe++) {
+        const HdUiFontGlyph *g = &hd_font.ui_glyphs[slot];
+        if (!g->valid)
+            return NULL;
+        if (g->key == key)
+            return ((int)g->ps1_w == ps1_w && (int)g->ps1_h == ps1_h) ? g : NULL;
+        slot = (slot + 1u) & HD_UI_FONT_HASH_MASK;
     }
     return NULL;
 }
@@ -2535,6 +2685,9 @@ void gl_backend_reload_ui_sprites(void) {
     if (hd_font.texture)
         p_glDeleteTextures(1, &hd_font.texture);
     free(hd_font.glyphs);
+    if (hd_font.ui_texture)
+        p_glDeleteTextures(1, &hd_font.ui_texture);
+    free(hd_font.ui_glyphs);
     memset(&hd_font, 0, sizeof(hd_font));
 }
 
@@ -5152,8 +5305,7 @@ static inline void decode_vram_rgb_f(uint16_t raw, float out[3]) {
 }
 
 static int emit_hd_font_glyph(const Gp0Mode *m, const Gp0Vtx *v, int w, int h) {
-    if (!m->textured || m->depth != 0 || m->tx != 0x380 || m->ty != 0x100 ||
-        h != 13 || w <= 0 || w > 16 || !psx_vram)
+    if (!m->textured || m->depth != 0 || !psx_vram || w <= 0 || h <= 0)
         return 0;
 
     const uint16_t clut = (uint16_t)(((m->clut_y & 0x1FF) << 6) | ((m->clut_x >> 4) & 0x3F));
@@ -5161,17 +5313,50 @@ static int emit_hd_font_glyph(const Gp0Mode *m, const Gp0Vtx *v, int w, int h) {
     const int is_text_pal =
         (base_clut >= 0x3827u && base_clut <= 0x3BA7u && ((base_clut - 0x3827u) & 0x7Fu) == 0u) ||
         base_clut == 0x3F26u || base_clut == 0x3FA6u;
-    if (!is_text_pal)
-        return 0;
 
-    const int clut_row = m->clut_y & 1;
-    const HdFontGlyph *g = hd_font_lookup(v->u, v->v, clut_row, w);
-    if (!g)
+    GLuint tex = 0;
+    float u0 = 0.0f, v0 = 0.0f, u1 = 0.0f, v1 = 0.0f;
+    int fill_idx = 0, outline_idx = 0;
+
+    if (m->tx == 0x380 && m->ty == 0x100) {
+        if (h != 13 || w > 16 || !is_text_pal)
+            return 0;
+        const int clut_row = m->clut_y & 1;
+        const HdFontGlyph *g = hd_font_lookup(v->u, v->v, clut_row, w);
+        if (!g)
+            return 0;
+        tex = hd_font.texture;
+        fill_idx = clut_row ? 4 : 1;
+        outline_idx = clut_row ? 12 : 3;
+        u0 = g->u0; v0 = g->v0; u1 = g->u1; v1 = g->v1;
+    } else if (m->tx == 0x3C0 && m->ty == 0x100) {
+        int clut_row;
+        if (w == 8 && h == 8 && v->v >= 0x80 && v->v <= 0x90) {
+            if (!is_text_pal)
+                return 0;
+            clut_row = m->clut_y & 1;
+        } else {
+            const int is_ui_clut =
+                clut == 0x3EE4u || clut == 0x3F24u || clut == 0x3F64u || clut == 0x3FA4u ||
+                clut == 0x38A4u || clut == 0x38E4u || clut == 0x3924u || clut == 0x3EA4u;
+            if (!is_ui_clut)
+                return 0;
+            clut_row = 2;
+        }
+        const HdUiFontGlyph *ug = hd_ui_font_lookup(v->u, v->v, clut_row, w, h);
+        if (!ug)
+            return 0;
+        tex = hd_font.ui_texture;
+        fill_idx = ug->fill_idx;
+        outline_idx = ug->outline_idx;
+        u0 = ug->u0; v0 = ug->v0; u1 = ug->u1; v1 = ug->v1;
+    } else {
         return 0;
+    }
 
     const uint16_t *crow = psx_vram + (size_t)(m->clut_y & (VRAM_H - 1)) * VRAM_W;
-    const uint16_t fill_raw = crow[(m->clut_x + (clut_row ? 4 : 1)) & (VRAM_W - 1)];
-    const uint16_t outline_raw = crow[(m->clut_x + (clut_row ? 12 : 3)) & (VRAM_W - 1)];
+    const uint16_t fill_raw = crow[(m->clut_x + fill_idx) & (VRAM_W - 1)];
+    const uint16_t outline_raw = crow[(m->clut_x + outline_idx) & (VRAM_W - 1)];
     if (fill_raw == 0)
         return 0;
 
@@ -5191,19 +5376,19 @@ static int emit_hd_font_glyph(const Gp0Mode *m, const Gp0Vtx *v, int w, int h) {
     bg_ov_emit_up_to(psx_ot_slot, GL_BG_MAX_OVERLAYS);
     int wd = 0;
     const float z = current_ot_depth(&wd);
-    prepare_batch_font(m, font_semi, hd_font.texture, wd, fill, outline);
+    prepare_batch_font(m, font_semi, tex, wd, fill, outline);
 
     const uint8_t r = clamp_u8(v->r), gr = clamp_u8(v->g), b = clamp_u8(v->b);
     const float x0 = (float)v->x;
     const float y0 = (float)v->y;
     const float x1 = (float)(v->x + w);
     const float y1 = (float)(v->y + h);
-    emit_vtx_a(x0, y0, z, g->u0, g->v0, r, gr, b, 255u);
-    emit_vtx_a(x1, y0, z, g->u1, g->v0, r, gr, b, 255u);
-    emit_vtx_a(x0, y1, z, g->u0, g->v1, r, gr, b, 255u);
-    emit_vtx_a(x1, y0, z, g->u1, g->v0, r, gr, b, 255u);
-    emit_vtx_a(x1, y1, z, g->u1, g->v1, r, gr, b, 255u);
-    emit_vtx_a(x0, y1, z, g->u0, g->v1, r, gr, b, 255u);
+    emit_vtx_a(x0, y0, z, u0, v0, r, gr, b, 255u);
+    emit_vtx_a(x1, y0, z, u1, v0, r, gr, b, 255u);
+    emit_vtx_a(x0, y1, z, u0, v1, r, gr, b, 255u);
+    emit_vtx_a(x1, y0, z, u1, v0, r, gr, b, 255u);
+    emit_vtx_a(x1, y1, z, u1, v1, r, gr, b, 255u);
+    emit_vtx_a(x0, y1, z, u0, v1, r, gr, b, 255u);
     fbo_draw_gen++;
     return 1;
 }
