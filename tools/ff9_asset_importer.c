@@ -671,6 +671,7 @@ typedef struct {
     char mod_id[128];
     char filter_substr[128];
     int  is_moguri;
+    int  moguri_overlay_only;
     int  list_only;
     int  dump_raw_bytes;
     int  raw_field;
@@ -679,6 +680,9 @@ typedef struct {
     int  import_backgrounds;
     int  import_audio;
     int  import_textures;
+    int  import_models;
+    int  import_battlebg;
+    int  import_worldmap;
     int  quiet_stdout;
     int  camera; /* -1 exports every camera */
     volatile int *cancel_requested;
@@ -706,6 +710,13 @@ static int import_is_cancelled(ImportContext *ctx) {
         return 1;
     }
     return 0;
+}
+
+static void select_texture_categories(ImportContext *ctx) {
+    if (ctx->import_models || ctx->import_battlebg || ctx->import_worldmap)
+        ctx->import_textures = 0;
+    else if (ctx->import_textures)
+        ctx->import_models = ctx->import_battlebg = ctx->import_worldmap = 1;
 }
 
 static void import_fill_progress(const ImportContext *ctx, FF9ImportProgress *p) {
@@ -1687,7 +1698,16 @@ static void process_serialized_file(ImportContext *ctx, const uint8_t *sf, size_
 
         if (o->class_id == 28) {
             const int want_field = directory_len && ctx->import_backgrounds;
-            const int want_tex = (!directory_len && ctx->import_textures) || (directory_len && ctx->keep_atlas);
+            char stem[1024];
+            const int battle_bg = !loose && battle_bg_texture_stem(ctx, o->container_path, stem, sizeof(stem));
+            const char *asset = o->container_path;
+            if (!_strnicmp(asset, "assets/resources/", 17)) asset += 17;
+            const int world = world_texture || !_strnicmp(asset, "models/5/", 9);
+            const int model = loose || !_strnicmp(asset, "models/", 7) ||
+                                       !_strnicmp(asset, "battlemap/battlemodel/6/", 24);
+            const int want_tex = directory_len ? ctx->keep_atlas :
+                battle_bg ? ctx->import_battlebg : world ? ctx->import_worldmap :
+                model ? ctx->import_models : ctx->import_textures;
             if (!want_field && !want_tex) continue;
 
             int field_ok = 0;
@@ -1705,16 +1725,12 @@ static void process_serialized_file(ImportContext *ctx, const uint8_t *sf, size_
                     }
                     if (want_tex) {
                         char png_path[1024];
-                        if ((world_texture || !_strnicmp(o->container_path, "assets/resources/models/5/", 26)) &&
-                            tex.texture_format != UTEX_RGB24)
+                        if ((world || battle_bg) && (battle_bg || tex.texture_format != UTEX_RGB24))
                             dilate_layer_rgb(rgba, (size_t)tex.width * 4, tex.width, tex.height);
                         if (loose) {
                             snprintf(png_path, sizeof(png_path), "%s/%s", ctx->out_mod_dir, loose_rel);
                         } else {
-                            char stem[1024];
-                            if (battle_bg_texture_stem(ctx, o->container_path, stem, sizeof(stem))) {
-                                dilate_layer_rgb(rgba, (size_t)tex.width * 4, tex.width, tex.height);
-                            } else {
+                            if (!battle_bg) {
                                 build_export_stem(ctx, o, "textures", tex.name, stem, sizeof(stem));
                                 model_texture_stem(ctx, o->container_path, stem, sizeof(stem));
                             }
@@ -1765,7 +1781,7 @@ static void process_serialized_file(ImportContext *ctx, const uint8_t *sf, size_
                          has_suffix(o->container_path, ".bgs.bytes") || has_suffix(m_name, ".bgs");
             const int is_model_tab = !_strnicmp(o->container_path, "assets/resources/models/geotexanim/", 35) &&
                                      has_suffix(o->container_path, ".tab.bytes");
-            if (is_bgs ? ctx->raw_field : (ctx->dump_raw_bytes || (is_model_tab && ctx->import_textures))) {
+            if (is_bgs ? ctx->raw_field : (ctx->dump_raw_bytes || (is_model_tab && ctx->import_models))) {
                 char out_path[1024];
                 snprintf(out_path, sizeof(out_path), "%s.%s", stem, is_bgs ? "bgs" : "bytes");
                 if (write_binary_file(out_path, sbytes, slen)) {
@@ -2210,11 +2226,29 @@ static int should_scan_bundle_name(const ImportContext *ctx, const wchar_t *fnam
      *   p0data6, p0data61..69 = AKB2 music & sound effects
      *   p0data7 = event/battle scripts (.bytes)
      *   p0data2..5 = Battle, WorldMap, Models, UI textures */
-    if (num >= 11 && num <= 19) return ctx->import_backgrounds ? 1 : 0;
+    if (num >= 11 && num <= 19) return ctx->import_backgrounds || ctx->keep_atlas;
     if (num == 6 || (num >= 60 && num <= 69)) return ctx->import_audio ? 1 : 0;
     if (num == 7) return 0; /* raw event scripts only needed with --all-bytes */
-    return (ctx->import_textures || ctx->import_backgrounds || ctx->import_audio) ?
-           (ctx->import_textures ? 1 : 0) : 0;
+    return ctx->import_models || ctx->import_battlebg || ctx->import_worldmap;
+}
+
+static const wchar_t *const moguri_folders[] = {L"MoguriMain", L"MoguriFiles", L"Moguri"};
+
+static int is_moguri_folder(const wchar_t *name) {
+    for (size_t i = 0; i < sizeof(moguri_folders) / sizeof(*moguri_folders); i++)
+        if (!_wcsicmp(name, moguri_folders[i])) return 1;
+    return 0;
+}
+
+static int is_moguri_streaming_dir(wchar_t *path) {
+    wchar_t *leaf = wcsrchr(path, L'\\');
+    if (!leaf || _wcsicmp(leaf + 1, L"StreamingAssets"))
+        return 0;
+    *leaf = L'\0';
+    const wchar_t *parent = wcsrchr(path, L'\\');
+    int result = parent && is_moguri_folder(parent + 1);
+    *leaf = L'\\';
+    return result;
 }
 
 static int scan_import_source(ImportContext *ctx, const wchar_t *input) {
@@ -2228,8 +2262,18 @@ static int scan_import_source(ImportContext *ctx, const wchar_t *input) {
         return 0;
     }
     if (!(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+        wchar_t *name = wcsrchr(path, L'\\');
+        if (ctx->moguri_overlay_only) {
+            if (!name) return 0;
+            *name = L'\0';
+            int valid = is_moguri_streaming_dir(path);
+            *name = L'\\';
+            if (!valid) {
+                import_logf(ctx, 1, "Overlay mode requires an archive in a dedicated Moguri StreamingAssets folder.");
+                return 0;
+            }
+        }
         ctx->bundle_count = ctx->bundle_index = 1;
-        const wchar_t *name = wcsrchr(path, L'\\');
         return !should_scan_bundle_name(ctx, name ? name + 1 : path) || process_unity_file(ctx, path);
     }
 
@@ -2246,10 +2290,22 @@ static int scan_import_source(ImportContext *ctx, const wchar_t *input) {
             *name = L'\0';
     }
     wchar_t *name = wcsrchr(game_dir, L'\\');
-    if (name && (!_wcsicmp(name + 1, L"MoguriMain") ||
-                 !_wcsicmp(name + 1, L"MoguriFiles") || !_wcsicmp(name + 1, L"Moguri"))) {
+    if (name && is_moguri_folder(name + 1)) {
         *name = L'\0';
         moguri_overlay = 1;
+    }
+    if (ctx->moguri_overlay_only && !is_moguri_streaming_dir(streaming)) {
+        for (size_t i = 0; i < sizeof(moguri_folders) / sizeof(*moguri_folders); i++) {
+            swprintf(probe, 2048, L"%ls\\%ls\\StreamingAssets", game_dir, moguri_folders[i]);
+            if (wcslen(probe) < 1024 && dir_exists_w(probe)) {
+                wcscpy(streaming, probe);
+                break;
+            }
+        }
+        if (!is_moguri_streaming_dir(streaming)) {
+            import_logf(ctx, 1, "Overlay mode requires a dedicated Moguri StreamingAssets folder.");
+            return 0;
+        }
     }
 
     swprintf(probe, 2048, L"%ls\\p0data*.bin", streaming);
@@ -2271,11 +2327,14 @@ static int scan_import_source(ImportContext *ctx, const wchar_t *input) {
     }
 
     wchar_t resources[2048] = {0}, base_battle[2048] = {0}, world_bundle[2048] = {0};
-    if (ctx->import_textures || ctx->list_only) {
-        int scan_resources = asset_matches(ctx, "models/2/5414/db_0.png", steam_zidane_textures[0]) ||
-                             asset_matches(ctx, "models/2/5414/db_1.png", steam_zidane_textures[1]);
-        for (size_t i = 0; i < sizeof(world_atlases) / sizeof(*world_atlases); i++)
-            scan_resources |= asset_matches(ctx, world_atlases[i].path, world_atlases[i].name);
+    if (!ctx->moguri_overlay_only &&
+        (ctx->import_models || ctx->import_battlebg || ctx->import_worldmap || ctx->list_only)) {
+        int scan_resources = (ctx->import_models || ctx->list_only) &&
+            (asset_matches(ctx, "models/2/5414/db_0.png", steam_zidane_textures[0]) ||
+             asset_matches(ctx, "models/2/5414/db_1.png", steam_zidane_textures[1]));
+        if (ctx->import_worldmap || ctx->list_only)
+            for (size_t i = 0; i < sizeof(world_atlases) / sizeof(*world_atlases); i++)
+                scan_resources |= asset_matches(ctx, world_atlases[i].path, world_atlases[i].name);
         if (scan_resources) {
             static const wchar_t *locations[] = {L"x64\\FF9_Data", L"x86\\FF9_Data", L"FF9_Data"};
             for (size_t i = 0; i < sizeof(locations) / sizeof(*locations); i++) {
@@ -2288,21 +2347,20 @@ static int scan_import_source(ImportContext *ctx, const wchar_t *input) {
         }
         if (moguri_overlay) {
             swprintf(probe, 2048, L"%ls\\p0data2.bin", streaming);
-            if (!file_exists_w(probe)) {
+            if ((ctx->import_models || ctx->import_battlebg || ctx->list_only) && !file_exists_w(probe)) {
                 swprintf(probe, 2048, L"%ls\\StreamingAssets\\p0data2.bin", game_dir);
                 if (file_exists_w(probe))
                     wcscpy(base_battle, probe);
             }
             swprintf(probe, 2048, L"%ls\\p0data3.bin", streaming);
-            if (!file_exists_w(probe)) {
+            if ((ctx->import_worldmap || ctx->list_only) && !file_exists_w(probe)) {
                 swprintf(probe, 2048, L"%ls\\StreamingAssets\\p0data3.bin", game_dir);
                 if (file_exists_w(probe))
                     wcscpy(world_bundle, probe);
             }
-        } else if (ctx->is_moguri) {
-            static const wchar_t *const moguri_dirs[] = {L"MoguriMain", L"MoguriFiles", L"Moguri"};
-            for (size_t i = 0; i < sizeof(moguri_dirs) / sizeof(*moguri_dirs); i++) {
-                swprintf(probe, 2048, L"%ls\\%ls\\StreamingAssets\\p0data3.bin", game_dir, moguri_dirs[i]);
+        } else if (ctx->is_moguri && (ctx->import_worldmap || ctx->list_only)) {
+            for (size_t i = 0; i < sizeof(moguri_folders) / sizeof(*moguri_folders); i++) {
+                swprintf(probe, 2048, L"%ls\\%ls\\StreamingAssets\\p0data3.bin", game_dir, moguri_folders[i]);
                 if (file_exists_w(probe)) {
                     wcscpy(world_bundle, probe);
                     break;
@@ -2356,6 +2414,11 @@ int ff9_importer_run(const FF9ImportOptions *opts, FF9ImportProgressFn cb, void 
     ctx.import_backgrounds = opts->import_backgrounds ? 1 : 0;
     ctx.import_audio       = opts->import_audio ? 1 : 0;
     ctx.import_textures    = opts->import_textures ? 1 : 0;
+    ctx.import_models      = opts->import_models;
+    ctx.import_battlebg    = opts->import_battlebg;
+    ctx.import_worldmap    = opts->import_worldmap;
+    ctx.moguri_overlay_only = ctx.is_moguri && opts->moguri_overlay_only;
+    select_texture_categories(&ctx);
     ctx.loose_layers       = opts->loose_layers ? 1 : 0;
     ctx.camera             = (opts->camera >= 0) ? opts->camera : -1;
     ctx.cancel_requested   = opts->cancel_requested;
@@ -2406,6 +2469,13 @@ static void print_usage(void) {
            "Options:\n"
            "  --out <dir>       Output mod folder (default: mods\\steam_imported or mods\\moguri_imported)\n"
            "  --moguri          Tag manifest as Moguri Mod (priority 20, TileSize=64 metadata)\n"
+           "  --moguri-only     Select Moguri and skip base Steam/GOG archive fallbacks\n"
+           "  --textures        Enable all texture categories (default without category flags)\n"
+           "  --models          Include model and weapon textures\n"
+           "  --battlebg        Include battle arena textures\n"
+           "  --worldmap        Include world terrain, effects and actor textures\n"
+           "                    Category flags limit textures to the selected categories\n"
+           "  --help            Show this help\n"
            "  --filter <text>   Only extract/list assets matching substring (e.g. fbg_n02 or music)\n"
            "  --list            List contents & container paths without writing files\n"
            "  --camera <id>     Export only this camera (default: all)\n"
@@ -2417,6 +2487,7 @@ static void print_usage(void) {
 
 int wmain(int argc, wchar_t **argv) {
     if (argc < 2) { print_usage(); return 1; }
+    if (!wcscmp(argv[1], L"--help")) { print_usage(); return 0; }
 
     ImportContext ctx;
     memset(&ctx, 0, sizeof(ctx));
@@ -2428,6 +2499,12 @@ int wmain(int argc, wchar_t **argv) {
     const wchar_t *input_w = argv[1];
     for (int i = 2; i < argc; i++) {
         if (wcscmp(argv[i], L"--moguri") == 0) ctx.is_moguri = 1;
+        else if (!wcscmp(argv[i], L"--moguri-only")) ctx.is_moguri = ctx.moguri_overlay_only = 1;
+        else if (!wcscmp(argv[i], L"--textures")) ctx.import_textures = 1;
+        else if (!wcscmp(argv[i], L"--models")) ctx.import_models = 1;
+        else if (!wcscmp(argv[i], L"--battlebg")) ctx.import_battlebg = 1;
+        else if (!wcscmp(argv[i], L"--worldmap")) ctx.import_worldmap = 1;
+        else if (!wcscmp(argv[i], L"--help")) { print_usage(); return 0; }
         else if (wcscmp(argv[i], L"--list") == 0) ctx.list_only = 1;
         else if (wcscmp(argv[i], L"--all-bytes") == 0) ctx.dump_raw_bytes = 1;
         else if (wcscmp(argv[i], L"--raw") == 0) ctx.raw_field = 1;
@@ -2450,6 +2527,7 @@ int wmain(int argc, wchar_t **argv) {
         }
     }
 
+    select_texture_categories(&ctx);
     snprintf(ctx.mod_id, sizeof(ctx.mod_id), "%s", ctx.is_moguri ? "moguri_imported" : "steam_imported");
     if (ctx.out_mod_dir[0] == '\0') {
         snprintf(ctx.out_mod_dir, sizeof(ctx.out_mod_dir), "mods/%s", ctx.mod_id);

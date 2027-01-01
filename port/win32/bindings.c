@@ -31,13 +31,14 @@ const FF9HotkeyDefault ff9_hotkey_defaults[FF9_HOTKEY_COUNT] = {
     {"shader",         "Cycle post-process shader",        {SDL_SCANCODE_F8, 0}},
     {"fps",            "Toggle FPS overlay",               {SDL_SCANCODE_F9, 0}},
     {"quick_menu",     "Toggle Quick Menu",                {SDL_SCANCODE_F10, 0}},
-    {"fullscreen",     "Toggle borderless fullscreen",     {SDL_SCANCODE_F11, 0}},
+    {"fullscreen",     "Toggle borderless fullscreen",     {SDL_SCANCODE_UNKNOWN, 0}},
     {"screenshot",     "Save PNG screenshot",              {SDL_SCANCODE_F12, 0}},
     {"warp",           "Warp to the World Map",            {SDL_SCANCODE_F12, KMOD_CTRL}},
     {"fullscreen_alt", "Toggle fullscreen (alternate)",    {SDL_SCANCODE_RETURN, KMOD_ALT}},
     {"fast_forward",   "Hold to fast-forward",              {SDL_SCANCODE_TAB, 0}},
     {"dump_textures",  "Toggle texture dumping",           {SDL_SCANCODE_F1, KMOD_CTRL}},
-    {"overrides",      "Toggle texture overrides",         {SDL_SCANCODE_UNKNOWN, 0}}
+    {"overrides",      "Toggle texture overrides",         {SDL_SCANCODE_F11, 0}},
+    {"cycle_pack",     "Cycle imported asset packs",        {SDL_SCANCODE_F11, KMOD_SHIFT}}
 };
 
 static const struct {
@@ -156,6 +157,8 @@ void ff9_load_bindings(FF9Bindings *bindings, const char *path) {
 
     enum { OTHER, KEYBOARD, GAMEPAD, HOTKEYS } section = OTHER;
     int has_quick_menu_binding = 0;
+    int has_pack_binding = 0;
+    int has_overrides_binding = 0;
     char line[512];
     while (fgets(line, sizeof(line), file)) {
         if (!strchr(line, '\n') && !feof(file)) {
@@ -182,8 +185,11 @@ void ff9_load_bindings(FF9Bindings *bindings, const char *path) {
                 parse_hotkey(value, &bindings->hotkeys[KEY_QUICK_MENU]);
             for (int i = 0; i < FF9_HOTKEY_COUNT; ++i) {
                 if (SDL_strcasecmp(key, ff9_hotkey_defaults[i].id) != 0) continue;
-                if (parse_hotkey(value, &bindings->hotkeys[i]) && i == KEY_QUICK_MENU)
-                    has_quick_menu_binding = 1;
+                if (parse_hotkey(value, &bindings->hotkeys[i])) {
+                    if (i == KEY_QUICK_MENU) has_quick_menu_binding = 1;
+                    if (i == KEY_CYCLE_PACK) has_pack_binding = 1;
+                    if (i == KEY_OVERRIDES) has_overrides_binding = 1;
+                }
                 break;
             }
         } else {
@@ -202,6 +208,13 @@ void ff9_load_bindings(FF9Bindings *bindings, const char *path) {
         }
     }
     fclose(file);
+    /* Shift the previous default fullscreen binding to the existing Alt+Enter shortcut. */
+    const FF9Chord f11 = ff9_hotkey_defaults[KEY_OVERRIDES].chord;
+    if (!has_pack_binding && ff9_same_hotkey(bindings->hotkeys[KEY_FULLSCREEN], f11) &&
+        (!has_overrides_binding || bindings->hotkeys[KEY_OVERRIDES].key == SDL_SCANCODE_UNKNOWN)) {
+        bindings->hotkeys[KEY_FULLSCREEN] = ff9_hotkey_defaults[KEY_FULLSCREEN].chord;
+        bindings->hotkeys[KEY_OVERRIDES] = f11;
+    }
 }
 
 int ff9_write_bindings(FILE *file, const FF9Bindings *bindings) {

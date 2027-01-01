@@ -1084,6 +1084,27 @@ static void run_hotkey(enum FF9Hotkey action) {
         port_log("Texture overrides: %s\n", on ? "ON" : "OFF");
         break;
     }
+    case KEY_CYCLE_PACK: {
+        const ModPackProfile profile = mod_registry_cycle_pack();
+        if (profile == MOD_PACK_COUNT) {
+            gl_present_toast("Could Not Switch Asset Packs");
+            port_log("asset pack: could not update mods/mods_order.json\n");
+            break;
+        }
+        mod_watch_reset();
+        audio_replacement_reload(NULL);
+        psx_cd_mod_reload();
+        gl_backend_refresh_mods();
+        if (profile != MOD_PACK_NATIVE) {
+            if (ps1_authentic.active)
+                toggle_ps1_authentic_preset();
+            gl_backend_set_overrides_enabled(1);
+        }
+        const char *name = mod_registry_pack_name(profile);
+        gl_present_toast(name);
+        port_log("asset pack: %s\n", name);
+        break;
+    }
     case KEY_SCALE: {
         const int cur = graphics_value(action);
         set_graphics_value(action, cur == 1 ? 2 : cur == 2 ? 4 : 1);
@@ -1221,8 +1242,8 @@ static void present(void) {
     static uint32_t last_tex_log;
     gl_scene_on_present();
     const uint32_t now_ms = SDL_GetTicks();
-    if (hot_reload && gl_backend_ready)
-        mod_watch_tick(now_ms);
+    if (gl_backend_ready)
+        mod_watch_tick(now_ms, hot_reload);
     if (now_ms - last_tex_log >= 5000u) {
         uint32_t hits = 0, misses = 0, entries = 0;
         tex_hash_stats(&hits, &misses, &entries);

@@ -118,7 +118,7 @@ static void watch_complete(ModJob *base) {
     WatchJob *job = (WatchJob *)base;
     if (job->generation == generation) {
         if (!job->scan && !warned) {
-            port_log("hot reload: could not scan mods; check for an unreadable or invalid mod.json\n");
+            port_log("hot reload: could not scan mods; check mod.json and mods_order.json\n");
             warned = 1;
         } else if (job->scan) {
             warned = 0;
@@ -136,10 +136,12 @@ static void watch_complete(ModJob *base) {
     watch_discard(base);
 }
 
-void mod_watch_tick(uint32_t now_ms) {
+void mod_watch_tick(uint32_t now_ms, int watch_assets) {
     if (pending || now_ms - last_poll < POLL_MS)
         return;
     last_poll = now_ms;
+    if (!watch_assets && !mod_registry_order_changed())
+        return;
     WatchJob *job = calloc(1, sizeof(*job));
     if (!job)
         return;

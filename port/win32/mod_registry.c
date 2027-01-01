@@ -38,10 +38,39 @@ typedef struct ModRegistryScan {
     Conflict *conflicts;
     int conflict_count;
     size_t conflict_capacity;
+    FILETIME order_mtime;
+    int order_exists;
 } Registry;
 
 static SRWLOCK registry_lock = SRWLOCK_INIT;
 static Registry registry;
+
+static int read_order_stamp(Registry *r, const char *path) {
+    WIN32_FILE_ATTRIBUTE_DATA data;
+    if (GetFileAttributesExA(path, GetFileExInfoStandard, &data)) {
+        r->order_exists = 1;
+        r->order_mtime = data.ftLastWriteTime;
+        return 1;
+    }
+    DWORD err = GetLastError();
+    r->order_exists = 0;
+    r->order_mtime = (FILETIME){0};
+    return err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND;
+}
+
+static int same_order_stamp(const Registry *a, const Registry *b) {
+    return a->order_exists == b->order_exists &&
+           CompareFileTime(&a->order_mtime, &b->order_mtime) == 0;
+}
+
+static int order_stamp_current(const Registry *r) {
+    Registry stamp = {0};
+    return read_order_stamp(&stamp, ORDER_PATH) && same_order_stamp(r, &stamp);
+}
+
+int mod_registry_order_changed(void) {
+    return !order_stamp_current(&registry);
+}
 
 static void registry_free(Registry *r) {
     free(r->mods);
@@ -201,7 +230,7 @@ static int scan_mods(Registry *r, const JVal *order, int watching) {
     int ok = 1;
     do {
         if ((item.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
-            strcmp(item.cFileName, ".") && strcmp(item.cFileName, ".."))
+            item.cFileName[0] != '_' && item.cFileName[0] != '.')
             ok = scan_manifest(r, item.cFileName, order, watching);
     } while (ok && FindNextFileA(dir, &item));
     ok = ok && GetLastError() == ERROR_NO_MORE_FILES;
@@ -353,7 +382,7 @@ static void write_order_entry(FILE *f, int *count, const char *id, int enabled, 
     fprintf(f, ", \"enabled\": %s, \"priority\": %d}", enabled ? "true" : "false", priority);
 }
 
-static int save_order(const Registry *r, const JVal *previous) {
+static int save_order(Registry *r, const JVal *previous) {
     if (r->mod_count == 0 && !j_at(previous, 0)) {
         DWORD attrs = GetFileAttributesA(MOD_ROOT);
         if (attrs == INVALID_FILE_ATTRIBUTES)
@@ -382,7 +411,8 @@ static int save_order(const Registry *r, const JVal *previous) {
         if (fclose(f) != 0)
             ok = 0;
     }
-    if (ok && MoveFileExA(temp, ORDER_PATH, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+    if (ok && order_stamp_current(r) && read_order_stamp(r, temp) &&
+        MoveFileExA(temp, ORDER_PATH, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
         return 1;
     DeleteFileA(temp);
     return 0;
@@ -409,6 +439,8 @@ static void log_conflicts(const Registry *r) {
 
 static int update_registry(int save, int idx, int direction) {
     Registry next = {0};
+    if (!read_order_stamp(&next, ORDER_PATH))
+        return 0;
     JVal *order = read_json(ORDER_PATH);
     int ok;
     if (idx < 0) {
@@ -473,6 +505,80 @@ int mod_registry_toggle(int idx) {
 int mod_registry_move(int idx, int direction) {
     return idx >= 0 && idx < INT_MAX && (direction == -1 || direction == 1) &&
            update_registry(1, idx, direction);
+}
+
+static const char *const pack_names[] = {
+    "Native PS1", "Steam HD", "Moguri + Steam HD", "Moguri Only"
+};
+
+const char *mod_registry_pack_name(ModPackProfile profile) {
+    return (unsigned)profile < MOD_PACK_COUNT ? pack_names[profile] : "";
+}
+
+static int pack_available(ModPackProfile profile, int steam, int moguri) {
+    switch (profile) {
+    case MOD_PACK_NATIVE: return 1;
+    case MOD_PACK_STEAM: return steam >= 0;
+    case MOD_PACK_MOGURI_STEAM: return steam >= 0 && moguri >= 0;
+    case MOD_PACK_MOGURI: return moguri >= 0;
+    default: return 0;
+    }
+}
+
+int mod_registry_pack_available(ModPackProfile profile) {
+    return pack_available(profile, find_mod(&registry, "steam_imported"),
+                          find_mod(&registry, "moguri_imported"));
+}
+
+static ModPackProfile select_pack(ModPackProfile profile) {
+    Registry next = {0};
+    if (!read_order_stamp(&next, ORDER_PATH))
+        return MOD_PACK_COUNT;
+    JVal *order = read_json(ORDER_PATH);
+    int ok = (!next.order_exists || (order && order->type == J_ARR)) && scan_mods(&next, order, 1);
+    if (ok) {
+        const int steam = find_mod(&next, "steam_imported");
+        const int moguri = find_mod(&next, "moguri_imported");
+        if (profile == MOD_PACK_COUNT) {
+            const int steam_on = steam >= 0 && next.mods[steam].info.enabled;
+            const int moguri_on = moguri >= 0 && next.mods[moguri].info.enabled;
+            profile = moguri_on ? (steam_on ? MOD_PACK_MOGURI_STEAM : MOD_PACK_MOGURI)
+                                : (steam_on ? MOD_PACK_STEAM : MOD_PACK_NATIVE);
+            do {
+                profile = (profile + 1) % MOD_PACK_COUNT;
+            } while (!pack_available(profile, steam, moguri));
+        }
+        ok = pack_available(profile, steam, moguri);
+        if (ok) {
+            if (steam >= 0)
+                next.mods[steam].info.enabled = profile == MOD_PACK_STEAM || profile == MOD_PACK_MOGURI_STEAM;
+            if (moguri >= 0)
+                next.mods[moguri].info.enabled = profile == MOD_PACK_MOGURI || profile == MOD_PACK_MOGURI_STEAM;
+            if (profile == MOD_PACK_MOGURI_STEAM && next.mods[moguri].info.priority <= next.mods[steam].info.priority) {
+                if (next.mods[steam].info.priority == INT_MAX)
+                    next.mods[steam].info.priority--;
+                next.mods[moguri].info.priority = next.mods[steam].info.priority + 1;
+                qsort(next.mods, next.mod_count, sizeof(*next.mods), by_priority);
+            }
+            ok = index_overrides(&next) && save_order(&next, order);
+        }
+    }
+    jval_free(order);
+    if (!ok) {
+        registry_free(&next);
+        return MOD_PACK_COUNT;
+    }
+    Registry old = publish_registry(next);
+    registry_free(&old);
+    return profile;
+}
+
+int mod_registry_set_pack(ModPackProfile profile) {
+    return (unsigned)profile < MOD_PACK_COUNT && select_pack(profile) != MOD_PACK_COUNT;
+}
+
+ModPackProfile mod_registry_cycle_pack(void) {
+    return select_pack(MOD_PACK_COUNT);
 }
 
 static int normalize_path(const char *input, char out[MOD_REGISTRY_PATH_SIZE]) {
@@ -592,8 +698,10 @@ ModRegistryScan *mod_registry_scan_for_watch(void) {
     Registry *scan = calloc(1, sizeof(*scan));
     if (!scan)
         return NULL;
-    JVal *order = read_json(ORDER_PATH);
-    int ok = scan_mods(scan, order, 1) && index_overrides(scan);
+    int ok = read_order_stamp(scan, ORDER_PATH);
+    JVal *order = ok && scan->order_exists ? read_json(ORDER_PATH) : NULL;
+    ok = ok && (!scan->order_exists || (order && order->type == J_ARR)) &&
+         scan_mods(scan, order, 1) && index_overrides(scan) && order_stamp_current(scan);
     jval_free(order);
     if (!ok) {
         mod_registry_discard_scan(scan);
@@ -648,7 +756,7 @@ static int scans_match(const Registry *a, const Registry *b, int compare_stamps)
 }
 
 int mod_registry_scans_match(const ModRegistryScan *a, const ModRegistryScan *b) {
-    return scans_match(a, b, 1);
+    return a && b && same_order_stamp(a, b) && scans_match(a, b, 1);
 }
 
 static const char *owner_folder(const Registry *r, int owner) {
@@ -679,7 +787,7 @@ static int audio_providers_changed(const Registry *old, size_t a, size_t b) {
 
 int mod_registry_publish_scan(ModRegistryScan *scan, void (*changed)(const char *path, void *ctx),
                               void *ctx) {
-    if (mod_registry_scans_match(&registry, scan)) {
+    if (!order_stamp_current(scan) || mod_registry_scans_match(&registry, scan)) {
         mod_registry_discard_scan(scan);
         return 0;
     }

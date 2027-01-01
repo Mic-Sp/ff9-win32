@@ -70,7 +70,10 @@ struct Settings {
     int import_moguri = 0;
     int import_bgs = 1;
     int import_audio = 1;
-    int import_textures = 0;
+    int import_models = 1;
+    int import_battlebg = 1;
+    int import_worldmap = 1;
+    int import_moguri_overlay = -1;
     int import_auto_enable = 1;
     FF9Bindings bindings = {};
 };
@@ -181,7 +184,10 @@ Settings read_settings(const std::string &ini) {
     s.import_moguri = number("import_moguri", s.import_moguri, 0, 1);
     s.import_bgs = number("import_bgs", s.import_bgs, 0, 1);
     s.import_audio = number("import_audio", s.import_audio, 0, 1);
-    s.import_textures = number("import_textures", s.import_textures, 0, 1);
+    s.import_models = number("import_models", s.import_models, 0, 1);
+    s.import_battlebg = number("import_battlebg", s.import_battlebg, 0, 1);
+    s.import_worldmap = number("import_worldmap", s.import_worldmap, 0, 1);
+    s.import_moguri_overlay = number("import_moguri_overlay", s.import_moguri_overlay, -1, 1);
     s.import_auto_enable = number("import_auto_enable", s.import_auto_enable, 0, 1);
     return s;
 }
@@ -198,12 +204,14 @@ bool save_settings(const std::string &dir, const std::string &ini, const Setting
             "disc=%d\r\nworld_pos=%d\r\nworld_x=%d\r\nworld_y=%d\r\nno_movie=%d\r\n"
             "show_fps=%d\r\npad_index=%d\r\ndeadzone=%d\r\nstick_dpad=%d\r\n"
             "steam_dir=%s\r\nimport_moguri=%d\r\nimport_bgs=%d\r\nimport_audio=%d\r\n"
-            "import_textures=%d\r\nimport_auto_enable=%d\r\n",
+            "import_models=%d\r\nimport_battlebg=%d\r\nimport_worldmap=%d\r\n"
+            "import_moguri_overlay=%d\r\nimport_auto_enable=%d\r\n",
             s.source.c_str(), s.data.c_str(), s.authentic, s.scale, s.wide, s.opengl,
             s.overrides, s.models, s.scenario, s.field, s.battle, s.disc, s.world_pos,
             s.world_x, s.world_y, s.no_movie, s.show_fps, s.pad_index, s.deadzone, s.stick_dpad,
             s.steam_dir.c_str(), s.import_moguri, s.import_bgs, s.import_audio,
-            s.import_textures, s.import_auto_enable) >= 0;
+            s.import_models, s.import_battlebg, s.import_worldmap,
+            s.import_moguri_overlay, s.import_auto_enable) >= 0;
         if (ok) ok = ff9_write_bindings(file, &s.bindings) != 0;
         ok = std::fclose(file) == 0 && ok;
     }
@@ -814,7 +822,10 @@ struct ImportJob {
     int is_moguri = 0;
     int import_bgs = 1;
     int import_audio = 1;
-    int import_textures = 0;
+    int import_models = 1;
+    int import_battlebg = 1;
+    int import_worldmap = 1;
+    int moguri_overlay_only = 0;
     int auto_enable = 1;
     volatile int cancel_requested = 0;
     SDL_mutex *mutex = nullptr;
@@ -844,7 +855,10 @@ int run_importer_thread(void *user) {
     opts.is_moguri            = job.is_moguri;
     opts.import_backgrounds   = job.import_bgs;
     opts.import_audio         = job.import_audio;
-    opts.import_textures      = job.import_textures;
+    opts.import_models        = job.import_models;
+    opts.import_battlebg      = job.import_battlebg;
+    opts.import_worldmap      = job.import_worldmap;
+    opts.moguri_overlay_only  = job.moguri_overlay_only;
     opts.loose_layers         = 0;
     opts.camera               = -1;
     opts.cancel_requested     = &job.cancel_requested;
@@ -873,7 +887,7 @@ void ensure_imported_mod_enabled(const std::string &cwd, const std::string &mod_
     }
 }
 
-void mods_tab_panel(const std::string &cwd, bool busy) {
+void mods_tab_panel(const std::string &cwd, bool busy, std::string &message) {
     ImGui::SeparatorText("Installed Mods");
     ImGui::BeginDisabled(busy);
     if (ImGui::Button("Refresh Mods")) {
@@ -885,6 +899,19 @@ void mods_tab_panel(const std::string &cwd, bool busy) {
     ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
     ImGui::TextWrapped("Mods load from %s\\mods in priority and load-order sequence.", utf8(cwd).c_str());
     ImGui::PopStyleColor();
+
+    for (int i = 0; i < MOD_PACK_COUNT; ++i) {
+        const auto profile = static_cast<ModPackProfile>(i);
+        if (i > 0) ImGui::SameLine();
+        ImGui::BeginDisabled(busy || !mod_registry_pack_available(profile));
+        if (ImGui::Button(mod_registry_pack_name(profile))) {
+            LauncherWorkingDirGuard guard(cwd);
+            message = mod_registry_set_pack(profile)
+                ? std::string(mod_registry_pack_name(profile)) + " selected."
+                : "Could not update the asset pack selection.";
+        }
+        ImGui::EndDisabled();
+    }
 
     const int count = mod_registry_get_count();
     const int conflicts = mod_registry_get_conflict_count();
@@ -1028,7 +1055,18 @@ void asset_importer_panel(SDL_Window *window, const std::string &cwd, Settings &
 
         checkbox("Field Backgrounds (HD Layered Atlases)", s.import_bgs);
         checkbox("Music & Audio (Looping OGG)", s.import_audio);
-        checkbox("Additional 2D/3D Textures", s.import_textures);
+        checkbox("3D Models & Weapons (512px Sheets)", s.import_models);
+        checkbox("Battle Arenas (HD Stage Pages)", s.import_battlebg);
+        checkbox("World Map (Terrain Atlas & Animated Water)", s.import_worldmap);
+        int overlay_only = 0;
+        if (s.import_moguri) {
+            const DWORD steam_pack = GetFileAttributesA((cwd + "\\mods\\steam_imported").c_str());
+            const int default_overlay = steam_pack != INVALID_FILE_ATTRIBUTES && (steam_pack & FILE_ATTRIBUTE_DIRECTORY);
+            overlay_only = s.import_moguri_overlay < 0 ? default_overlay : s.import_moguri_overlay;
+            const int previous_overlay = overlay_only;
+            checkbox("Overlay Mode (Skip Base Steam Fallbacks)", overlay_only);
+            if (overlay_only != previous_overlay) s.import_moguri_overlay = overlay_only;
+        }
         checkbox("Enable Imported Mod Automatically", s.import_auto_enable);
 
         if (ImGui::CollapsingHeader("Advanced Filter")) {
@@ -1048,7 +1086,8 @@ void asset_importer_panel(SDL_Window *window, const std::string &cwd, Settings &
         ImGui::PopStyleColor();
 
         ImGui::Spacing();
-        const bool nothing_selected = !s.import_bgs && !s.import_audio && !s.import_textures;
+        const bool nothing_selected = !s.import_bgs && !s.import_audio &&
+                                      !s.import_models && !s.import_battlebg && !s.import_worldmap;
         ImGui::BeginDisabled(!detected.valid || nothing_selected || !job.mutex);
         if (ImGui::Button("Start Import", ImVec2(140, 32))) {
             job.is_moguri = (detected.has_moguri && s.import_moguri) ? 1 : 0;
@@ -1059,7 +1098,10 @@ void asset_importer_panel(SDL_Window *window, const std::string &cwd, Settings &
             job.filter = filter_buf;
             job.import_bgs = s.import_bgs;
             job.import_audio = s.import_audio;
-            job.import_textures = s.import_textures;
+            job.import_models = s.import_models;
+            job.import_battlebg = s.import_battlebg;
+            job.import_worldmap = s.import_worldmap;
+            job.moguri_overlay_only = overlay_only;
             job.auto_enable = s.import_auto_enable;
             job.cancel_requested = 0;
 
@@ -1309,7 +1351,7 @@ void show_launcher(SDL_Window *window, const std::string &dir) {
                 if (ImGui::BeginTabItem("Mods")) {
                     bindings_editor.cancel();
                     if ( ImGui::BeginChild("mods_tab_child", ImVec2(0, 0), ImGuiChildFlags_Borders)) {
-                        mods_tab_panel(cwd, setup.thread != nullptr || importer.thread != nullptr || game != nullptr);
+                        mods_tab_panel(cwd, setup.thread != nullptr || importer.thread != nullptr, message);
                     }
                     ImGui::EndChild();
                     ImGui::EndTabItem();

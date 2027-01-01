@@ -25,6 +25,16 @@ int mod_registry_reload(void);
 int mod_registry_toggle(int idx);
 int mod_registry_move(int idx, int direction);
 
+typedef enum {
+    MOD_PACK_NATIVE, MOD_PACK_STEAM, MOD_PACK_MOGURI_STEAM, MOD_PACK_MOGURI, MOD_PACK_COUNT
+} ModPackProfile;
+
+const char *mod_registry_pack_name(ModPackProfile profile);
+int mod_registry_pack_available(ModPackProfile profile);
+int mod_registry_set_pack(ModPackProfile profile);
+/* Returns the selected profile, or MOD_PACK_COUNT on failure. */
+ModPackProfile mod_registry_cycle_pack(void);
+
 /* Thread-safe lookups return copies that remain valid after a reload. An invalid
  * mod index returns an info struct with an empty id. Paths are relative to the game cwd. */
 int mod_registry_resolve(const char *rel_path, char *out, size_t out_size);
@@ -37,6 +47,7 @@ ModRegistryInfo mod_registry_get_conflict_provider(int idx, int provider);
 /* Worker-built snapshots for the watcher. Publishing consumes the snapshot and
  * reports changed winning paths on the game thread, after the index is visible. */
 typedef struct ModRegistryScan ModRegistryScan;
+int mod_registry_order_changed(void);
 ModRegistryScan *mod_registry_scan_for_watch(void);
 void mod_registry_discard_scan(ModRegistryScan *scan);
 int mod_registry_scans_match(const ModRegistryScan *a, const ModRegistryScan *b);

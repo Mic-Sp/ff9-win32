@@ -21,10 +21,14 @@ typedef struct {
     int is_moguri;                    /* 0 = Steam/GOG (2x), 1 = Moguri Mod (4x) */
     int import_backgrounds;           /* 1 = slice p0data11..19 field background atlases + .bgs */
     int import_audio;                 /* 1 = unwrap AKB2 audio tracks to .ogg + .loop.json */
-    int import_textures;              /* 1 = extract non-field Texture2D PNGs */
+    int import_textures;              /* Legacy all-textures default when no category flag is set */
     int loose_layers;                 /* 0 = packed per-camera atlases (default), 1 = loose layer PNGs */
     int camera;                       /* -1 = all cameras, 0..255 = single camera */
     volatile int *cancel_requested;   /* Non-zero aborts cleanly between objects/bundles */
+    int import_models;                /* Model and weapon textures */
+    int import_battlebg;              /* Battle arena textures */
+    int import_worldmap;              /* World terrain, effects and actor textures */
+    int moguri_overlay_only;         /* With is_moguri, use only the dedicated Moguri source */
 } FF9ImportOptions;
 
 typedef struct {
