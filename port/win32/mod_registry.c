@@ -292,6 +292,7 @@ static int index_overrides(Registry *r) {
             !index_directory(r, i, "models", "*.json", INDEX_SHALLOW) ||
             !index_directory(r, i, "models", "*", INDEX_MODEL_TEXTURES) ||
             !index_directory(r, i, "battlemap/battlemodel/6", "*", INDEX_MODEL_TEXTURES) ||
+            !index_directory(r, i, "battlebg", "*", INDEX_MODEL_TEXTURES) ||
             !index_directory(r, i, "textures", "*.png", INDEX_SHALLOW) ||
             !index_directory(r, i, "backgrounds", "*", INDEX_RECURSIVE) ||
             !index_directory(r, i, "audio", "*", INDEX_AUDIO) ||
@@ -614,6 +615,7 @@ static int watch_audio(const char *path) {
 static int watch_asset(const char *path) {
     return _strnicmp(path, "models/", 7) == 0 ||
            _strnicmp(path, "battlemap/battlemodel/6/", 24) == 0 ||
+           _strnicmp(path, "battlebg/", 9) == 0 ||
            _strnicmp(path, "backgrounds/", 12) == 0 ||
            _strnicmp(path, "textures/", 9) == 0 || watch_audio(path);
 }

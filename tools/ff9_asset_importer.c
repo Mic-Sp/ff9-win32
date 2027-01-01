@@ -289,8 +289,8 @@ static uint8_t *decode_unity_texture2d(uint32_t w, uint32_t h, int32_t fmt,
     uint8_t *dst = (uint8_t *)calloc(1, out_bytes);
     if (!dst) return NULL;
 
-    if (fmt == UTEX_RGBA32 || fmt == UTEX_ARGB32 || fmt == UTEX_BGRA32 || fmt == UTEX_RGB24) {
-        size_t bpp = (fmt == UTEX_RGB24) ? 3u : 4u;
+    if (fmt == UTEX_RGBA32 || fmt == UTEX_ARGB32 || fmt == UTEX_BGRA32 || fmt == UTEX_RGB24 || fmt == UTEX_RGB565) {
+        size_t bpp = fmt == UTEX_RGB565 ? 2u : fmt == UTEX_RGB24 ? 3u : 4u;
         if (src_len < (size_t)w * (size_t)h * bpp) { free(dst); return NULL; }
         for (uint32_t y = 0; y < h; y++) {
             uint32_t dst_y = h - 1u - y; /* Flip vertically */
@@ -306,6 +306,10 @@ static uint8_t *decode_unity_texture2d(uint32_t w, uint32_t h, int32_t fmt,
                 } else if (fmt == UTEX_BGRA32) {
                     drow[x*4+0] = srow[x*4+2]; drow[x*4+1] = srow[x*4+1];
                     drow[x*4+2] = srow[x*4+0]; drow[x*4+3] = srow[x*4+3];
+                } else if (fmt == UTEX_RGB565) {
+                    rgb565_to_rgb8(rd_u16_le(srow + x * 2u), drow + x * 4u,
+                                   drow + x * 4u + 1, drow + x * 4u + 2);
+                    drow[x*4+3] = 255;
                 } else { /* RGB24 */
                     drow[x*4+0] = srow[x*3+0]; drow[x*4+1] = srow[x*3+1];
                     drow[x*4+2] = srow[x*3+2]; drow[x*4+3] = 255;
@@ -1422,7 +1426,28 @@ static void model_texture_stem(const ImportContext *ctx, const char *asset,
     if (end == (suffix ? suffix + 1 : file) || _stricmp(end, ".png") ||
         (!suffix && (category != 6 || slot != model)) || (suffix && (unsigned long)slot > 255))
         return;
+    /* Trance Garnet's first two Steam pages are in body/head order. */
+    if (category == 2 && model == 583 && suffix && slot <= 1)
+        slot = 1 - slot;
     snprintf(stem, capacity, "%s/models/%d/%d/%d_%ld", ctx->out_mod_dir, category, model, model, suffix ? slot : 0);
+}
+
+static const char *const steam_zidane_textures[] = {
+    "dbfile0000_zidane_dagger", "dbfile0001_zidane_dagger"
+};
+
+static int battle_bg_texture_stem(const ImportContext *ctx, const char *asset,
+                                  char *stem, size_t capacity) {
+    const char prefix[] = "battlemap/battlemodel/battlemap_all/bbg_b";
+    if (!_strnicmp(asset, "assets/resources/", 17)) asset += 17;
+    if (_strnicmp(asset, prefix, sizeof(prefix) - 1)) return 0;
+    unsigned id, slot;
+    int used = 0;
+    if (sscanf(asset + sizeof(prefix) - 1, "%3u/image%3u%n", &id, &slot, &used) != 2 ||
+        !used || id > 999 || slot > 255 || _stricmp(asset + sizeof(prefix) - 1 + used, ".png"))
+        return 0;
+    snprintf(stem, capacity, "%s/battlebg/%u/%u", ctx->out_mod_dir, id, slot);
+    return 1;
 }
 
 static int asset_matches(const ImportContext *ctx, const char *path, const char *name) {
@@ -1485,7 +1510,7 @@ static const UnityObj *find_field_layout(const UnityObj *objs, uint32_t count, c
 }
 
 static void process_serialized_file(ImportContext *ctx, const uint8_t *sf, size_t sf_size,
-                                    const char *bundle_label) {
+                                    const char *bundle_label, int loose) {
     if (sf_size < 0x30) return;
     Reader r = { sf, sf_size, 0, 1 }; /* SerializedFile 20-byte header is always Big-Endian */
     uint32_t metadata_size = r_u32(&r);
@@ -1507,6 +1532,7 @@ static void process_serialized_file(ImportContext *ctx, const uint8_t *sf, size_
     uint32_t type_count = r_u32(&r);
     if (type_count > 10000) return;
     UnityTypeDesc *types = (UnityTypeDesc *)calloc(type_count ? type_count : 1, sizeof(UnityTypeDesc));
+    if (!types) return;
 
     for (uint32_t i = 0; i < type_count; i++) {
         int32_t cid = r_i32(&r);
@@ -1558,6 +1584,7 @@ static void process_serialized_file(ImportContext *ctx, const uint8_t *sf, size_
     if (obj_count > 1000000) goto cleanup;
 
     UnityObj *objs = (UnityObj *)calloc(obj_count ? obj_count : 1, sizeof(UnityObj));
+    if (!objs) goto cleanup;
 
     for (uint32_t i = 0; i < obj_count; i++) {
         if (sf_version >= 14) r.pos = align4(r.pos);
@@ -1579,10 +1606,9 @@ static void process_serialized_file(ImportContext *ctx, const uint8_t *sf, size_
     /* Pass 1: Resolve canonical AssetBundle paths (ClassID 142) */
     for (uint32_t i = 0; i < obj_count; i++) {
         if (objs[i].class_id == 142) {
-            size_t abs_off = (size_t)data_offset + (size_t)objs[i].byte_start;
-            if (abs_off + objs[i].byte_size <= sf_size) {
-                parse_asset_bundle_container(sf + abs_off, objs[i].byte_size, r.big_endian, objs, obj_count);
-            }
+            const uint8_t *obj = object_bytes(sf, sf_size, data_offset, &objs[i]);
+            if (obj)
+                parse_asset_bundle_container(obj, objs[i].byte_size, r.big_endian, objs, obj_count);
         }
     }
 
@@ -1608,6 +1634,13 @@ static void process_serialized_file(ImportContext *ctx, const uint8_t *sf, size_
         if (nlen > 1024 || 4u + nlen > o->byte_size) continue;
         char m_name[256] = {0};
         memcpy(m_name, obuf + 4, nlen < 255 ? nlen : 255);
+        char loose_rel[64] = {0};
+        if (loose && o->class_id == 28) {
+            for (unsigned slot = 0; slot < sizeof(steam_zidane_textures) / sizeof(*steam_zidane_textures); slot++)
+                if (!_stricmp(m_name, steam_zidane_textures[slot]))
+                    snprintf(loose_rel, sizeof(loose_rel), "models/2/5414/db_%u.png", slot);
+        }
+        if (loose && !ctx->list_only && !loose_rel[0]) continue;
 
         char field[64];
         size_t directory_len = !ctx->list_only && o->class_id == 28
@@ -1615,6 +1648,7 @@ static void process_serialized_file(ImportContext *ctx, const uint8_t *sf, size_
         const UnityObj *layout = directory_len
             ? find_field_layout(objs, obj_count, o->container_path, directory_len, field) : NULL;
         if (!asset_matches(ctx, o->container_path, m_name) &&
+            (!loose_rel[0] || !asset_matches(ctx, loose_rel, "")) &&
             (!layout || !asset_matches(ctx, layout->container_path, "")))
             continue;
 
@@ -1643,10 +1677,19 @@ static void process_serialized_file(ImportContext *ctx, const uint8_t *sf, size_
                             field_ok = slice_field(ctx, field, bgs, size, rgba, tex.width, tex.height);
                     }
                     if (want_tex) {
-                        char stem[1024], png_path[1024];
-                        build_export_stem(ctx, o, "textures", tex.name, stem, sizeof(stem));
-                        model_texture_stem(ctx, o->container_path, stem, sizeof(stem));
-                        snprintf(png_path, sizeof(png_path), "%s.png", stem);
+                        char png_path[1024];
+                        if (loose) {
+                            snprintf(png_path, sizeof(png_path), "%s/%s", ctx->out_mod_dir, loose_rel);
+                        } else {
+                            char stem[1024];
+                            if (battle_bg_texture_stem(ctx, o->container_path, stem, sizeof(stem))) {
+                                dilate_layer_rgb(rgba, (size_t)tex.width * 4, tex.width, tex.height);
+                            } else {
+                                build_export_stem(ctx, o, "textures", tex.name, stem, sizeof(stem));
+                                model_texture_stem(ctx, o->container_path, stem, sizeof(stem));
+                            }
+                            snprintf(png_path, sizeof(png_path), "%s.png", stem);
+                        }
                         if (write_png_rgba8(png_path, (uint32_t)tex.width, (uint32_t)tex.height, rgba)) {
                             ctx->stat_tex_ok++;
                             snprintf(ctx->current_item, sizeof(ctx->current_item), "%s.png", tex.name);
@@ -1716,14 +1759,17 @@ cleanup:
  * 7. UnityRaw v3 Bundle Container Reader (Exact Alignment Verified!)
  * ========================================================================= */
 
-static int process_p0data_bundle(ImportContext *ctx, const wchar_t *wpath) {
+static int process_unity_file(ImportContext *ctx, const wchar_t *wpath) {
     HANDLE hf = CreateFileW(wpath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (hf == INVALID_HANDLE_VALUE) {
         fwprintf(stderr, L"[!] Could not open: %ls\n", wpath);
         return 0;
     }
     LARGE_INTEGER li;
-    GetFileSizeEx(hf, &li);
+    if (!GetFileSizeEx(hf, &li) || li.QuadPart < 0x30 || (uint64_t)li.QuadPart > SIZE_MAX) {
+        CloseHandle(hf);
+        return 0;
+    }
     size_t fsize = (size_t)li.QuadPart;
     HANDLE hmap = CreateFileMappingW(hf, NULL, PAGE_READONLY, 0, 0, NULL);
     const uint8_t *buf = hmap ? (const uint8_t *)MapViewOfFile(hmap, FILE_MAP_READ, 0, 0, 0) : NULL;
@@ -1738,6 +1784,14 @@ static int process_p0data_bundle(ImportContext *ctx, const wchar_t *wpath) {
     const wchar_t *base_w2 = wcsrchr(wpath, L'/');
     if (base_w2 && (!base_w || base_w2 > base_w)) base_w = base_w2;
     WideCharToMultiByte(CP_UTF8, 0, base_w ? base_w + 1 : wpath, -1, label, sizeof(label), NULL, NULL);
+
+    if (rd_u32_be(buf + 8) == 15 && rd_u32_be(buf + 4) == fsize && buf[16] <= 1 &&
+        (rd_u32_be(buf + 16) & 0x00ffffffu) == 0 && rd_u32_be(buf) < rd_u32_be(buf + 12) &&
+        rd_u32_be(buf + 12) < fsize) {
+        process_serialized_file(ctx, buf, fsize, label, 1);
+        UnmapViewOfFile(buf); CloseHandle(hmap); CloseHandle(hf);
+        return 1;
+    }
 
     Reader r = { buf, fsize, 0, 1 };
     char sig[32] = {0}, player_ver[32] = {0}, engine_ver[32] = {0};
@@ -1768,8 +1822,8 @@ static int process_p0data_bundle(ImportContext *ctx, const wchar_t *wpath) {
         uint32_t node_offset = r_u32(&r); /* Verified: 0x34 relative to header_size (0x3C + 0x34 = 0x70) */
         uint32_t node_size   = r_u32(&r);
         size_t abs_off = (size_t)header_size + (size_t)node_offset;
-        if (abs_off + node_size <= fsize) {
-            process_serialized_file(ctx, buf + abs_off, node_size, label);
+        if (node_offset <= fsize - header_size && node_size <= fsize - abs_off) {
+            process_serialized_file(ctx, buf + abs_off, node_size, label, 0);
         }
     }
 
@@ -2133,6 +2187,101 @@ static int should_scan_bundle_name(const ImportContext *ctx, const wchar_t *fnam
            (ctx->import_textures ? 1 : 0) : 0;
 }
 
+static int scan_import_source(ImportContext *ctx, const wchar_t *input) {
+    wchar_t path[1024];
+    DWORD len = GetFullPathNameW(input, 1024, path, NULL);
+    if (!len || len >= 1024) return 0;
+    trim_trailing_slashes_w(path);
+    DWORD attr = GetFileAttributesW(path);
+    if (attr == INVALID_FILE_ATTRIBUTES) {
+        import_logf(ctx, 1, "Source path not found: %ls", path);
+        return 0;
+    }
+    if (!(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+        ctx->bundle_count = ctx->bundle_index = 1;
+        const wchar_t *name = wcsrchr(path, L'\\');
+        return !should_scan_bundle_name(ctx, name ? name + 1 : path) || process_unity_file(ctx, path);
+    }
+
+    wchar_t streaming[1024], game_dir[1024], probe[2048];
+    wcscpy(streaming, path);
+    wcscpy(game_dir, path);
+    swprintf(probe, 2048, L"%ls\\StreamingAssets", path);
+    int moguri_overlay = 0;
+    if (wcslen(probe) < 1024 && dir_exists_w(probe)) {
+        wcscpy(streaming, probe);
+    } else {
+        wchar_t *name = wcsrchr(game_dir, L'\\');
+        if (name && !_wcsicmp(name + 1, L"StreamingAssets"))
+            *name = L'\0';
+    }
+    wchar_t *name = wcsrchr(game_dir, L'\\');
+    if (name && (!_wcsicmp(name + 1, L"MoguriMain") ||
+                 !_wcsicmp(name + 1, L"MoguriFiles") || !_wcsicmp(name + 1, L"Moguri"))) {
+        *name = L'\0';
+        moguri_overlay = 1;
+    }
+
+    swprintf(probe, 2048, L"%ls\\p0data*.bin", streaming);
+    WIN32_FIND_DATAW fd;
+    HANDLE find = FindFirstFileW(probe, &fd);
+    if (find == INVALID_HANDLE_VALUE) {
+        import_logf(ctx, 1, "No p0data*.bin archives found in %ls", streaming);
+        return 0;
+    }
+    wchar_t (*files)[260] = (wchar_t (*)[260])calloc(128, sizeof(*files));
+    if (!files) {
+        FindClose(find);
+        return 0;
+    }
+    uint32_t count = 0;
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && count < 128 &&
+            should_scan_bundle_name(ctx, fd.cFileName))
+            wcscpy(files[count++], fd.cFileName);
+    } while (FindNextFileW(find, &fd));
+    FindClose(find);
+
+    wchar_t resources[2048] = {0}, base_battle[2048] = {0};
+    if (ctx->import_textures || ctx->list_only) {
+        if (asset_matches(ctx, "models/2/5414/db_0.png", steam_zidane_textures[0]) ||
+            asset_matches(ctx, "models/2/5414/db_1.png", steam_zidane_textures[1])) {
+            static const wchar_t *locations[] = {L"x64\\FF9_Data", L"x86\\FF9_Data", L"FF9_Data"};
+            for (size_t i = 0; i < sizeof(locations) / sizeof(*locations); i++) {
+                swprintf(probe, 2048, L"%ls\\%ls\\resources.assets", game_dir, locations[i]);
+                if (file_exists_w(probe)) {
+                    wcscpy(resources, probe);
+                    break;
+                }
+            }
+        }
+        if (moguri_overlay) {
+            swprintf(probe, 2048, L"%ls\\p0data2.bin", streaming);
+            if (!file_exists_w(probe)) {
+                swprintf(probe, 2048, L"%ls\\StreamingAssets\\p0data2.bin", game_dir);
+                if (file_exists_w(probe))
+                    wcscpy(base_battle, probe);
+            }
+        }
+    }
+    ctx->bundle_count = count + (base_battle[0] != 0) + (resources[0] != 0);
+    for (uint32_t i = 0; i < count && !import_is_cancelled(ctx); i++) {
+        ctx->bundle_index++;
+        swprintf(probe, 2048, L"%ls\\%ls", streaming, files[i]);
+        process_unity_file(ctx, probe);
+    }
+    free(files);
+    if (base_battle[0] && !import_is_cancelled(ctx)) {
+        ctx->bundle_index++;
+        process_unity_file(ctx, base_battle);
+    }
+    if (resources[0] && !import_is_cancelled(ctx)) {
+        ctx->bundle_index++;
+        process_unity_file(ctx, resources);
+    }
+    return 1;
+}
+
 int ff9_importer_run(const FF9ImportOptions *opts, FF9ImportProgressFn cb, void *user,
                      FF9ImportProgress *out_final) {
     if (!opts || !opts->streaming_assets_dir || !opts->streaming_assets_dir[0])
@@ -2165,52 +2314,9 @@ int ff9_importer_run(const FF9ImportOptions *opts, FF9ImportProgressFn cb, void 
     utf8_to_wide_buf(opts->streaming_assets_dir, input_w, 512);
     trim_trailing_slashes_w(input_w);
 
-    DWORD attr = GetFileAttributesW(input_w);
-    if (attr == INVALID_FILE_ATTRIBUTES) {
-        import_logf(&ctx, 1, "StreamingAssets path not found: %s", opts->streaming_assets_dir);
+    if (!scan_import_source(&ctx, input_w)) {
         if (out_final) import_fill_progress(&ctx, out_final);
         return 0;
-    }
-
-    if (attr & FILE_ATTRIBUTE_DIRECTORY) {
-        wchar_t pattern[1024];
-        swprintf(pattern, 1024, L"%ls\\p0data*.bin", input_w);
-        WIN32_FIND_DATAW fd;
-        HANDLE hfind = FindFirstFileW(pattern, &fd);
-        if (hfind == INVALID_HANDLE_VALUE) {
-            import_logf(&ctx, 1, "No p0data*.bin archives found in %s", opts->streaming_assets_dir);
-            if (out_final) import_fill_progress(&ctx, out_final);
-            return 0;
-        }
-        wchar_t (*files)[260] = (wchar_t (*)[260])calloc(128, sizeof(*files));
-        uint32_t count = 0;
-        do {
-            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && count < 128) {
-                if (should_scan_bundle_name(&ctx, fd.cFileName))
-                    wcsncpy(files[count++], fd.cFileName, 259);
-            }
-        } while (FindNextFileW(hfind, &fd));
-        FindClose(hfind);
-
-        ctx.bundle_count = count;
-        import_logf(&ctx, 0, "Starting %s import from %s (%u archive(s) selected)...",
-                    ctx.is_moguri ? "Moguri Mod (4x)" : "Steam/GOG HD (2x)",
-                    opts->streaming_assets_dir, count);
-
-        for (uint32_t i = 0; i < count; i++) {
-            if (import_is_cancelled(&ctx)) break;
-            ctx.bundle_index = i + 1;
-            wchar_t full[1024];
-            swprintf(full, 1024, L"%ls\\%ls", input_w, files[i]);
-            process_p0data_bundle(&ctx, full);
-        }
-        free(files);
-    } else {
-        ctx.bundle_count = 1;
-        ctx.bundle_index = 1;
-        const wchar_t *filename = wcsrchr(input_w, L'\\');
-        if (should_scan_bundle_name(&ctx, filename ? filename + 1 : input_w))
-            process_p0data_bundle(&ctx, input_w);
     }
 
     if (import_is_cancelled(&ctx)) {
@@ -2233,7 +2339,7 @@ int ff9_importer_run(const FF9ImportOptions *opts, FF9ImportProgressFn cb, void 
 static void print_usage(void) {
     printf("FF9 Win32 Native Asset Importer (Steam / GOG / Moguri Mod)\n\n"
            "Usage:\n"
-           "  ff9_asset_importer.exe <p0data.bin OR StreamingAssets_dir> [options]\n\n"
+           "  ff9_asset_importer.exe <p0data.bin, resources.assets, StreamingAssets_dir, or game_dir> [options]\n\n"
            "Options:\n"
            "  --out <dir>       Output mod folder (default: mods\\steam_imported or mods\\moguri_imported)\n"
            "  --moguri          Tag manifest as Moguri Mod (priority 20, TileSize=64 metadata)\n"
@@ -2286,35 +2392,7 @@ int wmain(int argc, wchar_t **argv) {
         snprintf(ctx.out_mod_dir, sizeof(ctx.out_mod_dir), "mods/%s", ctx.mod_id);
     }
 
-    DWORD attr = GetFileAttributesW(input_w);
-    if (attr == INVALID_FILE_ATTRIBUTES) {
-        fwprintf(stderr, L"[!] Path not found: %ls\n", input_w);
-        return 1;
-    }
-
-    if (attr & FILE_ATTRIBUTE_DIRECTORY) {
-        wchar_t pattern[1024];
-        swprintf(pattern, 1024, L"%ls\\p0data*.bin", input_w);
-        WIN32_FIND_DATAW fd;
-        HANDLE hfind = FindFirstFileW(pattern, &fd);
-        if (hfind == INVALID_HANDLE_VALUE) {
-            fwprintf(stderr, L"[!] No p0data*.bin files found in %ls\n", input_w);
-            return 1;
-        }
-        do {
-            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
-                wchar_t full[1024];
-                swprintf(full, 1024, L"%ls\\%ls", input_w, fd.cFileName);
-                if (should_scan_bundle_name(&ctx, fd.cFileName))
-                    process_p0data_bundle(&ctx, full);
-            }
-        } while (FindNextFileW(hfind, &fd));
-        FindClose(hfind);
-    } else {
-        const wchar_t *filename = wcsrchr(input_w, L'\\');
-        if (should_scan_bundle_name(&ctx, filename ? filename + 1 : input_w))
-            process_p0data_bundle(&ctx, input_w);
-    }
+    if (!scan_import_source(&ctx, input_w)) return 1;
 
     write_mod_manifest(&ctx);
 

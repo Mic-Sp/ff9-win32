@@ -81,7 +81,8 @@ typedef struct {
     int fb_x, fb_y, fb_w, fb_h;
     int game_mode;
     int twin_mx, twin_my, twin_ox, twin_oy;
-    GLuint tex;
+    GLuint tex, arena_stp_tex;
+    int arena_stp_layer;
 } BatchState;
 
 typedef struct {
@@ -331,7 +332,8 @@ static PFNGLSTENCILMASKPROC p_glStencilMask;
 static int initialized;
 static int backend_active;
 static int fbo_scale = 1;
-enum { MODEL_TIM_BUCKETS = 1024, MODEL_TAGS = 32768 };
+enum { MODEL_TIM_BUCKETS = 1024, MODEL_TAGS = 32768, BATTLE_BG_MODEL_BASE = 65536,
+       ARENA_TEXTURE_OVERRIDE = 8 };
 typedef struct {
     int key;
     uint16_t clut;
@@ -342,7 +344,7 @@ typedef struct {
 typedef struct {
     const void *packet, *animations;
     unsigned epoch;
-    uint16_t model;
+    int model;
     uint8_t slot;
 } ModelTexTag;
 typedef struct {
@@ -355,6 +357,7 @@ static ModelTim model_tims[MODEL_TIM_BUCKETS][4];
 static ModelTexOT model_tex_ots[2];
 static unsigned model_tex_epoch;
 static int model_texture_paths;
+static int battle_bg_texture_paths;
 static int overrides_enabled = 1;
 
 static ModelTim *model_tim_lookup(int model, int slot, uint16_t clut, int insert) {
@@ -460,9 +463,8 @@ static unsigned model_tag_index(const void *packet) {
     return (unsigned)((word * 2654435761u) >> 17);
 }
 
-void port_model_texture_packet(const void *packet, int model_id, int slot, const void *animations) {
-    if (!backend_active || !model_texture_paths || !overrides_enabled ||
-        (unsigned)model_id >= 65535 || (unsigned)slot > 255)
+static void tag_model_texture(const void *packet, int model_id, int slot, const void *animations) {
+    if (!backend_active || !overrides_enabled || (unsigned)slot > 255)
         return;
     ModelTexOT *ot = model_texture_ot();
     if (!ot)
@@ -471,10 +473,20 @@ void port_model_texture_packet(const void *packet, int model_id, int slot, const
     for (unsigned i = 0; i < 8; i++) {
         ModelTexTag *tag = &ot->tags[(index + i) & (MODEL_TAGS - 1)];
         if (tag->epoch != ot->epoch || tag->packet == packet) {
-            *tag = (ModelTexTag){packet, animations, ot->epoch, (uint16_t)model_id, (uint8_t)slot};
+            *tag = (ModelTexTag){packet, animations, ot->epoch, model_id, (uint8_t)slot};
             return;
         }
     }
+}
+
+void port_model_texture_packet(const void *packet, int model_id, int slot, const void *animations) {
+    if (model_texture_paths && (unsigned)model_id < 65535)
+        tag_model_texture(packet, model_id, slot, animations);
+}
+
+void port_battle_bg_texture_packet(const void *packet, int bbg_id, int slot, const void *animations) {
+    if (battle_bg_texture_paths && (unsigned)bbg_id <= 999)
+        tag_model_texture(packet, BATTLE_BG_MODEL_BASE + bbg_id, slot, animations);
 }
 
 static const ModelTexTag *model_texture_tag(void) {
@@ -649,6 +661,8 @@ static GLint loc_page_array = -1;
 static GLint loc_textured = -1;
 static GLint loc_raw = -1;
 static GLint loc_stp_pass = -1;
+static GLint loc_arena_stp_tex = -1;
+static GLint loc_arena_stp_layer = -1;
 static GLint loc_is_override = -1;
 static GLint loc_twin_mask = -1;
 static GLint loc_twin_off = -1;
@@ -1015,6 +1029,8 @@ static GLuint create_program(void) {
         "uniform int u_textured;\n"
         "uniform int u_raw;\n"
         "uniform int u_stp_pass;\n"
+        "uniform sampler2D u_arena_stp_tex;\n"
+        "uniform int u_arena_stp_layer;\n"
         "uniform int u_is_override;\n"
         "uniform float u_emissive_strength;\n"
         "uniform ivec2 u_twin_mask;\n"
@@ -1043,7 +1059,7 @@ static GLuint create_program(void) {
         "            texel = vec4(texture(u_tex, v_uv).rgb, 1.0);\n"
         "        } else if (u_is_override == 5) {\n"
         "            texel = texelFetch(u_page_array, ivec3(tc & 255, v_layer), 0);\n"
-        "        } else if (u_is_override == 2 || u_is_override == 6 || u_is_override == 7) {\n"
+        "        } else if (u_is_override == 2 || u_is_override == 6 || u_is_override == 7 || u_is_override == 8) {\n"
         "            texel = texture(u_tex, v_uv);\n"
         "        } else if (u_is_override != 0) {\n"
         "            vec2 uv = (vec2(tc & 255) + fract(v_uv)) / 256.0;\n"
@@ -1052,11 +1068,18 @@ static GLuint create_program(void) {
         "            texel = texelFetch(u_tex, tc & 255, 0);\n"
         "        }\n"
         "        if (texel.a == 0.0) discard;\n"
-        "        if (u_stp_pass == 1 && texel.a > 0.75) discard;\n"
-        "        if (u_stp_pass == 2 && texel.a <= 0.75) discard;\n"
+        "        float stp = texel.a;\n"
+        "        if (u_is_override == 8 && u_stp_pass != 0) {\n"
+        "            ivec2 p = ivec2(floor(v_uv * 256.0)) & 255;\n"
+        "            stp = u_arena_stp_layer >= 0 ? texelFetch(u_page_array, ivec3(p, u_arena_stp_layer), 0).a\n"
+        "                : texelFetch(u_arena_stp_tex, p, 0).a;\n"
+        "            if (stp == 0.0) discard;\n"
+        "        }\n"
+        "        if (u_stp_pass == 1 && stp > 0.75) discard;\n"
+        "        if (u_stp_pass == 2 && stp <= 0.75) discard;\n"
         "        if (u_stp_pass == 3 && texel.a < 0.5) discard;\n"
-        "        if (u_is_override == 7 && texel.a < 0.5) discard;\n"
-        "        if (u_is_override == 6 || u_is_override == 7) texel.rgb = clamp(texel.rgb / texel.a, 0.0, 1.0);\n"
+        "        if ((u_is_override == 7 || u_is_override == 8) && texel.a < 0.5) discard;\n"
+        "        if (u_is_override == 6 || u_is_override == 7 || u_is_override == 8) texel.rgb = clamp(texel.rgb / texel.a, 0.0, 1.0);\n"
         "        col = (u_raw != 0) ? texel.rgb : clamp(texel.rgb * v_color.rgb * (255.0 / 128.0), 0.0, 1.0);\n"
         "    } else {\n"
         "        col = v_color.rgb;\n"
@@ -2072,7 +2095,21 @@ typedef struct {
     uint8_t *rgba;
     int width, height;
     ModelTim tim;
+    int arena, normalized_height;
 } ModelTextureJob;
+
+/* Battle body IDs that share Steam's texture pages. Slots are in TIM order. */
+static const struct {
+    uint16_t model, source;
+    uint8_t slot[2];
+} battle_body_aliases[] = {
+    {281, 185, {1, 0}}, {283, 185, {1, 0}}, {284, 443, {0, 1}},
+    {285, 668, {0, 1}}, {286, 5489, {0, 1}}, {287, 185, {2, 0}},
+    {288, 185, {2, 0}}, {289, 273, {0, 1}}, {290, 192, {0, 1}},
+    {291, 443, {0, 1}}, {444, 509, {0, 1}}, {580, 581, {0, 1}},
+    {582, 583, {2, 1}}, {601, 583, {2, 1}}, {602, 583, {0, 1}},
+    {644, 645, {0, 1}}, {655, 658, {0, 1}}, {5414, 668, {0, 1}},
+};
 
 static ModelTexture model_textures[MODEL_TEX_SLOTS];
 static uint32_t model_texture_age;
@@ -2116,8 +2153,10 @@ static void model_texture_job_discard(ModJob *base) {
 static int model_texture_layout_matches(const ModelTextureJob *job, int scale) {
     int count = 0, error = 0;
     for (int y = 2; y < job->tim.height; y += 8) {
+        int row = job->normalized_height ? (2 * y + 1) * job->height / (2 * job->tim.height)
+                                         : y * scale + scale / 2;
         for (int x = 2; x < job->tim.width; x += 8) {
-            const uint8_t *p = job->rgba + ((size_t)(y * scale + scale / 2) * job->width +
+            const uint8_t *p = job->rgba + ((size_t)row * job->width +
                                            x * scale + scale / 2) * 4;
             const unsigned short v = job->tim.samples[count++];
             if (!v) {
@@ -2140,9 +2179,13 @@ static void model_texture_job_complete(ModJob *base) {
     ModelTexture *entry = job->entry;
     if (entry->pending == base) {
         entry->pending = NULL;
-        const int scale = job->width / job->tim.width;
-        if (job->rgba && scale && scale * job->tim.width == job->width &&
-            job->height >= job->tim.height * scale && model_texture_layout_matches(job, scale)) {
+        const int scale = job->width / (job->arena ? 256 : job->tim.width);
+        const int layout_ok = job->rgba && (job->arena
+            ? scale > 0 && job->width == scale * 256 && job->height == job->width
+            : scale > 0 && scale * job->tim.width == job->width &&
+              (job->normalized_height || job->height >= job->tim.height * scale) &&
+              model_texture_layout_matches(job, scale));
+        if (layout_ok) {
             const size_t bytes = (size_t)job->width * job->height * 4;
             while (model_texture_bytes + bytes > MODEL_TEX_BUDGET) {
                 ModelTexture *victim = NULL;
@@ -2155,11 +2198,12 @@ static void model_texture_job_complete(ModJob *base) {
             if (model_texture_bytes + bytes <= MODEL_TEX_BUDGET) {
                 entry->texture = upload_bg_rgba(job->rgba, job->width, job->height, 0);
                 if (entry->texture) {
-                    entry->width = job->tim.width;
-                    entry->height = job->height / scale;
+                    entry->width = job->arena ? 256 : job->tim.width;
+                    entry->height = job->normalized_height ? job->tim.height : job->height / scale;
                     entry->bytes = bytes;
                     model_texture_bytes += bytes;
-                    port_log("gl_model_texture: loaded %s (%dx%d, UV %dx%d)\n",
+                    port_log("%s: loaded %s (%dx%d, UV %dx%d)\n",
+                             job->arena ? "gl_battle_bg_texture" : "gl_model_texture",
                              job->path, job->width, job->height, entry->width, entry->height);
                 }
             }
@@ -2170,13 +2214,37 @@ static void model_texture_job_complete(ModJob *base) {
     model_texture_job_discard(base);
 }
 
-static int resolve_model_texture(int model, int slot, char path[MOD_REGISTRY_PATH_SIZE]) {
+static int resolve_model_texture(int model, int slot, char path[MOD_REGISTRY_PATH_SIZE],
+                                 int *normalized_height) {
     static const int categories[] = {2, 4, 3, 5, 1, 6};
     char rel[96];
+    if (model >= BATTLE_BG_MODEL_BASE) {
+        snprintf(rel, sizeof(rel), "battlebg/%d/%d.png", model - BATTLE_BG_MODEL_BASE, slot);
+        return mod_registry_resolve(rel, path, MOD_REGISTRY_PATH_SIZE);
+    }
     for (int i = 0; i < (int)(sizeof(categories) / sizeof(*categories)); i++) {
         snprintf(rel, sizeof(rel), "models/%d/%d/%d_%d.png", categories[i], model, model, slot);
         if (mod_registry_resolve(rel, path, MOD_REGISTRY_PATH_SIZE))
             return 1;
+    }
+    if (slot < 2) {
+        for (size_t i = 0; i < sizeof(battle_body_aliases) / sizeof(*battle_body_aliases); i++) {
+            if (battle_body_aliases[i].model != model)
+                continue;
+            int source = battle_body_aliases[i].source;
+            snprintf(rel, sizeof(rel), "models/2/%d/%d_%d.png",
+                     source, source, battle_body_aliases[i].slot[slot]);
+            if (mod_registry_resolve(rel, path, MOD_REGISTRY_PATH_SIZE))
+                return 1;
+            break;
+        }
+        if (model == 5414 || model == 285) {
+            snprintf(rel, sizeof(rel), "models/2/5414/db_%d.png", slot);
+            if (mod_registry_resolve(rel, path, MOD_REGISTRY_PATH_SIZE)) {
+                *normalized_height = 1;
+                return 1;
+            }
+        }
     }
     if (!slot) {
         snprintf(rel, sizeof(rel), "battlemap/battlemodel/6/%d/%d.png", model, model);
@@ -2200,7 +2268,8 @@ static ModelTexture *model_texture_get(const ModelTexTag *tag, const ModelTim *t
     entry->key = key;
     entry->age = ++model_texture_age;
     char path[MOD_REGISTRY_PATH_SIZE];
-    if (!resolve_model_texture(tag->model, tag->slot, path))
+    int normalized_height = 0;
+    if (!resolve_model_texture(tag->model, tag->slot, path, &normalized_height))
         return NULL;
 
     ModelTextureJob *job = calloc(1, sizeof(*job));
@@ -2209,20 +2278,54 @@ static ModelTexture *model_texture_get(const ModelTexTag *tag, const ModelTim *t
     job->job.complete = model_texture_job_complete;
     job->job.discard = model_texture_job_discard;
     job->entry = entry;
-    job->tim = *tim;
+    job->arena = tim == NULL;
+    job->normalized_height = normalized_height;
+    if (tim)
+        job->tim = *tim;
     strcpy(job->path, path);
     entry->pending = &job->job;
     mod_worker_submit(&job->job, 1);
     return NULL;
 }
 
+static GLuint bind_battle_bg_texture(const ModelTexTag *tag, const Gp0Mode *mode,
+                                    const Gp0Vtx *v, int n, float *u, float *t) {
+    int x0 = 255, y0 = 255, x1 = 0, y1 = 0;
+    const int factor = 4 >> mode->depth;
+    if (!factor)
+        return 0;
+    for (int i = 0; i < n; i++) {
+        if (v[i].u < x0) x0 = v[i].u;
+        if (v[i].u > x1) x1 = v[i].u;
+        if (v[i].v < y0) y0 = v[i].v;
+        if (v[i].v > y1) y1 = v[i].v;
+        u[i] = (v[i].u + 0.5f) / 256.0f;
+        t[i] = (v[i].v + 0.5f) / 256.0f;
+    }
+    /* MoveImage can replace an atlas region or its CLUT at any frame. */
+    if (model_tex_animated(tag->animations, mode->tx + x0 / factor, mode->ty + y0,
+                           mode->tx + x1 / factor, mode->ty + y1) ||
+        (factor > 1 && model_tex_animated(tag->animations, mode->clut_x, mode->clut_y,
+                                        mode->clut_x + (mode->depth ? 255 : 15), mode->clut_y)))
+        return 0;
+    ModelTexture *entry = model_texture_get(tag, NULL);
+    return entry ? entry->texture : 0;
+}
+
 static GLuint bind_model_texture(const Gp0Mode *mode, const Gp0Vtx *v, int n,
-                                 float *u, float *t) {
-    if (!backend_active || !overrides_enabled || !model_texture_paths ||
-        !ot_bg_active || mode->semi || gp0_state.twin_mask_x || gp0_state.twin_mask_y)
+                                 float *u, float *t, int *override) {
+    if (!backend_active || !overrides_enabled || (!model_texture_paths && !battle_bg_texture_paths) ||
+        gp0_state.twin_mask_x || gp0_state.twin_mask_y)
         return 0;
     const ModelTexTag *tag = model_texture_tag();
     if (!tag)
+        return 0;
+    if (tag->model >= BATTLE_BG_MODEL_BASE) {
+        GLuint tex = bind_battle_bg_texture(tag, mode, v, n, u, t);
+        if (tex) *override = ARENA_TEXTURE_OVERRIDE;
+        return tex;
+    }
+    if (!ot_bg_active || mode->semi)
         return 0;
     int factor = 4 >> mode->depth;
     uint16_t clut = (uint16_t)((mode->clut_y << 6) | (mode->clut_x >> 4));
@@ -2253,17 +2356,34 @@ static GLuint bind_model_texture(const Gp0Mode *mode, const Gp0Vtx *v, int n,
         u[i] /= entry->width;
         t[i] /= entry->height;
     }
+    *override = 7;
     return entry->texture;
 }
 
 void gl_backend_reload_model_texture(const char *path) {
-    int category, model;
-    if (sscanf(path, "models/%d/%d/", &category, &model) != 2 &&
-        sscanf(path, "battlemap/battlemodel/%d/%d/", &category, &model) != 2)
+    int category, model, slot = -1;
+    if (!_strnicmp(path, "battlebg/", 9)) {
+        int used = 0;
+        if (sscanf(path + 9, "%d/%d%n", &model, &slot, &used) != 2 ||
+            (unsigned)model > 999 || (unsigned)slot > 255 || _stricmp(path + 9 + used, ".png"))
+            return;
+        model += BATTLE_BG_MODEL_BASE;
+    } else if (sscanf(path, "models/%d/%d/", &category, &model) != 2 &&
+               sscanf(path, "battlemap/battlemodel/%d/%d/", &category, &model) != 2) {
         return;
-    for (int i = 0; i < MODEL_TEX_SLOTS; i++)
-        if (model_textures[i].key && (int)((model_textures[i].key - 1) >> 8) == model)
+    }
+    for (int i = 0; i < MODEL_TEX_SLOTS; i++) {
+        if (!model_textures[i].key)
+            continue;
+        uint32_t key = model_textures[i].key - 1;
+        int cached = (int)(key >> 8);
+        int invalidate = (cached == model && (slot < 0 || (key & 255) == (unsigned)slot)) ||
+                         (cached == 285 && model == 5414);
+        for (size_t j = 0; !invalidate && j < sizeof(battle_body_aliases) / sizeof(*battle_body_aliases); j++)
+            invalidate = battle_body_aliases[j].model == cached && battle_body_aliases[j].source == model;
+        if (invalidate)
             discard_model_texture(&model_textures[i]);
+    }
 }
 
 static int save_rgba_png(const char *path, int w, int h, const uint32_t *rgba) {
@@ -3356,20 +3476,22 @@ static inline float current_ot_depth(int *out_write_depth) {
 static inline BatchState capture_state(GLenum mode, int textured, int raw, int semi,
                                        int abr, int is_override, int use_array, GLuint tex,
                                        int write_depth, int is_field_bg,
-                                       int apply_bg_lights) {
+                                       int apply_bg_lights, GLuint arena_stp_tex, int arena_stp_layer) {
     BatchState s;
     s.mode = mode;
     s.textured = textured ? 1 : 0;
     s.raw = (textured && raw) ? 1 : 0;
     s.semi = semi ? 1 : 0;
     s.abr = semi ? (abr & 3) : 0;
-    s.is_override = (textured && is_override) ? (is_override == 7 ? 7 : 1) : 0;
+    s.is_override = (textured && is_override) ? (is_override >= 7 ? is_override : 1) : 0;
     s.use_array = (textured && use_array) ? 1 : 0;
     s.check_mask = gp0_state.check_mask ? 1 : 0;
     s.set_mask = gp0_state.set_mask ? 1 : 0;
     s.write_depth = write_depth;
     s.is_field_bg = is_field_bg ? 1 : 0;
     s.apply_bg_lights = apply_bg_lights ? 1 : 0;
+    s.arena_stp_tex = arena_stp_tex;
+    s.arena_stp_layer = arena_stp_layer;
     s.ax0 = gp0_state.area_x0;
     s.ay0 = gp0_state.area_y0;
     s.ax1 = gp0_state.area_x1;
@@ -3420,7 +3542,9 @@ static inline int state_equal(const BatchState *a, const BatchState *b) {
            a->twin_my == b->twin_my &&
            a->twin_ox == b->twin_ox &&
            a->twin_oy == b->twin_oy &&
-           a->tex == b->tex;
+           a->tex == b->tex &&
+           a->arena_stp_tex == b->arena_stp_tex &&
+           a->arena_stp_layer == b->arena_stp_layer;
 }
 
 static void apply_blend_state_wp(int semi, int abr, int field_wing_alpha) {
@@ -3548,7 +3672,7 @@ static int spread_wide_batch(int fx, int fy, int fw, int fh, int textured) {
 
 static void emit_batch_draw_calls(int field_wing_mode) {
     if (batch_state.textured && batch_state.semi) {
-        /* Pass 1: opaque non-STP pixels (texel.a <= 0.75). */
+        /* Pass 1: opaque non-STP pixels (bit 15 = 0). */
         p_glUniform1i(loc_stp_pass, 1);
         apply_blend_state_wp(0, 0, field_wing_mode);
         apply_stencil_state(batch_state.check_mask, batch_state.set_mask);
@@ -3562,7 +3686,7 @@ static void emit_batch_draw_calls(int field_wing_mode) {
         }
         p_glDrawArrays(batch_state.mode, 0, batch_count);
 
-        /* Pass 2: semi-transparent STP pixels (texel.a > 0.75, bit 15 = 1). */
+        /* Pass 2: semi-transparent STP pixels (bit 15 = 1). */
         p_glUniform1i(loc_stp_pass, 2);
         apply_blend_state_wp(1, batch_state.abr, field_wing_mode);
         apply_stencil_state(batch_state.check_mask, 1);
@@ -3660,6 +3784,17 @@ void gl_backend_flush(void) {
             p_glActiveTexture(GL_TEXTURE0);
             p_glBindTexture(GL_TEXTURE_2D, batch_state.tex);
         }
+        if (batch_state.is_override == ARENA_TEXTURE_OVERRIDE && batch_state.semi) {
+            p_glUniform1i(loc_arena_stp_layer, batch_state.arena_stp_layer);
+            if (batch_state.arena_stp_layer >= 0) {
+                p_glActiveTexture(GL_TEXTURE1);
+                p_glBindTexture(GL_TEXTURE_2D_ARRAY, page_array_tex);
+            } else {
+                p_glActiveTexture(GL_TEXTURE2);
+                p_glBindTexture(GL_TEXTURE_2D, batch_state.arena_stp_tex);
+            }
+            p_glActiveTexture(GL_TEXTURE0);
+        }
     }
 
     p_glBindVertexArray(vao);
@@ -3741,8 +3876,9 @@ void gl_backend_flush(void) {
 
 static void prepare_batch(GLenum mode, int textured, int raw, int semi, int abr,
                           int is_override, int use_array, GLuint tex, int write_depth, int is_field_bg,
-                          int apply_bg_lights, int needed_verts) {
-    BatchState next = capture_state(mode, textured, raw, semi, abr, is_override, use_array, tex, write_depth, is_field_bg, apply_bg_lights);
+                          int apply_bg_lights, int needed_verts, GLuint arena_stp_tex, int arena_stp_layer) {
+    BatchState next = capture_state(mode, textured, raw, semi, abr, is_override, use_array, tex,
+                                    write_depth, is_field_bg, apply_bg_lights, arena_stp_tex, arena_stp_layer);
     if (batch_count > 0 && (!state_equal(&batch_state, &next) || batch_count + needed_verts > BATCH_MAX_VERTS)) {
         gl_backend_flush();
     }
@@ -4272,7 +4408,7 @@ static void emit_rect_gl(const Gp0Mode *m, const Gp0Vtx *v, int w, int h,
     const float z = current_ot_depth(&wd);
     const int use_array = (m->textured && tex_layer >= 0);
     const uint8_t va = use_array ? (uint8_t)tex_layer : 255u;
-    prepare_batch(GL_TRIANGLES, m->textured, m->raw, m->semi, m->abr, is_ov, use_array, tex, wd, is_field_bg, 0, 6);
+    prepare_batch(GL_TRIANGLES, m->textured, m->raw, m->semi, m->abr, is_ov, use_array, tex, wd, is_field_bg, 0, 6, 0, -1);
     const uint8_t r = clamp_u8(v->r), g = clamp_u8(v->g), b = clamp_u8(v->b);
     const float x0 = (float)v->x;
     const float y0 = (float)v->y;
@@ -4410,6 +4546,8 @@ static void gl_poly(const Gp0Mode *m, const Gp0Vtx *v, int n) {
         return;
 
     GLuint tex = 0;
+    GLuint arena_stp_tex = 0;
+    int arena_stp_layer = -1;
     int is_ov = 0;
     int tex_layer = -1;
     float model_u[4], model_v[4];
@@ -4435,9 +4573,17 @@ static void gl_poly(const Gp0Mode *m, const Gp0Vtx *v, int n) {
                 }
             }
         }
-        tex = bind_model_texture(m, v, n, model_u, model_v);
+        tex = bind_model_texture(m, v, n, model_u, model_v, &is_ov);
+        if (tex && is_ov == ARENA_TEXTURE_OVERRIDE && m->semi) {
+            int native_override;
+            arena_stp_tex = get_gl_texture(m, &native_override, &arena_stp_layer);
+            if (!arena_stp_tex || native_override) {
+                tex = 0;
+                arena_stp_tex = 0;
+                arena_stp_layer = -1;
+            }
+        }
         if (tex) {
-            is_ov = 7;
             is_fb_feedback = 0;
         } else if (is_fb_feedback &&
             capture_fb_sample(fb_src_x, fb_src_y, fb_src_w, fb_src_h, wide_native_mode()) &&
@@ -4536,11 +4682,12 @@ static void gl_poly(const Gp0Mode *m, const Gp0Vtx *v, int n) {
                                  !(m->semi && (m->abr & 3) != 0));
     const int use_array = (m->textured && tex_layer >= 0);
     const uint8_t va = use_array ? (uint8_t)tex_layer : 255u;
-    prepare_batch(GL_TRIANGLES, m->textured, m->raw, m->semi, m->abr, is_ov, use_array, tex, wd, is_large_fade, apply_bg_lights, nverts);
+    prepare_batch(GL_TRIANGLES, m->textured, m->raw, m->semi, m->abr, is_ov, use_array, tex, wd,
+                  is_large_fade, apply_bg_lights, nverts, arena_stp_tex, arena_stp_layer);
 
     float fu[4] = { (float)v[0].u, (float)v[1].u, (float)v[2].u, (n == 4) ? (float)v[3].u : 0.0f };
     float fv[4] = { (float)v[0].v, (float)v[1].v, (float)v[2].v, (n == 4) ? (float)v[3].v : 0.0f };
-    if (is_ov == 7) {
+    if (is_ov == 7 || is_ov == ARENA_TEXTURE_OVERRIDE) {
         for (int k = 0; k < n; k++) {
             fu[k] = model_u[k];
             fv[k] = model_v[k];
@@ -4627,7 +4774,7 @@ static void gl_line(const Gp0Mode *m, const Gp0Vtx *a, const Gp0Vtx *b) {
 
     int wd = 0;
     const float z = current_ot_depth(&wd);
-    prepare_batch(GL_LINES, 0, 0, m->semi, m->abr, 0, 0, 0, wd, 0, 0, 2);
+    prepare_batch(GL_LINES, 0, 0, m->semi, m->abr, 0, 0, 0, wd, 0, 0, 2, 0, -1);
     const uint8_t ra = clamp_u8(a->r), ga = clamp_u8(a->g), ba = clamp_u8(a->b);
     const uint8_t rb = clamp_u8(m->gouraud ? b->r : a->r);
     const uint8_t gb = clamp_u8(m->gouraud ? b->g : a->g);
@@ -5244,8 +5391,10 @@ static void refresh_override_paths(void) {
         cursor = 0;
         model_texture_paths = mod_registry_next_path("battlemap/battlemodel/6/", &cursor, rel);
     }
+    cursor = 0;
+    battle_bg_texture_paths = mod_registry_next_path("battlebg/", &cursor, rel);
     /* Initialize GDI+ on the GL thread before queuing image jobs. */
-    if (tex_override_dir_exists || bg_override_dir_exists || model_texture_paths)
+    if (tex_override_dir_exists || bg_override_dir_exists || model_texture_paths || battle_bg_texture_paths)
         ensure_gdiplus();
 }
 
@@ -5264,6 +5413,8 @@ int gl_backend_init(const Gp0Backend *fallback) {
     loc_textured = p_glGetUniformLocation(prog, "u_textured");
     loc_raw = p_glGetUniformLocation(prog, "u_raw");
     loc_stp_pass = p_glGetUniformLocation(prog, "u_stp_pass");
+    loc_arena_stp_tex = p_glGetUniformLocation(prog, "u_arena_stp_tex");
+    loc_arena_stp_layer = p_glGetUniformLocation(prog, "u_arena_stp_layer");
     loc_is_override = p_glGetUniformLocation(prog, "u_is_override");
     loc_twin_mask = p_glGetUniformLocation(prog, "u_twin_mask");
     loc_twin_off = p_glGetUniformLocation(prog, "u_twin_off");
@@ -5275,6 +5426,7 @@ int gl_backend_init(const Gp0Backend *fallback) {
     loc_bg_light_radius = p_glGetUniformLocation(prog, "u_bg_light_radius[0]");
     if (loc_tex >= 0) p_glUniform1i(loc_tex, 0);
     if (loc_page_array >= 0) p_glUniform1i(loc_page_array, 1);
+    if (loc_arena_stp_tex >= 0) p_glUniform1i(loc_arena_stp_tex, 2);
     if (loc_pos_offset >= 0) p_glUniform2f(loc_pos_offset, 0.0f, 0.0f);
     if (loc_emissive_strength >= 0) p_glUniform1f(loc_emissive_strength, 1.0f);
     if (loc_bg_light_count >= 0) p_glUniform1i(loc_bg_light_count, 0);

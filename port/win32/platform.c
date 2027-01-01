@@ -1075,6 +1075,15 @@ static void run_hotkey(enum FF9Hotkey action) {
         port_log("Texture dump: %s%s\n", on ? "ON" : "OFF", gl_backend_on ? "" : " [inactive in SoftGPU]");
         break;
     }
+    case KEY_OVERRIDES: {
+        if (ps1_authentic.active)
+            break;
+        const int on = !gl_backend_overrides_enabled();
+        gl_backend_set_overrides_enabled(on);
+        gl_present_toast(on ? "Texture Overrides: ON" : "Texture Overrides: OFF");
+        port_log("Texture overrides: %s\n", on ? "ON" : "OFF");
+        break;
+    }
     case KEY_SCALE: {
         const int cur = graphics_value(action);
         set_graphics_value(action, cur == 1 ? 2 : cur == 2 ? 4 : 1);

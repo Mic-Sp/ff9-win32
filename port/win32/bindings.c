@@ -36,7 +36,8 @@ const FF9HotkeyDefault ff9_hotkey_defaults[FF9_HOTKEY_COUNT] = {
     {"warp",           "Warp to the World Map",            {SDL_SCANCODE_F12, KMOD_CTRL}},
     {"fullscreen_alt", "Toggle fullscreen (alternate)",    {SDL_SCANCODE_RETURN, KMOD_ALT}},
     {"fast_forward",   "Hold to fast-forward",              {SDL_SCANCODE_TAB, 0}},
-    {"dump_textures",  "Toggle texture dumping",           {SDL_SCANCODE_F1, KMOD_CTRL}}
+    {"dump_textures",  "Toggle texture dumping",           {SDL_SCANCODE_F1, KMOD_CTRL}},
+    {"overrides",      "Toggle texture overrides",         {SDL_SCANCODE_UNKNOWN, 0}}
 };
 
 static const struct {

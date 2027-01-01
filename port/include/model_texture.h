@@ -7,6 +7,7 @@ void port_model_texture_image(int model_id, int slot, const void *tim);
 void port_field_texture_layout(int model_id, int slot, unsigned tpage, unsigned clut,
                                int u, int v, int strip);
 void port_model_texture_packet(const void *packet, int model_id, int slot, const void *animations);
+void port_battle_bg_texture_packet(const void *packet, int bbg_id, int slot, const void *animations);
 int port_battle_texture_model_id(const void *model);
 void port_model_texture_ot_clear(const void *ot);
 #endif

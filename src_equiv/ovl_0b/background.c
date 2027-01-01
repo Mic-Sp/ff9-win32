@@ -5,6 +5,9 @@
  */
 #include "ovl_0b.h"
 #include "../src_equiv.h"
+#ifdef _WIN32
+#include "model_texture.h"
+#endif
 
 /* Standard C ABI. */
 void btlbg_setBrightness(s32 v) {
@@ -129,6 +132,15 @@ u8 *btlbg_drawRecord(BtlBgRec *rec, u8 *out, u32 *ot, BtlBgGroup *grp) {
     u32 shift;
     u32 xy0, xy1, xy2, xy3, z, c, t, u, code;
     u32 i01, i23;
+#ifdef _WIN32
+    GameData *gd = g_gameState->gameData;
+    Battle11C0 *work = gd->ctx.battle->work;
+    BtlBgGroup *first = (BtlBgGroup *)work->bgData;
+    /* Steam images follow the first group's texture table. Effect views and
+     * secondary groups with independent materials keep their native pages. */
+    int tag_textures = grp == first &&
+        (ot == gd->ot[gd->drawBuf] || ot == (u32 *)work->ot[gd->drawBuf]);
+#endif
 
     btlbg_project((u32 *)((u8 *)grp + grp->vertexOfs + rec->firstVertex * 6), rec->vertexCount);
     shift = *(u16 *)&g_btlbgOtShift & 31;
@@ -192,6 +204,10 @@ u8 *btlbg_drawRecord(BtlBgRec *rec, u8 *out, u32 *ot, BtlBgGroup *grp) {
         u = *(u32 *)(uv + 4);
         *(u16 *)(out + 0x1C) = u;
         *(u16 *)(out + 0x24) = u >> 16;
+#ifdef _WIN32
+        if (tag_textures)
+            port_battle_bg_texture_packet(out, g_btlbgHeader->id, (c >> 24) & 31, g_btlbgTexAnims);
+#endif
         addPrim((u8 *)ot + z, out);
         out += 0x28;
     }
@@ -249,6 +265,10 @@ u8 *btlbg_drawRecord(BtlBgRec *rec, u8 *out, u32 *ot, BtlBgGroup *grp) {
         *(u32 *)(out + 0xC) = *(u16 *)uv | ((t >> 16) << 16);
         *(u32 *)(out + 0x14) = *(u16 *)(uv + 2) | (t << 16);
         *(u16 *)(out + 0x1C) = *(u16 *)(uv + 4);
+#ifdef _WIN32
+        if (tag_textures)
+            port_battle_bg_texture_packet(out, g_btlbgHeader->id, (c >> 24) & 31, g_btlbgTexAnims);
+#endif
         addPrim((u8 *)ot + z, out);
         out += 0x20;
     }
