@@ -87,6 +87,8 @@ typedef struct {
     int arena_stp_layer;
     int world_mask;
     float world_mask_uv[4];
+    float font_fill[4];
+    float font_outline[4];
 } BatchState;
 
 typedef struct {
@@ -314,6 +316,7 @@ static PFNGLUNIFORM2IPROC p_glUniform2i;
 static PFNGLUNIFORM2FPROC p_glUniform2f;
 static PFNGLUNIFORM2FVPROC p_glUniform2fv;
 static PFNGLUNIFORM3FVPROC p_glUniform3fv;
+static PFNGLUNIFORM4FVPROC p_glUniform4fv;
 
 static PFNGLVIEWPORTPROC p_glViewport;
 static PFNGLSCISSORPROC p_glScissor;
@@ -339,7 +342,7 @@ static int backend_active;
 static int fbo_scale = 1;
 enum { MODEL_TIM_BUCKETS = 1024, MODEL_TAGS = 32768, BATTLE_BG_MODEL_BASE = 65536,
        WORLD_TEXTURE_BASE = BATTLE_BG_MODEL_BASE + 1000, WORLD_ACTOR_BASE = WORLD_TEXTURE_BASE + 256,
-       WORLD_TERRAIN_LOD = -1, ARENA_TEXTURE_OVERRIDE = 8, WORLD_TEXTURE_OVERRIDE = 9, UI_SPRITE_OVERRIDE = 10 };
+       WORLD_TERRAIN_LOD = -1, ARENA_TEXTURE_OVERRIDE = 8, WORLD_TEXTURE_OVERRIDE = 9, UI_SPRITE_OVERRIDE = 10, HD_FONT_OVERRIDE = 11 };
 
 enum { UI_PACKET_BUCKETS = 2048, UI_PACKET_WAYS = 4 };
 typedef struct {
@@ -788,6 +791,8 @@ static GLint loc_arena_stp_tex = -1;
 static GLint loc_arena_stp_layer = -1;
 static GLint loc_world_mask = -1, loc_world_mask_scale = -1, loc_world_mask_offset = -1;
 static GLint loc_is_override = -1;
+static GLint loc_font_fill = -1;
+static GLint loc_font_outline = -1;
 static GLint loc_twin_mask = -1;
 static GLint loc_twin_off = -1;
 static GLint loc_pos_offset = -1;
@@ -902,6 +907,7 @@ static int load_procs(void) {
     LOAD(glUniform2f);
     LOAD(glUniform2fv);
     LOAD(glUniform3fv);
+    LOAD(glUniform4fv);
 
     LOAD(glViewport);
     LOAD(glScissor);
@@ -1159,6 +1165,8 @@ static GLuint create_program(void) {
         "uniform vec2 u_world_mask_scale;\n"
         "uniform vec2 u_world_mask_offset;\n"
         "uniform int u_is_override;\n"
+        "uniform vec4 u_font_fill;\n"
+        "uniform vec4 u_font_outline;\n"
         "uniform float u_emissive_strength;\n"
         "uniform ivec2 u_twin_mask;\n"
         "uniform ivec2 u_twin_off;\n"
@@ -1176,6 +1184,19 @@ static GLuint create_program(void) {
         "    if (u_textured != 0) {\n"
         "        ivec2 tc = (ivec2(floor(v_uv)) & ~u_twin_mask) | (u_twin_off & u_twin_mask);\n"
         "        vec4 texel;\n"
+        "        if (u_is_override == 11) {\n"
+        "            vec4 fm = texture(u_tex, v_uv);\n"
+        "            float fill_a = fm.r;\n"
+        "            float out_a = fm.g * u_font_outline.a;\n"
+        "            float cov = max(fill_a, out_a);\n"
+        "            if (cov <= 0.004) discard;\n"
+        "            vec3 base_col = (u_font_outline.a > 0.5)\n"
+        "                ? mix(u_font_outline.rgb, u_font_fill.rgb, clamp(fill_a / max(cov, 0.001), 0.0, 1.0))\n"
+        "                : u_font_fill.rgb;\n"
+        "            col = (u_raw != 0) ? base_col : clamp(base_col * v_color.rgb * (255.0 / 128.0), 0.0, 1.0);\n"
+        "            o_color = vec4(col, cov * u_font_fill.a);\n"
+        "            return;\n"
+        "        }\n"
         "        if (u_is_override == 3) {\n"
         "            vec4 em = texture(u_tex, v_uv);\n"
         "            vec3 ec = em.rgb * em.a * u_emissive_strength;\n"
@@ -2332,6 +2353,173 @@ static GLuint ui_sprite_texture(const UiSpritePacket *tag) {
     return 0;
 }
 
+enum { HD_FONT_HASH_SIZE = 512, HD_FONT_HASH_MASK = HD_FONT_HASH_SIZE - 1 };
+
+typedef struct {
+    uint32_t key;        /* ((clut_row & 1u) << 16) | ((ps1_v & 0xFFu) << 8) | (ps1_u & 0xFFu) */
+    uint8_t valid;
+    uint8_t ps1_w;
+    float u0, v0, u1, v1;
+} HdFontGlyph;
+
+typedef struct {
+    GLuint texture;
+    HdFontGlyph *glyphs;
+    ModJob *pending;
+    int checked;
+} HdFontState;
+
+typedef struct {
+    ModJob base;
+    char atlas_path[MOD_REGISTRY_PATH_SIZE];
+    char metrics_path[MOD_REGISTRY_PATH_SIZE];
+    uint8_t *pixels;
+    int width, height;
+    HdFontGlyph *glyphs;
+    int glyph_count;
+} HdFontJob;
+
+static HdFontState hd_font;
+
+static void hd_font_job_run(ModJob *base) {
+    HdFontJob *job = (HdFontJob *)base;
+    int w = 0, h = 0;
+    uint8_t *image = decode_bg_png(job->atlas_path, 0, 0, 0, &w, &h, NULL);
+    if (!image || w <= 0 || h <= 0 || w > 4096 || h > 4096) {
+        free(image);
+        return;
+    }
+
+    FILE *f = fopen(job->metrics_path, "r");
+    if (!f) {
+        free(image);
+        return;
+    }
+
+    HdFontGlyph *tbl = calloc(HD_FONT_HASH_SIZE, sizeof(*tbl));
+    if (!tbl) {
+        fclose(f);
+        free(image);
+        return;
+    }
+
+    char line[256];
+    int count = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (line[0] == '#' || line[0] == '\r' || line[0] == '\n' ||
+            strncmp(line, "code", 4) == 0)
+            continue;
+        unsigned ps1_u, ps1_v, ps1_clut_row, atlas_u, atlas_v, atlas_w, atlas_h, ps1_w;
+        if (sscanf(line, "%*s %u %u %u %u %u %u %u %u",
+                   &ps1_u, &ps1_v, &ps1_clut_row,
+                   &atlas_u, &atlas_v, &atlas_w, &atlas_h, &ps1_w) != 8)
+            continue;
+        /* Skip zero-width dummy/space entries so they never collide with real glyphs. */
+        if (atlas_w == 0 || atlas_h == 0 || ps1_w == 0)
+            continue;
+        if (ps1_u >= 256 || ps1_v >= 256 || ps1_clut_row > 1 || ps1_w > 16 ||
+            atlas_u >= (unsigned)w || atlas_v >= (unsigned)h ||
+            atlas_w > (unsigned)w - atlas_u || atlas_h > (unsigned)h - atlas_v)
+            continue;
+
+        const uint32_t key = (ps1_clut_row << 16) | (ps1_v << 8) | ps1_u;
+        uint32_t slot = ((key * 2654435761u) >> 23) & HD_FONT_HASH_MASK;
+        for (uint32_t probe = 0; probe < HD_FONT_HASH_SIZE; probe++) {
+            HdFontGlyph *g = &tbl[slot];
+            if (!g->valid || g->key == key) {
+                if (!g->valid)
+                    count++;
+                g->key = key;
+                g->valid = 1;
+                g->ps1_w = (uint8_t)ps1_w;
+                g->u0 = (float)atlas_u / (float)w;
+                g->v0 = (float)atlas_v / (float)h;
+                g->u1 = (float)(atlas_u + atlas_w) / (float)w;
+                g->v1 = (float)(atlas_v + atlas_h) / (float)h;
+                break;
+            }
+            slot = (slot + 1u) & HD_FONT_HASH_MASK;
+        }
+    }
+    fclose(f);
+
+    if (count > 0) {
+        job->pixels = image;
+        job->width = w;
+        job->height = h;
+        job->glyphs = tbl;
+        job->glyph_count = count;
+    } else {
+        free(tbl);
+        free(image);
+    }
+}
+
+static void hd_font_job_discard(ModJob *base) {
+    HdFontJob *job = (HdFontJob *)base;
+    if (hd_font.pending == base)
+        hd_font.pending = NULL;
+    free(job->pixels);
+    free(job->glyphs);
+    free(job);
+}
+
+static void hd_font_job_complete(ModJob *base) {
+    HdFontJob *job = (HdFontJob *)base;
+    if (hd_font.pending == base && job->pixels && job->glyphs) {
+        gl_backend_flush();
+        GLuint tex = upload_bg_rgba(job->pixels, job->width, job->height, 0);
+        if (tex) {
+            hd_font.texture = tex;
+            hd_font.glyphs = job->glyphs;
+            job->glyphs = NULL;
+            port_log("HD font: loaded %dx%d atlas (%d glyphs)\n",
+                     job->width, job->height, job->glyph_count);
+        } else {
+            port_log("HD font: could not upload %s\n", job->atlas_path);
+        }
+    }
+    hd_font_job_discard(base);
+}
+
+static const HdFontGlyph *hd_font_lookup(int u, int v, int clut_row, int ps1_w) {
+    if (!backend_active || !overrides_enabled || !hd_ui_enabled || !ui_sprite_paths)
+        return NULL;
+    if (!hd_font.checked) {
+        hd_font.checked = 1;
+        HdFontJob *job = calloc(1, sizeof(*job));
+        if (!job)
+            return NULL;
+        if (!mod_registry_resolve("ui/font/font_atlas.png", job->atlas_path, sizeof(job->atlas_path)) ||
+            !mod_registry_resolve("ui/font/font_metrics.tsv", job->metrics_path, sizeof(job->metrics_path))) {
+            free(job);
+            return NULL;
+        }
+        job->base.run = hd_font_job_run;
+        job->base.complete = hd_font_job_complete;
+        job->base.discard = hd_font_job_discard;
+        hd_font.pending = &job->base;
+        mod_worker_submit(&job->base, 1);
+        return NULL;
+    }
+    if (!hd_font.texture || !hd_font.glyphs)
+        return NULL;
+
+    const uint32_t key = ((uint32_t)(clut_row & 1) << 16) |
+                         ((uint32_t)(v & 0xFF) << 8) |
+                         (uint32_t)(u & 0xFF);
+    uint32_t slot = ((key * 2654435761u) >> 23) & HD_FONT_HASH_MASK;
+    for (uint32_t probe = 0; probe < HD_FONT_HASH_SIZE; probe++) {
+        const HdFontGlyph *g = &hd_font.glyphs[slot];
+        if (!g->valid)
+            return NULL;
+        if (g->key == key)
+            return (int)g->ps1_w == ps1_w ? g : NULL;
+        slot = (slot + 1u) & HD_FONT_HASH_MASK;
+    }
+    return NULL;
+}
+
 void gl_backend_reload_ui_sprites(void) {
     gl_backend_flush();
     for (int i = 0; i < FF9_UI_FACE_COUNT + FF9_UI_ICON_LIMIT + FF9_UI_QM_COUNT; i++) {
@@ -2344,6 +2532,10 @@ void gl_backend_reload_ui_sprites(void) {
             p_glDeleteTextures(1, &entry->texture);
         memset(entry, 0, sizeof(*entry));
     }
+    if (hd_font.texture)
+        p_glDeleteTextures(1, &hd_font.texture);
+    free(hd_font.glyphs);
+    memset(&hd_font, 0, sizeof(hd_font));
 }
 
 enum { MODEL_TEX_SLOTS = 96, MODEL_TEX_BUDGET = 48 * 1024 * 1024 };
@@ -3973,6 +4165,8 @@ static inline BatchState capture_state(GLenum mode, int textured, int raw, int s
         memcpy(s.world_mask_uv, world_mask_uv, sizeof(s.world_mask_uv));
     else
         memset(s.world_mask_uv, 0, sizeof(s.world_mask_uv));
+    memset(s.font_fill, 0, sizeof(s.font_fill));
+    memset(s.font_outline, 0, sizeof(s.font_outline));
     s.ax0 = gp0_state.area_x0;
     s.ay0 = gp0_state.area_y0;
     s.ax1 = gp0_state.area_x1;
@@ -4027,7 +4221,10 @@ static inline int state_equal(const BatchState *a, const BatchState *b) {
            a->arena_stp_tex == b->arena_stp_tex &&
            a->arena_stp_layer == b->arena_stp_layer &&
            a->world_mask == b->world_mask &&
-           (!a->world_mask || !memcmp(a->world_mask_uv, b->world_mask_uv, sizeof(a->world_mask_uv)));
+           (!a->world_mask || !memcmp(a->world_mask_uv, b->world_mask_uv, sizeof(a->world_mask_uv))) &&
+           (a->is_override != HD_FONT_OVERRIDE ||
+            (!memcmp(a->font_fill, b->font_fill, sizeof(a->font_fill)) &&
+             !memcmp(a->font_outline, b->font_outline, sizeof(a->font_outline))));
 }
 
 static void apply_blend_state_wp(int semi, int abr, int field_wing_alpha) {
@@ -4154,6 +4351,41 @@ static int spread_wide_batch(int fx, int fy, int fw, int fh, int textured) {
 }
 
 static void emit_batch_draw_calls(int field_wing_mode) {
+    if (batch_state.is_override == HD_FONT_OVERRIDE) {
+        p_glUniform1i(loc_stp_pass, 0);
+        p_glEnable(GL_BLEND);
+        if (!batch_state.semi || batch_state.abr == 0) {
+            p_glBlendEquation(GL_FUNC_ADD);
+            if (field_wing_mode)
+                p_glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+            else
+                p_glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        } else if (batch_state.abr == 2) {
+            p_glBlendEquation(GL_FUNC_REVERSE_SUBTRACT);
+            if (field_wing_mode)
+                p_glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE, GL_ZERO, GL_ONE);
+            else
+                p_glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+        } else {
+            p_glBlendEquation(GL_FUNC_ADD);
+            if (field_wing_mode)
+                p_glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE, GL_ZERO, GL_ONE);
+            else
+                p_glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+        }
+        apply_stencil_state(batch_state.check_mask, batch_state.set_mask);
+        if (batch_state.write_depth == 2 ||
+            (batch_state.write_depth == 1 && (!batch_state.semi || field_wing_mode))) {
+            p_glEnable(GL_DEPTH_TEST);
+            p_glDepthFunc(GL_ALWAYS);
+            p_glDepthMask(GL_TRUE);
+        } else {
+            p_glDisable(GL_DEPTH_TEST);
+            p_glDepthMask(GL_FALSE);
+        }
+        p_glDrawArrays(batch_state.mode, 0, batch_count);
+        return;
+    }
     if (batch_state.textured && batch_state.semi) {
         /* Pass 1: opaque non-STP pixels (bit 15 = 0). */
         p_glUniform1i(loc_stp_pass, 1);
@@ -4274,6 +4506,10 @@ void gl_backend_flush(void) {
                 p_glUniform2f(loc_world_mask_offset, batch_state.world_mask_uv[2], batch_state.world_mask_uv[3]);
             }
         }
+        if (batch_state.is_override == HD_FONT_OVERRIDE) {
+            if (loc_font_fill >= 0) p_glUniform4fv(loc_font_fill, 1, batch_state.font_fill);
+            if (loc_font_outline >= 0) p_glUniform4fv(loc_font_outline, 1, batch_state.font_outline);
+        }
         if ((batch_state.is_override == ARENA_TEXTURE_OVERRIDE && batch_state.semi) || batch_state.world_mask) {
             p_glUniform1i(loc_arena_stp_layer, batch_state.arena_stp_layer);
             if (batch_state.arena_stp_layer >= 0) {
@@ -4371,6 +4607,20 @@ static void prepare_batch(GLenum mode, int textured, int raw, int semi, int abr,
     BatchState next = capture_state(mode, textured, raw, semi, abr, is_override, use_array, tex,
                                     write_depth, is_field_bg, apply_bg_lights, arena_stp_tex, arena_stp_layer, world_mask_uv);
     if (batch_count > 0 && (!state_equal(&batch_state, &next) || batch_count + needed_verts > BATCH_MAX_VERTS)) {
+        gl_backend_flush();
+    }
+    if (batch_count == 0) {
+        batch_state = next;
+    }
+}
+
+static void prepare_batch_font(const Gp0Mode *m, int semi, GLuint tex, int wd,
+                               const float fill[4], const float outline[4]) {
+    BatchState next = capture_state(GL_TRIANGLES, 1, m->raw, semi, m->abr,
+                                    HD_FONT_OVERRIDE, 0, tex, wd, 0, 0, 0, -1, NULL);
+    memcpy(next.font_fill, fill, sizeof(next.font_fill));
+    memcpy(next.font_outline, outline, sizeof(next.font_outline));
+    if (batch_count > 0 && (!state_equal(&batch_state, &next) || batch_count + 6 > BATCH_MAX_VERTS)) {
         gl_backend_flush();
     }
     if (batch_count == 0) {
@@ -4892,6 +5142,72 @@ static void bg_ov_emit_up_to(uint32_t target_ot_slot, int native_overlay) {
     }
 }
 
+static inline void decode_vram_rgb_f(uint16_t raw, float out[3]) {
+    const uint32_t r5 = raw & 31u;
+    const uint32_t g5 = (raw >> 5) & 31u;
+    const uint32_t b5 = (raw >> 10) & 31u;
+    out[0] = (float)((r5 << 3) | (r5 >> 2)) / 255.0f;
+    out[1] = (float)((g5 << 3) | (g5 >> 2)) / 255.0f;
+    out[2] = (float)((b5 << 3) | (b5 >> 2)) / 255.0f;
+}
+
+static int emit_hd_font_glyph(const Gp0Mode *m, const Gp0Vtx *v, int w, int h) {
+    if (!m->textured || m->depth != 0 || m->tx != 0x380 || m->ty != 0x100 ||
+        h != 13 || w <= 0 || w > 16 || !psx_vram)
+        return 0;
+
+    const uint16_t clut = (uint16_t)(((m->clut_y & 0x1FF) << 6) | ((m->clut_x >> 4) & 0x3F));
+    const uint16_t base_clut = (uint16_t)(clut & ~0x0040u);
+    const int is_text_pal =
+        (base_clut >= 0x3827u && base_clut <= 0x3BA7u && ((base_clut - 0x3827u) & 0x7Fu) == 0u) ||
+        base_clut == 0x3F26u || base_clut == 0x3FA6u;
+    if (!is_text_pal)
+        return 0;
+
+    const int clut_row = m->clut_y & 1;
+    const HdFontGlyph *g = hd_font_lookup(v->u, v->v, clut_row, w);
+    if (!g)
+        return 0;
+
+    const uint16_t *crow = psx_vram + (size_t)(m->clut_y & (VRAM_H - 1)) * VRAM_W;
+    const uint16_t fill_raw = crow[(m->clut_x + (clut_row ? 4 : 1)) & (VRAM_W - 1)];
+    const uint16_t outline_raw = crow[(m->clut_x + (clut_row ? 12 : 3)) & (VRAM_W - 1)];
+    if (fill_raw == 0)
+        return 0;
+
+    float fill[4], outline[4];
+    decode_vram_rgb_f(fill_raw, fill);
+    if (outline_raw)
+        decode_vram_rgb_f(outline_raw, outline);
+    else
+        outline[0] = outline[1] = outline[2] = 0.0f;
+
+    const int font_semi = (m->semi && (fill_raw & 0x8000u) != 0) ? 1 : 0;
+    fill[3] = (font_semi && (m->abr & 3) == 0) ? 0.5f
+            : (font_semi && (m->abr & 3) == 3) ? 0.25f
+            : 1.0f;
+    outline[3] = outline_raw ? 1.0f : 0.0f;
+
+    bg_ov_emit_up_to(psx_ot_slot, GL_BG_MAX_OVERLAYS);
+    int wd = 0;
+    const float z = current_ot_depth(&wd);
+    prepare_batch_font(m, font_semi, hd_font.texture, wd, fill, outline);
+
+    const uint8_t r = clamp_u8(v->r), gr = clamp_u8(v->g), b = clamp_u8(v->b);
+    const float x0 = (float)v->x;
+    const float y0 = (float)v->y;
+    const float x1 = (float)(v->x + w);
+    const float y1 = (float)(v->y + h);
+    emit_vtx_a(x0, y0, z, g->u0, g->v0, r, gr, b, 255u);
+    emit_vtx_a(x1, y0, z, g->u1, g->v0, r, gr, b, 255u);
+    emit_vtx_a(x0, y1, z, g->u0, g->v1, r, gr, b, 255u);
+    emit_vtx_a(x1, y0, z, g->u1, g->v0, r, gr, b, 255u);
+    emit_vtx_a(x1, y1, z, g->u1, g->v1, r, gr, b, 255u);
+    emit_vtx_a(x0, y1, z, g->u0, g->v1, r, gr, b, 255u);
+    fbo_draw_gen++;
+    return 1;
+}
+
 static void emit_rect_gl(const Gp0Mode *m, const Gp0Vtx *v, int w, int h,
                          int is_ov, GLuint tex, int is_field_bg, int tex_layer, const UiSpritePacket *ui) {
     bg_ov_emit_up_to(psx_ot_slot, GL_BG_MAX_OVERLAYS);
@@ -5349,6 +5665,12 @@ static void gl_rect(const Gp0Mode *m, const Gp0Vtx *v, int w, int h) {
             return;
         }
         ui = ui_sprite_packet();
+        if (!ui && emit_hd_font_glyph(m, v, w, h)) {
+            stat_rects++;
+            stat_tex_draws++;
+            stat_overrides++;
+            return;
+        }
         tex = ui_sprite_texture(ui);
         if (tex)
             is_ov = UI_SPRITE_OVERRIDE;
@@ -5987,6 +6309,8 @@ int gl_backend_init(const Gp0Backend *fallback) {
     loc_world_mask_scale = p_glGetUniformLocation(prog, "u_world_mask_scale");
     loc_world_mask_offset = p_glGetUniformLocation(prog, "u_world_mask_offset");
     loc_is_override = p_glGetUniformLocation(prog, "u_is_override");
+    loc_font_fill = p_glGetUniformLocation(prog, "u_font_fill");
+    loc_font_outline = p_glGetUniformLocation(prog, "u_font_outline");
     loc_twin_mask = p_glGetUniformLocation(prog, "u_twin_mask");
     loc_twin_off = p_glGetUniformLocation(prog, "u_twin_off");
     loc_pos_offset = p_glGetUniformLocation(prog, "u_pos_offset");
@@ -6127,6 +6451,7 @@ void gl_backend_shutdown(void) {
         prog = 0;
     }
     loc_tex = loc_page_array = loc_textured = loc_raw = loc_stp_pass = loc_is_override = -1;
+    loc_font_fill = loc_font_outline = -1;
     loc_twin_mask = loc_twin_off = loc_pos_offset = loc_emissive_strength = -1;
     loc_bg_light_count = loc_bg_light_pos = loc_bg_light_color = loc_bg_light_radius = -1;
     ot_bg_light_count = 0;
