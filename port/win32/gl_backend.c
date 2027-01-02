@@ -2861,7 +2861,7 @@ void gl_backend_reload_ui_sprites(void) {
     memset(&ui_chrome, 0, sizeof(ui_chrome));
 }
 
-enum { MODEL_TEX_SLOTS = 96, MODEL_TEX_BUDGET = 48 * 1024 * 1024 };
+enum { MODEL_TEX_SLOTS = 160, MODEL_TEX_BUDGET = 256 * 1024 * 1024 };
 typedef struct {
     uint16_t clut;
     uint8_t depth;
