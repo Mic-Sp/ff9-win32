@@ -282,7 +282,8 @@ static int index_asset(enum IndexDepth depth, const char *path) {
         return is_audio_asset(path);
     if (depth == INDEX_PNG_TREE || depth == INDEX_UI) {
         const char *ext = strrchr(path, '.');
-        return ext && (!_stricmp(ext, ".png") || (depth == INDEX_UI && !_stricmp(ext, ".rect")));
+        return ext && (!_stricmp(ext, ".png") ||
+                       (depth == INDEX_UI && (!_stricmp(ext, ".rect") || !_stricmp(ext, ".tsv"))));
     }
     return 1;
 }

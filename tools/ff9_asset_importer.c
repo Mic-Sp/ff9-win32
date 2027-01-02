@@ -19,6 +19,8 @@
 #include <ctype.h>
 #include <stddef.h>
 #include <stdarg.h>
+#include <math.h>
+#include <limits.h>
 #include "ff9_asset_importer.h"
 #include "ff9_field_map_table.h"
 #define FF9_UI_ASSET_NAMES
@@ -671,6 +673,7 @@ static int extract_akb2_ogg(const uint8_t *buf, size_t len, const char *out_base
 
 typedef struct {
     char out_mod_dir[512];
+    const char *ps1_data_dir;
     char mod_id[128];
     char filter_substr[128];
     int  is_moguri;
@@ -1721,6 +1724,646 @@ uint8_t *ff9_importer_extract_hd_font(const wchar_t *resources_path, size_t *fon
     return trimmed ? trimmed : bundle;
 }
 
+/* NTSC-U font inputs. FF9.IMG also uses 2048-byte logical sectors when
+ * read from the launcher-installed Mode 2 disc image. */
+enum {
+    FONT_SECTOR = 2048, FONT_RAW_SECTOR = 2352,
+    FONT_GLYPHS = 0xB2, FONT_HEIGHT = 13, FONT_SCALE = 4, FONT_SS = 8,
+    FONT_ATLAS_W = 1024, FONT_ATLAS_H = 512, FONT_UI_MAX = 32,
+    FONT_UI_TABLE_OFFSET = 0x58ED0, FONT_UI_TABLE_SIZE = 0xE0 * 8
+};
+
+typedef struct {
+    FILE *file;
+    uint32_t lba, size;
+    int raw;
+} FontDiscFile;
+
+static int font_disc_read(const FontDiscFile *src, uint64_t offset, void *out, size_t size) {
+    if (offset > src->size || size > src->size - offset)
+        return 0;
+    if (!src->raw)
+        return !_fseeki64(src->file, offset, SEEK_SET) && fread(out, 1, size, src->file) == size;
+    uint8_t *dst = out;
+    while (size) {
+        size_t in_sector = (size_t)(offset % FONT_SECTOR);
+        size_t chunk = FONT_SECTOR - in_sector;
+        if (chunk > size) chunk = size;
+        uint64_t pos = (src->lba + offset / FONT_SECTOR) * FONT_RAW_SECTOR + 24 + in_sector;
+        if (_fseeki64(src->file, pos, SEEK_SET) || fread(dst, 1, chunk, src->file) != chunk)
+            return 0;
+        offset += chunk;
+        dst += chunk;
+        size -= chunk;
+    }
+    return 1;
+}
+
+static int font_iso_files(FILE *file, FontDiscFile *img, FontDiscFile *exe) {
+    uint8_t sector[FONT_SECTOR];
+    FontDiscFile volume = {file, 0, UINT32_MAX, 1};
+    if (!font_disc_read(&volume, 16 * FONT_SECTOR, sector, sizeof(sector)) ||
+        memcmp(sector, "\1CD001\1", 7))
+        return 0;
+    FontDiscFile dir = {file, rd_u32_le(sector + 158), rd_u32_le(sector + 166), 1};
+    if (dir.size > 256 * 1024) return 0;
+    for (uint32_t off = 0; off < dir.size; off += FONT_SECTOR) {
+        uint32_t size = dir.size - off;
+        if (size > FONT_SECTOR) size = FONT_SECTOR;
+        if (!font_disc_read(&dir, off, sector, size)) return 0;
+        for (uint32_t i = 0; i < size && sector[i]; i += sector[i]) {
+            const uint8_t *rec = sector + i;
+            if (rec[0] < 34 || rec[0] > size - i || 33u + rec[32] > rec[0])
+                return 0;
+            FontDiscFile entry = {file, rd_u32_le(rec + 2), rd_u32_le(rec + 10), 1};
+            if (rec[32] == 9 && !memcmp(rec + 33, "FF9.IMG;1", 9)) *img = entry;
+            if (rec[32] == 13 && !memcmp(rec + 33, "SLUS_012.51;1", 13)) *exe = entry;
+        }
+    }
+    return img->size && exe->size;
+}
+
+static uint8_t *font_read_db(const FontDiscFile *img, size_t *size) {
+    uint8_t header[48];
+    if (!font_disc_read(img, 0, header, sizeof(header)) ||
+        memcmp(header, "FF9 ", 4) || rd_u32_le(header + 8) < 2 || rd_u32_le(header + 32) != 2)
+        return NULL;
+    uint32_t count = rd_u32_le(header + 36), table = rd_u32_le(header + 40);
+    if (count > UINT16_MAX) return NULL;
+    size_t table_size = (count + 1) * 8;
+    uint8_t *entries = malloc(table_size), *db = NULL;
+    if (entries && font_disc_read(img, (uint64_t)table * FONT_SECTOR, entries, table_size)) {
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint8_t *entry = entries + i * 8;
+            if (rd_u32_le(entry) != 0x271A) continue;
+            uint64_t start = (uint64_t)rd_u32_le(entry + 4) * FONT_SECTOR;
+            uint64_t end = (uint64_t)rd_u32_le(entry + 12) * FONT_SECTOR;
+            if (end > start && end <= img->size && end - start <= 1024 * 1024) {
+                *size = (size_t)(end - start);
+                db = malloc(*size);
+                if (db && !font_disc_read(img, start, db, *size)) {
+                    free(db);
+                    db = NULL;
+                }
+            }
+            break;
+        }
+    }
+    free(entries);
+    return db;
+}
+
+static int font_load_ps1(const ImportContext *ctx, uint8_t **db, size_t *size, uint8_t *sprites) {
+    static const uint8_t signature[] = {
+        0x00, 0x00, 0x24, 0x38, 0x00, 0x00, 0x1F, 0x00,
+        0xE3, 0x15, 0x24, 0x3B, 0x17, 0x0D, 0x1F, 0x00
+    };
+    wchar_t data_dir[1024] = {0}, env_dir[1024], path[2048];
+    if (ctx->ps1_data_dir)
+        MultiByteToWideChar(CP_UTF8, 0, ctx->ps1_data_dir, -1, data_dir, 1024);
+    DWORD len = GetEnvironmentVariableW(L"FF9_DISKS", env_dir, 1024);
+    const wchar_t *roots[] = {
+        data_dir, len && len < 1024 ? env_dir : L"",
+        L"disks\\us", L"disks", L"data", L"build\\win32\\data", L"."
+    };
+    for (size_t i = 0; i < sizeof(roots) / sizeof(*roots); ++i) {
+        if (!roots[i][0]) continue;
+        static const wchar_t *layouts[] = {L"", L"\\us"};
+        for (size_t j = 0; j < sizeof(layouts) / sizeof(*layouts); ++j) {
+            swprintf(path, 2048, L"%ls%ls\\disc1\\FF9.IMG", roots[i], layouts[j]);
+            FILE *img_file = _wfopen(path, L"rb");
+            if (!img_file) {
+                swprintf(path, 2048, L"%ls%ls\\FF9.IMG", roots[i], layouts[j]);
+                img_file = _wfopen(path, L"rb");
+            }
+            if (img_file) {
+                swprintf(path, 2048, L"%ls%ls\\SLUS_012.51", roots[i], layouts[j]);
+                FILE *exe_file = _wfopen(path, L"rb");
+                FontDiscFile img = {img_file, 0, UINT32_MAX, 0};
+                FontDiscFile exe = {exe_file, 0, UINT32_MAX, 0};
+                if (exe_file && font_disc_read(&exe, FONT_UI_TABLE_OFFSET, sprites, FONT_UI_TABLE_SIZE) &&
+                    !memcmp(sprites, signature, sizeof(signature)))
+                    *db = font_read_db(&img, size);
+                if (exe_file) fclose(exe_file);
+                fclose(img_file);
+                if (*db) return 1;
+            }
+            swprintf(path, 2048, L"%ls%ls\\raw\\FF9 CD1.img", roots[i], layouts[j]);
+            FILE *raw = _wfopen(path, L"rb");
+            if (!raw) continue;
+            FontDiscFile img = {0}, exe = {0};
+            if (font_iso_files(raw, &img, &exe) &&
+                font_disc_read(&exe, FONT_UI_TABLE_OFFSET, sprites, FONT_UI_TABLE_SIZE) &&
+                !memcmp(sprites, signature, sizeof(signature)))
+                *db = font_read_db(&img, size);
+            fclose(raw);
+            if (*db) return 1;
+        }
+    }
+    return 0;
+}
+
+typedef struct {
+    const uint8_t *glyphs, *sheet;
+    uint8_t *vram;
+    int sheet_words, sheet_height;
+} FontPs1;
+
+static const uint8_t *font_tim_block(const uint8_t *block, size_t size, uint8_t *vram) {
+    if (size < 12) return NULL;
+    uint32_t len = rd_u32_le(block);
+    int x = rd_u16_le(block + 4), y = rd_u16_le(block + 6);
+    int w = rd_u16_le(block + 8), h = rd_u16_le(block + 10);
+    if (len < 12 || len > size || !w || !h || x + w > 1024 || y + h > 512 ||
+        (size_t)w * h * 2 > len - 12)
+        return NULL;
+    for (int row = 0; row < h; ++row)
+        memcpy(vram + ((y + row) * 1024 + x) * 2, block + 12 + row * w * 2, w * 2);
+    return block + len;
+}
+
+static int font_parse_db(const uint8_t *db, size_t size, FontPs1 *ps1) {
+    if (size < 4 || db[0] != 0xDB || 4u + db[1] * 4 > size) return 0;
+    for (unsigned i = 0; i < db[1]; ++i) {
+        size_t entry = 4 + 4 * i;
+        uint32_t desc = rd_u32_le(db + entry);
+        unsigned kind = (desc >> 24) & 0x7F;
+        if (kind != 4 && kind != 0xD) continue;
+        size_t block = entry + (desc & 0xFFFFFF);
+        if (block + 4 > size) return 0;
+        unsigned count = db[block + 1];
+        size_t offsets = align4(block + 4 + count * 2);
+        if (offsets + count * 4 > size) return 0;
+        for (unsigned j = 0; j < count; ++j) {
+            unsigned id = rd_u16_le(db + block + 4 + j * 2);
+            size_t field = offsets + 4 * j;
+            size_t pos = field + (rd_u32_le(db + field) & 0xFFFFFF);
+            if (kind == 0xD) {
+                if (id) continue;
+                if (pos + 12 + FONT_GLYPHS * 4 > size || rd_u16_le(db + pos + 8) != FONT_GLYPHS)
+                    return 0;
+                ps1->glyphs = db + pos + 12;
+                continue;
+            }
+            if (pos + 8 > size || rd_u32_le(db + pos) != 0x10) return 0;
+            const uint8_t *pixels = db + pos + 8;
+            if (rd_u32_le(db + pos + 4) & 8)
+                pixels = font_tim_block(pixels, db + size - pixels, ps1->vram);
+            if (!pixels || !font_tim_block(pixels, db + size - pixels, ps1->vram))
+                return 0;
+            if (!id) {
+                if (rd_u32_le(db + pos + 4) & 7) return 0;
+                ps1->sheet_words = rd_u16_le(pixels + 8);
+                ps1->sheet_height = rd_u16_le(pixels + 10);
+                ps1->sheet = pixels + 12;
+            }
+        }
+    }
+    return ps1->glyphs && ps1->sheet;
+}
+
+/* Separable Lanczos3, as in the reference generator. Round each pass to L8. */
+static int font_clamp(int n, int low, int high) {
+    if (high < low) return low;
+    if (n < low) return low;
+    return n > high ? high : n;
+}
+
+static void font_resample_axis(const uint8_t *src, int from, int count, int src_step, int src_line,
+                               uint8_t *dst, int to, int dst_step, int dst_line) {
+    double ratio = (double)from / to;
+    double stretch = ratio > 1 ? ratio : 1;
+    for (int x = 0; x < to; ++x) {
+        double center = (x + 0.5) * ratio - 0.5;
+        int first = font_clamp((int)ceil(center - 3 * stretch), 0, from - 1);
+        int last = font_clamp((int)floor(center + 3 * stretch), 0, from - 1);
+        double weights[FONT_UI_MAX * FONT_SS * 2], total = 0;
+        for (int i = first; i <= last; ++i) {
+            double t = (i - center) * 3.141592653589793 / stretch;
+            double weight = t == 0 ? 1 : sin(t) / t * sin(t / 3) / (t / 3);
+            weights[i - first] = weight;
+            total += weight;
+        }
+        for (int line = 0; line < count; ++line) {
+            double value = 0;
+            for (int i = first; i <= last; ++i)
+                value += src[line * src_line + i * src_step] * weights[i - first];
+            dst[line * dst_line + x * dst_step] = (uint8_t)font_clamp((int)(value / total + 0.5), 0, 255);
+        }
+    }
+}
+
+static int font_resize(const uint8_t *src, int sw, int sh, int stride, uint8_t *dst, int dw, int dh) {
+    uint8_t *tmp = malloc((size_t)dw * sh);
+    if (!tmp) return 0;
+    font_resample_axis(src, sw, sh, 1, stride, tmp, dw, 1, dw);
+    font_resample_axis(tmp, sh, dw, dw, 1, dst, dh, dw, 1);
+    free(tmp);
+    return 1;
+}
+
+typedef struct {
+    int x0, y0, x1, y1;
+} FontBounds;
+
+static void font_expand_bounds(FontBounds *b, int x, int y) {
+    if (x < b->x0) b->x0 = x;
+    if (y < b->y0) b->y0 = y;
+    if (x >= b->x1) b->x1 = x + 1;
+    if (y >= b->y1) b->y1 = y + 1;
+}
+
+static float font_cap_scale(const stbtt_fontinfo *font, int target, int ui) {
+    int begin = ui ? target * 95 / 100 : target * 11 / 10;
+    int end = ui ? target * 17 / 10 + 1 : target * 16 / 10;
+    int best = INT_MAX;
+    float result = 0;
+    for (int size = begin; size <= end; ++size) {
+        int top;
+        float scale = stbtt_ScaleForMappingEmToPixels(font, (float)size);
+        stbtt_GetCodepointBitmapBox(font, 'H', scale, scale, NULL, &top, NULL, NULL);
+        int error = abs(-top - target);
+        if (error < best) {
+            result = scale;
+            best = error;
+        }
+    }
+    return result;
+}
+
+/* Rasterize a glyph or a short label against a shared baseline at 2x HD. */
+static uint8_t *font_rasterize(const stbtt_fontinfo *font, float scale, const uint16_t *text,
+                               FontBounds *run) {
+    int glyphs[4], origins[4], count = 0, advance = 0;
+    *run = (FontBounds){INT_MAX, INT_MAX, INT_MIN, INT_MIN};
+    for (; count < 4 && text[count]; ++count) {
+        int glyph = stbtt_FindGlyphIndex(font, text[count]);
+        if (!glyph) return NULL;
+        int x0, y0, x1, y1, width;
+        if (count) advance += stbtt_GetGlyphKernAdvance(font, glyphs[count - 1], glyph);
+        origins[count] = (int)nearbyint(advance * scale);
+        glyphs[count] = glyph;
+        stbtt_GetGlyphHMetrics(font, glyph, &width, NULL);
+        advance += width;
+        stbtt_GetGlyphBitmapBox(font, glyph, scale, scale, &x0, &y0, &x1, &y1);
+        if (x1 <= x0 || y1 <= y0) continue;
+        font_expand_bounds(run, origins[count] + x0, y0);
+        font_expand_bounds(run, origins[count] + x1 - 1, y1 - 1);
+    }
+    if (run->x0 >= run->x1 || run->y0 >= run->y1) return NULL;
+    int w = run->x1 - run->x0, h = run->y1 - run->y0;
+    if (w > 512 || h > 256) return NULL;
+    uint8_t *mask = calloc((size_t)w, h);
+    if (!mask) return NULL;
+    for (int i = 0; i < count; ++i) {
+        int gw, gh, x0, y0;
+        uint8_t *glyph = stbtt_GetGlyphBitmap(font, scale, scale, glyphs[i], &gw, &gh, &x0, &y0);
+        if (!glyph) continue;
+        for (int y = 0; y < gh; ++y) {
+            uint8_t *dst = mask + (y + y0 - run->y0) * w + origins[i] + x0 - run->x0;
+            for (int x = 0; x < gw; ++x)
+                if (glyph[y * gw + x] > dst[x]) dst[x] = glyph[y * gw + x];
+        }
+        stbtt_FreeBitmap(glyph, font->userdata);
+    }
+    return mask;
+}
+
+typedef struct {
+    int u, v, w, h, row, fill, outline;
+} FontSprite;
+
+static unsigned font_ps1_index(const FontPs1 *ps1, const FontSprite *s, int x, int y, int ui) {
+    int u = s->u + x, v = s->v + y;
+    const uint8_t *pixels = ui ? ps1->vram + ((0x100 + v) * 1024 + 0x3C0) * 2
+                               : ps1->sheet + v * ps1->sheet_words * 2;
+    unsigned raw = (pixels[u / 2] >> ((u & 1) * 4)) & 15;
+    return s->row < 2 ? (raw >> (s->row * 2)) & 3 : raw;
+}
+
+static int font_on_baseline(int cp) {
+    return (cp < 128 && (isalnum(cp) || strchr("(),.;:!?-_\x60'\"", cp))) ||
+           (cp >= 0xC0 && cp <= 0xFF && cp != 0xD7) || cp == 0x152 ||
+           cp == 0x2018 || cp == 0x2019 || cp == 0x201C || cp == 0x201D;
+}
+
+static int font_render_sprite(const FontPs1 *ps1, const FontSprite *s, const stbtt_fontinfo *font,
+                               float scale, const uint16_t *text, unsigned indices, int ui,
+                               uint8_t *fill, int *vector_count) {
+    uint8_t native[FONT_UI_MAX * FONT_UI_MAX], canvas[FONT_UI_MAX * FONT_SS * FONT_UI_MAX * FONT_SS];
+    FontBounds optical = {s->w, s->h, 0, 0};
+    for (int y = 0; y < s->h; ++y) {
+        for (int x = 0; x < s->w; ++x) {
+            unsigned idx = font_ps1_index(ps1, s, x, y, ui);
+            int hit = (indices & (1u << idx)) != 0;
+            if (hit) font_expand_bounds(&optical, x, y);
+            unsigned primary = s->row < 2 ? 1u : (unsigned)s->fill;
+            native[y * s->w + x] = idx == primary ? 255 : hit ? (s->row < 2 ? 160 : 180) : 0;
+        }
+    }
+
+    FontBounds run;
+    uint8_t *mask = font && text && text[0] ? font_rasterize(font, scale, text, &run) : NULL;
+    int cw = s->w * FONT_SS, ch = s->h * FONT_SS;
+    if (mask) {
+        ++*vector_count;
+        int stride = run.x1 - run.x0;
+        FontBounds ink = {stride, run.y1 - run.y0, 0, 0};
+        for (int y = 0; y < run.y1 - run.y0; ++y)
+            for (int x = 0; x < stride; ++x)
+                if (mask[y * stride + x]) font_expand_bounds(&ink, x, y);
+
+        memset(canvas, 0, (size_t)cw * ch);
+        if (ink.x1 > ink.x0) {
+            int left = ui ? 6 : 2, right = ui ? 6 : 8;
+            int top = ui ? 4 : 0, bottom = ui ? 6 : 4;
+            int bw = ink.x1 - ink.x0, bh = ink.y1 - ink.y0;
+            int avail_w = font_clamp(cw - left - right, 8, cw);
+            int avail_h = font_clamp(ch - top - (ui ? bottom : 8), 8, ch);
+            int w = font_clamp(bw, 1, avail_w), h = font_clamp(bh, 1, avail_h);
+            if (h < bh) w = font_clamp((int)nearbyint((double)bw * h / bh), 2, w);
+            int has_optical = optical.x1 > optical.x0;
+            int x = has_optical ? (int)nearbyint(((optical.x0 + optical.x1) * FONT_SS - w) * 0.5)
+                                : left + (avail_w - w) / 2;
+            int y = h < bh ? 0 : 11 * FONT_SS + run.y0 + ink.y0;
+            if ((ui || !font_on_baseline(text[0])) && has_optical)
+                y = (int)nearbyint(((optical.y0 + optical.y1) * FONT_SS - (ui ? h : bh)) * 0.5);
+            else if (ui)
+                y = top + (avail_h - h) / 2;
+            x = font_clamp(x, left, cw - right - w);
+            y = font_clamp(y, top, ch - bottom - h);
+            /* Very narrow native cells crop the supersampled canvas at paste time. */
+            uint8_t resized[FONT_UI_MAX * FONT_SS * FONT_UI_MAX * FONT_SS];
+            if (!font_resize(mask + ink.y0 * stride + ink.x0, bw, bh, stride, resized, w, h)) {
+                free(mask);
+                return 0;
+            }
+            for (int yy = 0; yy < h && y + yy < ch; ++yy) {
+                int copy = w < cw - x ? w : cw - x;
+                if (copy > 0) memcpy(canvas + (y + yy) * cw + x, resized + yy * w, copy);
+            }
+        }
+        free(mask);
+    } else {
+        if (!font_resize(native, s->w, s->h, s->w, canvas, cw, ch)) return 0;
+        for (int i = 0; i < cw * ch; ++i)
+            canvas[i] = (uint8_t)(font_clamp(canvas[i] - 70, 0, 115) * 255 / 115);
+    }
+    return font_resize(canvas, cw, ch, cw, fill, s->w * FONT_SCALE, s->h * FONT_SCALE);
+}
+
+static void font_pack_mask(uint8_t *atlas, const uint8_t *fill, int u, int v, int w, int h, int ui) {
+    int rim = ui ? 2 : 1, shadow = ui ? 3 : 4;
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            uint8_t r = fill[y * w + x], g = r;
+            for (int yy = font_clamp(y - rim, 0, h - 1); yy <= y + rim && yy < h; ++yy)
+                for (int xx = font_clamp(x - rim, 0, w - 1); xx <= x + rim && xx < w; ++xx)
+                    if (fill[yy * w + xx] > g) g = fill[yy * w + xx];
+            for (int step = 1; step <= shadow && step <= x && step <= y; ++step)
+                if (fill[(y - step) * w + x - step] > g) g = fill[(y - step) * w + x - step];
+            uint8_t *pixel = atlas + ((v + y) * FONT_ATLAS_W + u + x) * 4;
+            pixel[0] = r;
+            pixel[1] = g;
+            pixel[3] = g;
+        }
+    }
+}
+
+/* tools/ff9text.py CHARMAP with the overrides from generate_hd_font.py. */
+static const uint16_t font_codepoints[FONT_GLYPHS] = {
+    0x0030, 0x0031, 0x0032, 0x0033, 0x0034, 0x0035, 0x0036, 0x0037,
+    0x0038, 0x0039, 0x002B, 0x002D, 0x003D, 0x002A, 0x0025, 0x0000,
+    0x0041, 0x0042, 0x0043, 0x0044, 0x0045, 0x0046, 0x0047, 0x0048,
+    0x0049, 0x004A, 0x004B, 0x004C, 0x004D, 0x004E, 0x004F, 0x0050,
+    0x0051, 0x0052, 0x0053, 0x0054, 0x0055, 0x0056, 0x0057, 0x0058,
+    0x0059, 0x005A, 0x0028, 0x0021, 0x003F, 0x0022, 0x003A, 0x002E,
+    0x0061, 0x0062, 0x0063, 0x0064, 0x0065, 0x0066, 0x0067, 0x0068,
+    0x0069, 0x006A, 0x006B, 0x006C, 0x006D, 0x006E, 0x006F, 0x0070,
+    0x0071, 0x0072, 0x0073, 0x0074, 0x0075, 0x0076, 0x0077, 0x0078,
+    0x0079, 0x007A, 0x0029, 0x002C, 0x002F, 0x00B7, 0x007E, 0x0026,
+    0x00C0, 0x00C1, 0x00C2, 0x00C4, 0x00C8, 0x00C9, 0x00CA, 0x00CB,
+    0x00CC, 0x00CD, 0x00CE, 0x00CF, 0x00D2, 0x00D3, 0x00D4, 0x00D6,
+    0x00D9, 0x00DA, 0x00DB, 0x00DC, 0x00E0, 0x00E1, 0x00E2, 0x00E4,
+    0x00E8, 0x00E9, 0x00EA, 0x00EB, 0x00EC, 0x00ED, 0x00EE, 0x00EF,
+    0x00F2, 0x00F3, 0x00F4, 0x00F6, 0x00F9, 0x00FA, 0x00FB, 0x00FC,
+    0x00C7, 0x00D1, 0x00E7, 0x00F1, 0x0152, 0x00DF, 0x2019, 0x201D,
+    0x005F, 0x005D, 0x005B, 0x2234, 0x2235, 0x266A, 0x2192, 0x2208,
+    0x00D7, 0x25C6, 0x00A7, 0x003C, 0x003E, 0x2190, 0x220B, 0x2191,
+    0x25B3, 0x25A1, 0x221E, 0x2665, 0x0000, 0x0000, 0x0000, 0x0000,
+    0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
+    0x0000, 0x00AB, 0x00BB, 0x2193, 0x2015, 0x00B0, 0x2605, 0x2642,
+    0x2640, 0x0000, 0x0000, 0x201E, 0x2018, 0x0023, 0x203B, 0x003B,
+    0x00A1, 0x00BF
+};
+
+typedef struct {
+    FontSprite sprite;
+    char name[20];
+    uint16_t text[4];
+    unsigned indices;
+    int cap;
+} FontUiEntry;
+
+static FontSprite font_ui_sprite(const uint8_t *table, int idx, int fill, int outline) {
+    const uint8_t *s = table + idx * 8;
+    return (FontSprite){s[0], s[1], s[4], s[5], 2, fill, outline};
+}
+
+static int font_ui_entries(const FontPs1 *ps1, const uint8_t *table, FontUiEntry *entries) {
+    int count = 0;
+    const char digits[] = "0123456789%/";
+    for (int i = 0; i < 11; ++i) {
+        int ch = i == 10 ? '/' : digits[i];
+        FontUiEntry *e = &entries[count++];
+        e->sprite = (FontSprite){ch == '/' ? 0xE8 : (ch * 8 - 0x1E8) & 255, 0x40, 8, 10, 2, 1, 4};
+        e->text[0] = (uint16_t)ch;
+        e->indices = 0xE;
+        e->cap = 60;
+        snprintf(e->name, sizeof(e->name), "digit_%c", ch);
+    }
+    static const struct {
+        const char *name, *text;
+        int idx, cap, fill, outline;
+        unsigned indices;
+    } tags[] = {
+        {"tag_HP", "HP", 0xAF, 48, 1, 4, 0xE},
+        {"tag_MP", "MP", 0xB0, 48, 1, 4, 0xE},
+        {"tag_G", "G", 0xB2, 52, 1, 4, 0xE},
+        {"tag_Lv", "Lv", 0xB4, 52, 1, 4, 0xE},
+        {"icon_TIME", "", 0xB1, 0, 1, 4, 0xE},
+        {"tag_HELP", "HELP", 0xB7, 44, 10, 5, 0xC00}
+    };
+    for (size_t i = 0; i < sizeof(tags) / sizeof(*tags); ++i) {
+        FontUiEntry *e = &entries[count++];
+        e->sprite = font_ui_sprite(table, tags[i].idx, tags[i].fill, tags[i].outline);
+        snprintf(e->name, sizeof(e->name), "%s", tags[i].name);
+        for (size_t j = 0; tags[i].text[j]; ++j) e->text[j] = (uint16_t)tags[i].text[j];
+        e->indices = tags[i].indices;
+        e->cap = tags[i].cap;
+    }
+    for (int i = 0; digits[i]; ++i) {
+        FontUiEntry *e = &entries[count++];
+        e->sprite = font_ui_sprite(table, 0x22 + i, 8, 6);
+        e->text[0] = (uint16_t)digits[i];
+        e->indices = 0x10E;
+        e->cap = 40;
+        snprintf(e->name, sizeof(e->name), "sdigit_%c", digits[i]);
+    }
+    const char labels[] = "0123456789&ABCDEFGHIJKLMNOPQRSTUVWXYZ._";
+    for (int i = 0; labels[i]; ++i) {
+        FontUiEntry *e = &entries[count++];
+        int idx = labels[i] == '.' ? 0xC2 : labels[i] == '_' ? 0xDF : 0x2E + i;
+        e->sprite = font_ui_sprite(table, idx, 1, 9);
+        e->text[0] = (uint16_t)labels[i];
+        e->indices = 0xE;
+        e->cap = 40;
+        snprintf(e->name, sizeof(e->name), "label_%c", labels[i]);
+    }
+    for (int row = 0; row < 2; ++row) {
+        for (int code = 0; code < 96; ++code) {
+            FontSprite s = {(code % 32) * 8, 0x80 + (code / 32) * 8, 8, 8,
+                            row, row ? 4 : 1, row ? 12 : 3};
+            unsigned non_empty = 0;
+            for (int y = 0; y < 8 && !non_empty; ++y)
+                for (int x = 0; x < 8; ++x)
+                    non_empty |= font_ps1_index(ps1, &s, x, y, 1);
+            if (!non_empty) continue;
+            FontUiEntry *e = &entries[count++];
+            e->sprite = s;
+            if (!row && code >= 1 && code <= 0x3F && code != 0x20 && code != 0x3C && code != 0x3E)
+                e->text[0] = (uint16_t)(0x20 + code);
+            e->indices = 6;
+            e->cap = 48;
+            snprintf(e->name, sizeof(e->name), "small_%d_%02X_%02X", row, s.u, s.v);
+        }
+    }
+    return count;
+}
+
+static int font_write_atlas(const ImportContext *ctx, int ui, const uint8_t *atlas, const char *metrics) {
+    const char *stem = ui ? "ui_digits" : "font";
+    char png[1024], tsv[1024];
+    snprintf(png, sizeof(png), "%s/ui/font/%s_atlas.png", ctx->out_mod_dir, stem);
+    snprintf(tsv, sizeof(tsv), "%s/ui/font/%s_metrics.tsv", ctx->out_mod_dir, stem);
+    return write_png_rgba8(png, FONT_ATLAS_W, FONT_ATLAS_H, atlas) &&
+           write_binary_file(tsv, metrics, strlen(metrics));
+}
+
+static int font_build_text_atlas(ImportContext *ctx, const FontPs1 *ps1,
+                                 const stbtt_fontinfo *font, uint8_t *atlas) {
+    char metrics[16384] =
+        "# ff9_font_metrics v1 atlas_w=1024 atlas_h=512 scale=4 glyph_h=13\n"
+        "code\tps1_u\tps1_v\tps1_clut_row\tatlas_u\tatlas_v\tatlas_w\tatlas_h\tps1_w\tps1_dx\tps1_advance\n";
+    size_t used = strlen(metrics);
+    float scale = font ? font_cap_scale(font, 56, 0) : 0;
+    int vector_count = 0;
+    for (int i = 0; i < FONT_GLYPHS; ++i) {
+        uint32_t g = rd_u32_le(ps1->glyphs + i * 4);
+        FontSprite s = {g & 255, (g >> 8) & 255, (g >> 16) & 15, FONT_HEIGHT, (g >> 22) & 1, 1, 3};
+        int u = (i % 20) * 50 + 5, v = (i / 20) * 56 + 2;
+        int w = s.w * FONT_SCALE, h = s.h * FONT_SCALE;
+        if (s.w) {
+            uint16_t text[] = {font_codepoints[i], 0, 0, 0};
+            uint8_t fill[10 * FONT_HEIGHT * FONT_SCALE * FONT_SCALE];
+            if (s.w > 10 || s.u + s.w > ps1->sheet_words * 4 || s.v + s.h > ps1->sheet_height ||
+                !font_render_sprite(ps1, &s, font, scale, text, 6, 0, fill, &vector_count))
+                return 0;
+            font_pack_mask(atlas, fill, u, v, w, h, 0);
+        }
+        int n = snprintf(metrics + used, sizeof(metrics) - used,
+                         "0x%02X\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%u\t%u\n",
+                         i, s.u, s.v, s.row, u, v, w, h, s.w, (g >> 20) & 3, g >> 28);
+        if (n < 0 || (size_t)n >= sizeof(metrics) - used) return 0;
+        used += (size_t)n;
+    }
+    if (!font_write_atlas(ctx, 0, atlas, metrics)) return 0;
+    import_logf(ctx, 0, "Exported font atlas (%d glyphs, %d Steam-rasterized).", FONT_GLYPHS, vector_count);
+    return 1;
+}
+
+static int font_build_ui_atlas(ImportContext *ctx, const FontPs1 *ps1, const uint8_t *sprites,
+                               const stbtt_fontinfo *font, uint8_t *atlas) {
+    FontUiEntry entries[11 + 6 + 12 + 39 + 192] = {0};
+    int count = font_ui_entries(ps1, sprites, entries);
+    char metrics[32768] =
+        "# ff9_ui_digits_metrics v1 atlas_w=1024 atlas_h=512 scale=4\n"
+        "name\tps1_u\tps1_v\tps1_w\tps1_h\tclut_row\tfill_idx\toutline_idx\tatlas_u\tatlas_v\tatlas_w\tatlas_h\n";
+    size_t used = strlen(metrics);
+    float scales[61] = {0};
+    int u = 4, v = 4, shelf_h = 0, vector_count = 0;
+    for (int i = 0; i < count; ++i) {
+        const FontUiEntry *e = &entries[i];
+        const FontSprite *s = &e->sprite;
+        if (s->w < 1 || s->h < 1 || s->w > FONT_UI_MAX || s->h > FONT_UI_MAX ||
+            s->u + s->w > 256 || s->v + s->h > 256)
+            return 0;
+        for (int j = 0; j < i; ++j) {
+            const FontSprite *other = &entries[j].sprite;
+            if (other->u == s->u && other->v == s->v && other->row == s->row) return 0;
+        }
+        int w = s->w * FONT_SCALE, h = s->h * FONT_SCALE;
+        if (u + w + 4 > FONT_ATLAS_W) {
+            u = 4;
+            v += shelf_h + 4;
+            shelf_h = 0;
+        }
+        if (v + h + 4 > FONT_ATLAS_H) return 0;
+        if (font && e->cap && !scales[e->cap]) scales[e->cap] = font_cap_scale(font, e->cap, 1);
+        uint8_t fill[FONT_UI_MAX * FONT_UI_MAX * FONT_SCALE * FONT_SCALE];
+        if (!font_render_sprite(ps1, s, font, scales[e->cap], e->text, e->indices, 1, fill, &vector_count))
+            return 0;
+        font_pack_mask(atlas, fill, u, v, w, h, 1);
+        int n = snprintf(metrics + used, sizeof(metrics) - used,
+                         "%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\n",
+                         e->name, s->u, s->v, s->w, s->h, s->row, s->fill, s->outline, u, v, w, h);
+        if (n < 0 || (size_t)n >= sizeof(metrics) - used) return 0;
+        used += (size_t)n;
+        u += w + 4;
+        if (h > shelf_h) shelf_h = h;
+    }
+    if (!font_write_atlas(ctx, 1, atlas, metrics)) return 0;
+    import_logf(ctx, 0, "Exported UI digits atlas (%d sprites, %d Steam-rasterized).", count, vector_count);
+    return 1;
+}
+
+static int import_hd_fonts(ImportContext *ctx, const wchar_t *resources) {
+    int text = asset_matches(ctx, "ui/font/font_atlas.png", "font_metrics.tsv");
+    int ui = asset_matches(ctx, "ui/font/ui_digits_atlas.png", "ui_digits_metrics.tsv");
+    if (!ctx->import_ui || ctx->list_only || ctx->moguri_overlay_only || (!text && !ui))
+        return 1;
+    uint8_t *db = NULL, sprites[FONT_UI_TABLE_SIZE];
+    size_t size;
+    if (!font_load_ps1(ctx, &db, &size, sprites)) {
+        import_logf(ctx, 0, "Skipping HD font atlases. NTSC-U disc 1 data was not found.");
+        return 1;
+    }
+    FontPs1 ps1 = {0};
+    ps1.vram = calloc(1024 * 512, 2);
+    size_t atlas_size = (size_t)FONT_ATLAS_W * FONT_ATLAS_H * 4;
+    uint8_t *atlas = calloc(atlas_size, 1);
+    uint8_t *sfnt = NULL;
+    stbtt_fontinfo info;
+    const stbtt_fontinfo *font = NULL;
+    int ok = ps1.vram && atlas && font_parse_db(db, size, &ps1);
+    if (ok) {
+        if (resources && resources[0]) sfnt = ff9_importer_extract_hd_font(resources, &size);
+        if (sfnt && stbtt_InitFont(&info, sfnt, 0)) font = &info;
+        if (!font) import_logf(ctx, 0, "Steam font unavailable. Using PS1 bitmap masks.");
+        if (text) ok = font_build_text_atlas(ctx, &ps1, font, atlas);
+        if (ok && ui && !import_is_cancelled(ctx)) {
+            memset(atlas, 0, atlas_size);
+            ok = font_build_ui_atlas(ctx, &ps1, sprites, font, atlas);
+        }
+    }
+    free(sfnt);
+    free(atlas);
+    free(ps1.vram);
+    free(db);
+    if (!ok) import_logf(ctx, 1, "Could not generate HD font atlases.");
+    return ok;
+}
+
 static int read_ui_string(Reader *r, char *out, size_t capacity) {
     if (r->pos + 4 > r->size)
         return 0;
@@ -2486,7 +3129,8 @@ static int manifest_match_asset(enum ManifestWalkMode mode, const char *path) {
     }
     if (mode == MWALK_PNG_TREE || mode == MWALK_UI) {
         const char *ext = strrchr(path, '.');
-        return ext && (!_stricmp(ext, ".png") || (mode == MWALK_UI && !_stricmp(ext, ".rect")));
+        return ext && (!_stricmp(ext, ".png") ||
+                       (mode == MWALK_UI && (!_stricmp(ext, ".rect") || !_stricmp(ext, ".tsv"))));
     }
     return 1;
 }
@@ -3244,7 +3888,11 @@ static int scan_import_source(ImportContext *ctx, const wchar_t *input) {
             }
         }
         ctx->bundle_count = ctx->bundle_index = 1;
-        return !should_scan_bundle_name(ctx, name ? name + 1 : path) || process_unity_file(ctx, path);
+        const wchar_t *file = name ? name + 1 : path;
+        if (should_scan_bundle_name(ctx, file) && !process_unity_file(ctx, path)) return 0;
+        if (!import_is_cancelled(ctx) && !_wcsicmp(file, L"resources.assets") && !import_hd_fonts(ctx, path))
+            ctx->ui_failed = 1;
+        return 1;
     }
 
     wchar_t streaming[1024], game_dir[1024], probe[2048];
@@ -3408,6 +4056,8 @@ static int scan_import_source(ImportContext *ctx, const wchar_t *input) {
         if (!process_unity_file(ctx, ui_assets))
             return 0;
     }
+    if (!import_is_cancelled(ctx) && !import_hd_fonts(ctx, resources))
+        ctx->ui_failed = 1;
     if (ctx->import_ui && !ctx->moguri_overlay_only && !ctx->ui_atlases_found)
         import_logf(ctx, 1, "No supported UIAtlas records found.");
     if (loose_resources[0] && !import_is_cancelled(ctx)) {
@@ -3499,6 +4149,29 @@ static int resolve_steam_base_root(const wchar_t *input_w, wchar_t out_game_dir[
     return 0;
 }
 
+static int base_font_assets_missing(const ImportContext *ctx, const char *steam_dir) {
+    static const char *files[] = {
+        "font_atlas.png", "font_metrics.tsv", "ui_digits_atlas.png", "ui_digits_metrics.tsv"
+    };
+    for (size_t i = 0; i < sizeof(files) / sizeof(*files); i += 2) {
+        char rel[128], path[1024];
+        wchar_t wide[1024];
+        snprintf(rel, sizeof(rel), "ui/font/%s", files[i]);
+        if (!asset_matches(ctx, rel, files[i + 1])) continue;
+        for (size_t j = i; j < i + 2; ++j) {
+            snprintf(path, sizeof(path), "%s/ui/font/%s", steam_dir, files[j]);
+            utf8_to_wide_buf(path, wide, 1024);
+            if (file_exists_w(wide)) continue;
+            uint8_t *db = NULL, sprites[FONT_UI_TABLE_SIZE];
+            size_t size;
+            int found = font_load_ps1(ctx, &db, &size, sprites);
+            free(db);
+            return found;
+        }
+    }
+    return 0;
+}
+
 static int maybe_backfill_steam_base(ImportContext *ctx, const wchar_t *input_w) {
     if (!ctx->is_moguri || !ctx->moguri_overlay_only || ctx->no_steam_backfill || ctx->list_only)
         return 1;
@@ -3526,7 +4199,8 @@ static int maybe_backfill_steam_base(ImportContext *ctx, const wchar_t *input_w)
     int need_models   = ctx->import_models && !mod_subdir_nonempty(steam_dir, "models");
     int need_battlebg = ctx->import_battlebg && !mod_subdir_nonempty(steam_dir, "battlebg");
     int need_worldmap = ctx->import_worldmap && !mod_subdir_nonempty(steam_dir, "worldmap");
-    int need_ui       = ctx->import_ui && !mod_subdir_nonempty(steam_dir, "ui");
+    int need_ui       = ctx->import_ui &&
+                        (!mod_subdir_nonempty(steam_dir, "ui") || base_font_assets_missing(ctx, steam_dir));
     if (!need_bgs && !need_audio && !need_models && !need_battlebg && !need_worldmap && !need_ui)
         return 1;
 
@@ -3553,6 +4227,7 @@ static int maybe_backfill_steam_base(ImportContext *ctx, const wchar_t *input_w)
     snprintf(base.out_mod_dir, sizeof(base.out_mod_dir), "%s", steam_dir);
     snprintf(base.mod_id, sizeof(base.mod_id), "steam_imported");
     snprintf(base.filter_substr, sizeof(base.filter_substr), "%s", ctx->filter_substr);
+    base.ps1_data_dir       = ctx->ps1_data_dir;
     base.is_moguri          = 0;
     base.moguri_overlay_only = 0;
     base.no_steam_backfill  = 1;
@@ -3575,8 +4250,8 @@ static int maybe_backfill_steam_base(ImportContext *ctx, const wchar_t *input_w)
         ctx->cancelled = 1;
         return 0;
     }
-    if (ok) {
-        write_mod_manifest(&base);
+    if (ok) write_mod_manifest(&base);
+    if (ok && !base.ui_failed) {
         import_logf(ctx, 0, "Backfilled base Steam HD assets (%s) -> %s", cats, base.out_mod_dir);
     } else {
         import_logf(ctx, 1, "Warning: base Steam HD backfill (%s) finished with errors.", cats);
@@ -3591,6 +4266,7 @@ int ff9_importer_run(const FF9ImportOptions *opts, FF9ImportProgressFn cb, void 
 
     ImportContext ctx;
     memset(&ctx, 0, sizeof(ctx));
+    ctx.ps1_data_dir       = opts->ps1_data_dir;
     ctx.is_moguri          = opts->is_moguri ? 1 : 0;
     ctx.import_backgrounds = opts->import_backgrounds ? 1 : 0;
     ctx.import_audio       = opts->import_audio ? 1 : 0;
@@ -3667,7 +4343,7 @@ static void print_usage(void) {
            "  --models          Include model and weapon textures\n"
            "  --battlebg        Include battle arena textures\n"
            "  --worldmap        Include world terrain, effects and actor textures\n"
-           "  --ui              Export UI portraits, cursor and icons (skip default field/audio export)\n"
+           "  --ui              Export UI textures and font atlases when PS1 disc 1 data is available\n"
            "                    Category flags limit textures to the selected categories\n"
            "  --help            Show this help\n"
            "  --filter <text>   Only extract/list assets matching substring (e.g. fbg_n02 or music)\n"

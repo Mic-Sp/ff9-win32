@@ -826,6 +826,7 @@ struct ImportSnapshot {
 
 struct ImportJob {
     std::string streaming_dir;
+    std::string ps1_data_dir;
     std::string out_mod_dir;
     std::string mod_id;
     std::string filter;
@@ -860,6 +861,7 @@ int run_importer_thread(void *user) {
     auto &job = *static_cast<ImportJob *>(user);
     FF9ImportOptions opts = {};
     opts.streaming_assets_dir = job.streaming_dir.c_str();
+    opts.ps1_data_dir         = job.ps1_data_dir.c_str();
     opts.out_mod_dir          = job.out_mod_dir.c_str();
     opts.mod_id               = job.mod_id.c_str();
     opts.filter_substr        = job.filter.c_str();
@@ -1113,6 +1115,7 @@ void asset_importer_panel(SDL_Window *window, const std::string &cwd, Settings &
                 ? detected.moguri_streaming_dir : detected.streaming_dir;
             job.mod_id = job.is_moguri ? "moguri_imported" : "steam_imported";
             job.out_mod_dir = utf8(cwd) + "/mods/" + job.mod_id;
+            job.ps1_data_dir = utf8(s.data);
             job.filter = filter_buf;
             job.import_bgs = s.import_bgs;
             job.import_audio = s.import_audio;

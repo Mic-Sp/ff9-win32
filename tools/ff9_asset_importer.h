@@ -32,6 +32,7 @@ typedef struct {
     int import_ui;                    /* UI portraits, cursor and icons */
     int moguri_overlay_only;         /* With is_moguri, use only the dedicated Moguri source */
     int no_steam_backfill;           /* 1 = skip auto-backfilling missing mods/steam_imported categories */
+    const char *ps1_data_dir;         /* Optional UTF-8 game data directory containing raw/FF9 CD1.img */
 } FF9ImportOptions;
 
 typedef struct {
