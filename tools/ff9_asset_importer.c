@@ -23,6 +23,7 @@
 #include <limits.h>
 #include "ff9_asset_importer.h"
 #include "ff9_field_map_table.h"
+#include "../include/ff9_ui_chrome.h"
 #define FF9_UI_ASSET_NAMES
 #include "../include/ff9_ui_assets.h"
 #include <LzmaDec.h>
@@ -2241,6 +2242,182 @@ static int font_ui_entries(const FontPs1 *ps1, const uint8_t *table, FontUiEntry
     return count;
 }
 
+typedef struct {
+    int first, second;
+    float mix;
+} ChromeInk;
+
+static ChromeInk chrome_ramp(int first, int second, float mix) {
+    return (ChromeInk){first, second, fminf(1.0f, fmaxf(0.0f, mix))};
+}
+
+static float chrome_corner_distance(float x, float y, float radius) {
+    if (x >= radius || y >= radius) return fminf(x, y);
+    float dx = radius - x, dy = radius - y;
+    return radius - sqrtf(dx * dx + dy * dy);
+}
+
+static ChromeInk chrome_ink(const UiChromePatch *p, float x, float y) {
+    const ChromeInk clear = {-1, -1, 0.0f};
+    const int part = p->part;
+    switch (p->shape) {
+    case UI_CHROME_FILL:
+    case UI_CHROME_BACKDROP: {
+        /* A low-contrast, seamless wash in each theme's own CLUT. */
+        const float tau = 6.28318531f;
+        float wash = 0.5f + 0.24f * cosf(tau * (x + y) / 32.0f) +
+                            0.16f * cosf(tau * (2.0f * x - y) / 32.0f);
+        return p->shape == UI_CHROME_FILL ? chrome_ramp(2, 15, wash) : chrome_ramp(1, 13, wash);
+    }
+    case UI_CHROME_BEVEL:
+    case UI_CHROME_BALLOON: {
+        float sx = part % 3 == 0 ? x : part % 3 == 2 ? 8.0f - x : 8.0f;
+        float sy = part / 3 == 0 ? y : part / 3 == 2 ? 8.0f - y : 8.0f;
+        if (p->shape == UI_CHROME_BALLOON) {
+            float d = chrome_corner_distance(sx, sy, 3.25f);
+            if (d < 0.12f || d >= 2.25f) return clear;
+            if (d < 0.55f) return chrome_ramp(5, 2, d);
+            return chrome_ramp(3, 1, (d - 0.65f) / 1.6f);
+        }
+        float d = chrome_corner_distance(sx, sy, 5.0f);
+        if (d < 0.12f || d >= 4.22f) return clear;
+        if (d < 0.6f) return chrome_ramp(9, 7, d);
+        if (d < 2.5f) {
+            float shade = part / 3 == 2 || part == 5 ? 0.65f : 0.0f;
+            return chrome_ramp(1, 7, shade + (d - 0.6f) * 0.32f);
+        }
+        return chrome_ramp(9, 12, (d - 2.5f) / 1.6f);
+    }
+    case UI_CHROME_RULE: {
+        float cap = part == 0 ? x : part == 2 ? p->w - x : p->w;
+        float end = fmaxf(1.75f - cap, 0.0f);
+        if (y < end * 0.7f || y > p->h - 0.62f - end * 0.7f) return clear;
+        if (y < 0.72f) return chrome_ramp(2, 3, y);
+        if (y < p->h - 1.3f) return chrome_ramp(4, 7, (y - 0.72f) / 2.0f);
+        return chrome_ramp(9, 12, 0.5f);
+    }
+    case UI_CHROME_ARROW: {
+        float dy = (part ? p->h - y : y) - 1.25f;
+        float dx = fabsf(x - 4.0f);
+        if (dy < 0.0f || dy > 8.5f || dx > 0.79f * dy || dx + 0.67f * dy > 5.65f)
+            return clear;
+        if (dx > 0.79f * dy - 0.6f || dx + 0.67f * dy > 5.1f || dy > 7.85f)
+            return chrome_ramp(8, 10, dy / 8.5f);
+        return chrome_ramp(1, 6, dy / 8.5f);
+    }
+    case UI_CHROME_TAIL: {
+        const uint8_t *q = ff9_ui_chrome_tail_shapes[part];
+        float t = y / q[5];
+        float left = q[0] + (q[4] - q[0]) * t;
+        float right = q[2] + (q[6] - q[2]) * t;
+        float d = fmaxf(left - x, x - right);
+        if (d < -0.48f || d > 1.32f) return clear;
+        if (d > 0.78f) return chrome_ramp(2, 5, (d - 0.78f) / 0.54f);
+        return chrome_ramp(3, 1, (0.78f - d) / 1.26f);
+    }
+    case UI_CHROME_GAUGE:
+    case UI_CHROME_SLIDER: {
+        int slider = p->shape == UI_CHROME_SLIDER;
+        float sx = !slider ? fminf(x, p->w - x)
+                 : part == 0 ? x : part == 2 ? p->w - x : p->w;
+        float d = chrome_corner_distance(sx, fminf(y, p->h - y), 1.55f);
+        float cap_width = slider ? 1.65f : part ? 2.65f : 1.65f;
+        float top = slider ? 1.6f : part ? 1.0f : 1.65f;
+        float bottom = slider ? 1.7f : 1.65f;
+        if (d < 0.06f || (sx >= cap_width && y >= top && y <= p->h - bottom))
+            return clear;
+        if (d < 0.48f) return chrome_ramp(7, 4, d / 0.48f);
+        return y < 0.5f * p->h ? chrome_ramp(8, 2, d) : chrome_ramp(3, 6, d);
+    }
+    default:
+        return clear;
+    }
+}
+
+static void chrome_supersample(const UiChromePatch *p, int x, int y, uint8_t out[4]) {
+    enum { SAMPLES = 4 };
+    float weights[16] = {0};
+    int covered = 0;
+    for (int sy = 0; sy < SAMPLES; sy++) {
+        for (int sx = 0; sx < SAMPLES; sx++) {
+            float u = (x + (sx + 0.5f) / SAMPLES) / UI_CHROME_SCALE;
+            float v = (y + (sy + 0.5f) / SAMPLES) / UI_CHROME_SCALE;
+            ChromeInk ink = chrome_ink(p, u, v);
+            if (ink.first < 0) continue;
+            weights[ink.first] += 1.0f - ink.mix;
+            weights[ink.second] += ink.mix;
+            covered++;
+        }
+    }
+    if (!covered) return;
+
+    int first = 0, second = 1;
+    if (weights[second] > weights[first]) {
+        first = 1;
+        second = 0;
+    }
+    for (int i = 2; i < 16; i++) {
+        if (weights[i] > weights[first]) {
+            second = first;
+            first = i;
+        } else if (weights[i] > weights[second]) {
+            second = i;
+        }
+    }
+    out[0] = (uint8_t)first;
+    out[1] = (uint8_t)(weights[second] > 0.0f ? second : first);
+    out[2] = (uint8_t)(255.0f * weights[second] / (weights[first] + weights[second]) + 0.5f);
+    out[3] = (uint8_t)((covered * 255 + SAMPLES * SAMPLES / 2) / (SAMPLES * SAMPLES));
+}
+
+static int chrome_selected(const ImportContext *ctx) {
+    return ctx->import_ui && !ctx->list_only && !ctx->moguri_overlay_only &&
+           asset_matches(ctx, FF9_UI_CHROME_ATLAS, FF9_UI_CHROME_RECTS);
+}
+
+static int import_ui_chrome(ImportContext *ctx) {
+    if (!chrome_selected(ctx) || import_is_cancelled(ctx)) return 1;
+
+    enum { SIZE = UI_CHROME_ATLAS_SIZE, PAD = UI_CHROME_PAD };
+    uint8_t *atlas = calloc(SIZE * SIZE, 4);
+    if (!atlas) return 0;
+
+    char rects[sizeof(FF9_UI_CHROME_TSV) + UI_CHROME_PATCH_COUNT * 40] = FF9_UI_CHROME_TSV "\n";
+    size_t length = strlen(rects);
+    int x = PAD, y = PAD, row_h = 0, ok = 1;
+    for (int i = 0; i < UI_CHROME_PATCH_COUNT; i++) {
+        const UiChromePatch *p = &ff9_ui_chrome_patches[i];
+        int w = p->w * UI_CHROME_SCALE, h = p->h * UI_CHROME_SCALE;
+        if (x + w + PAD > SIZE) {
+            x = PAD;
+            y += row_h + 2 * PAD;
+            row_h = 0;
+        }
+        int n = snprintf(rects + length, sizeof(rects) - length, "%u\t%u\t%u\t%u\t%d\t%d\t%d\t%d\n",
+                         p->u, p->v, p->w, p->h, x, y, w, h);
+        if (y + h + PAD > SIZE || n < 0 || (size_t)n >= sizeof(rects) - length) {
+            ok = 0;
+            break;
+        }
+        length += (size_t)n;
+        for (int py = 0; py < h; py++)
+            for (int px = 0; px < w; px++)
+                chrome_supersample(p, px, py, atlas + 4 * ((y + py) * SIZE + x + px));
+        x += w + 2 * PAD;
+        if (h > row_h) row_h = h;
+    }
+    if (ok && !import_is_cancelled(ctx)) {
+        char png[1024], tsv[1024];
+        snprintf(png, sizeof(png), "%s/%s", ctx->out_mod_dir, FF9_UI_CHROME_ATLAS);
+        snprintf(tsv, sizeof(tsv), "%s/%s", ctx->out_mod_dir, FF9_UI_CHROME_RECTS);
+        ok = write_png_rgba8(png, SIZE, SIZE, atlas) && write_binary_file(tsv, rects, length);
+        if (ok)
+            import_logf(ctx, 0, "Generated 4x UI chrome atlas (%d patches).", UI_CHROME_PATCH_COUNT);
+    }
+    free(atlas);
+    return ok;
+}
+
 static int font_write_atlas(const ImportContext *ctx, int ui, const uint8_t *atlas, const char *metrics) {
     const char *stem = ui ? "ui_digits" : "font";
     char png[1024], tsv[1024];
@@ -3875,6 +4052,10 @@ static int scan_import_source(ImportContext *ctx, const wchar_t *input) {
         import_logf(ctx, 1, "Source path not found: %ls", path);
         return 0;
     }
+    if (!import_ui_chrome(ctx)) {
+        import_logf(ctx, 1, "Could not export the UI chrome atlas.");
+        ctx->ui_failed = 1;
+    }
     if (!(attr & FILE_ATTRIBUTE_DIRECTORY)) {
         wchar_t *name = wcsrchr(path, L'\\');
         if (ctx->moguri_overlay_only) {
@@ -4199,8 +4380,31 @@ static int maybe_backfill_steam_base(ImportContext *ctx, const wchar_t *input_w)
     int need_models   = ctx->import_models && !mod_subdir_nonempty(steam_dir, "models");
     int need_battlebg = ctx->import_battlebg && !mod_subdir_nonempty(steam_dir, "battlebg");
     int need_worldmap = ctx->import_worldmap && !mod_subdir_nonempty(steam_dir, "worldmap");
+    int need_chrome = 0;
+    if (ctx->import_ui && asset_matches(ctx, FF9_UI_CHROME_ATLAS, FF9_UI_CHROME_RECTS)) {
+        const char *files[] = {FF9_UI_CHROME_ATLAS, FF9_UI_CHROME_RECTS};
+        for (size_t i = 0; i < sizeof(files) / sizeof(*files); i++) {
+            char path[1024];
+            wchar_t wide[1024];
+            snprintf(path, sizeof(path), "%s/%s", steam_dir, files[i]);
+            utf8_to_wide_buf(path, wide, 1024);
+            if (!file_exists_w(wide)) need_chrome = 1;
+        }
+    }
     int need_ui       = ctx->import_ui &&
                         (!mod_subdir_nonempty(steam_dir, "ui") || base_font_assets_missing(ctx, steam_dir));
+    if (need_chrome && !need_ui) {
+        ImportContext chrome = *ctx;
+        chrome.moguri_overlay_only = 0;
+        snprintf(chrome.out_mod_dir, sizeof(chrome.out_mod_dir), "%s", steam_dir);
+        if (!import_ui_chrome(&chrome) ||
+            (!import_is_cancelled(&chrome) && !ff9_importer_refresh_manifest(steam_dir)))
+            import_logf(ctx, 1, "Warning: could not backfill base Steam UI chrome.");
+        if (import_is_cancelled(&chrome)) {
+            ctx->cancelled = 1;
+            return 0;
+        }
+    }
     if (!need_bgs && !need_audio && !need_models && !need_battlebg && !need_worldmap && !need_ui)
         return 1;
 

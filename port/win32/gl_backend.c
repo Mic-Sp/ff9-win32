@@ -32,6 +32,7 @@
 #include "psx_wide.h"
 #include "psx_display.h"
 #include "psx_runtime.h"
+#include "ff9_ui_chrome.h"
 
 extern unsigned short *psx_vram;
 extern int psx_ot_side;
@@ -89,6 +90,8 @@ typedef struct {
     float world_mask_uv[4];
     float font_fill[4];
     float font_outline[4];
+    int chrome_x, chrome_y;
+    float chrome_clut[16];
 } BatchState;
 
 typedef struct {
@@ -342,7 +345,8 @@ static int backend_active;
 static int fbo_scale = 1;
 enum { MODEL_TIM_BUCKETS = 1024, MODEL_TAGS = 32768, BATTLE_BG_MODEL_BASE = 65536,
        WORLD_TEXTURE_BASE = BATTLE_BG_MODEL_BASE + 1000, WORLD_ACTOR_BASE = WORLD_TEXTURE_BASE + 256,
-       WORLD_TERRAIN_LOD = -1, ARENA_TEXTURE_OVERRIDE = 8, WORLD_TEXTURE_OVERRIDE = 9, UI_SPRITE_OVERRIDE = 10, HD_FONT_OVERRIDE = 11 };
+       WORLD_TERRAIN_LOD = -1, ARENA_TEXTURE_OVERRIDE = 8, WORLD_TEXTURE_OVERRIDE = 9,
+       UI_SPRITE_OVERRIDE = 10, HD_FONT_OVERRIDE = 11, UI_CHROME_OVERRIDE = 12 };
 
 enum { UI_PACKET_BUCKETS = 2048, UI_PACKET_WAYS = 4 };
 typedef struct {
@@ -793,6 +797,7 @@ static GLint loc_world_mask = -1, loc_world_mask_scale = -1, loc_world_mask_offs
 static GLint loc_is_override = -1;
 static GLint loc_font_fill = -1;
 static GLint loc_font_outline = -1;
+static GLint loc_chrome_offset = -1, loc_chrome_clut = -1, loc_chrome_abr = -1;
 static GLint loc_twin_mask = -1;
 static GLint loc_twin_off = -1;
 static GLint loc_pos_offset = -1;
@@ -1167,6 +1172,9 @@ static GLuint create_program(void) {
         "uniform int u_is_override;\n"
         "uniform vec4 u_font_fill;\n"
         "uniform vec4 u_font_outline;\n"
+        "uniform ivec2 u_chrome_offset;\n"
+        "uniform float u_chrome_clut[16];\n"
+        "uniform int u_chrome_abr;\n"
         "uniform float u_emissive_strength;\n"
         "uniform ivec2 u_twin_mask;\n"
         "uniform ivec2 u_twin_off;\n"
@@ -1179,11 +1187,44 @@ static GLuint create_program(void) {
         "in vec2 v_vram_pos;\n"
         "flat in int v_layer;\n"
         "out vec4 o_color;\n"
+        "vec3 chrome_rgb(int word) {\n"
+        "    ivec3 rgb5 = (ivec3(word) >> ivec3(0, 5, 10)) & 31;\n"
+        "    return vec3((rgb5 << 3) | (rgb5 >> 2)) / 255.0;\n"
+        "}\n"
+        "vec4 chrome_sample(ivec2 tc) {\n"
+        /* Keep the fractional UV when replacing the integer texture-window bits. */
+        "    ivec2 px = u_chrome_offset + (tc & 255) * 4 + ivec2(fract(v_uv) * 4.0);\n"
+        "    vec4 data = texelFetch(u_tex, px, 0);\n"
+        "    if (data.a == 0.0) discard;\n"
+        "    ivec2 idx = ivec2(data.rg * 255.0 + 0.5);\n"
+        "    ivec2 words = ivec2(u_chrome_clut[idx.x], u_chrome_clut[idx.y]);\n"
+        "    vec2 weight = vec2(1.0 - data.b, data.b) * data.a;\n"
+        "    weight *= vec2(notEqual(words, ivec2(0)));\n"
+        "    vec2 stp = vec2(words >> 15);\n"
+        "    float total = weight.x + weight.y;\n"
+        "    float semi = dot(weight, stp);\n"
+        "    if (u_stp_pass == 1) weight *= 1.0 - stp;\n"
+        "    if (u_stp_pass >= 2) weight *= stp;\n"
+        "    float coverage = weight.x + weight.y;\n"
+        "    if (coverage <= 0.0 && (u_stp_pass != 4 || total <= 0.0)) discard;\n"
+        "    vec3 rgb = (weight.x * chrome_rgb(words.x) + weight.y * chrome_rgb(words.y)) / max(coverage, 0.000001);\n"
+        /* ABR 0 attenuates the destination in the STP pass. Compensate
+         * in the opaque pass so mixed pixels retain their proper weights. */
+        "    if (u_stp_pass == 1 && u_chrome_abr == 0) coverage /= 1.0 - 0.5 * semi;\n"
+        "    if (u_stp_pass >= 2 && u_chrome_abr == 0) coverage *= 0.5;\n"
+        "    if (u_stp_pass >= 2 && u_chrome_abr == 3) coverage *= 0.25;\n"
+        "    if (u_raw == 0) rgb = clamp(rgb * v_color.rgb * (255.0 / 128.0), 0.0, 1.0);\n"
+        "    return vec4(rgb, coverage);\n"
+        "}\n"
         "void main() {\n"
         "    vec3 col;\n"
         "    if (u_textured != 0) {\n"
         "        ivec2 tc = (ivec2(floor(v_uv)) & ~u_twin_mask) | (u_twin_off & u_twin_mask);\n"
         "        vec4 texel;\n"
+        "        if (u_is_override == 12) {\n"
+        "            o_color = chrome_sample(tc);\n"
+        "            return;\n"
+        "        }\n"
         "        if (u_is_override == 11) {\n"
         "            vec4 fm = texture(u_tex, v_uv);\n"
         "            float fill_a = fm.r;\n"
@@ -2670,6 +2711,132 @@ static const HdUiFontGlyph *hd_ui_font_lookup(int u, int v, int clut_row, int ps
     return NULL;
 }
 
+typedef struct {
+    int x, y;
+} UiChromeOrigin;
+
+static struct {
+    GLuint texture;
+    ModJob *pending;
+    int checked;
+    UiChromeOrigin origin[UI_CHROME_PATCH_COUNT];
+} ui_chrome;
+
+typedef struct {
+    ModJob base;
+    char atlas_path[MOD_REGISTRY_PATH_SIZE];
+    char rects_path[MOD_REGISTRY_PATH_SIZE];
+    uint8_t *pixels;
+    UiChromeOrigin origin[UI_CHROME_PATCH_COUNT];
+} UiChromeJob;
+
+static int ui_chrome_read_rects(UiChromeJob *job) {
+    FILE *f = fopen(job->rects_path, "r");
+    if (!f) return 0;
+    char line[160];
+    int ok = fgets(line, sizeof(line), f) != NULL;
+    if (ok) {
+        line[strcspn(line, "\r\n")] = '\0';
+        ok = !strcmp(line, FF9_UI_CHROME_TSV);
+    }
+    int count = 0;
+    while (ok && fgets(line, sizeof(line), f)) {
+        unsigned u, v, w, h, x, y, aw, ah;
+        char extra;
+        if (sscanf(line, "%u %u %u %u %u %u %u %u %c", &u, &v, &w, &h, &x, &y, &aw, &ah, &extra) != 8) {
+            ok = 0;
+            break;
+        }
+        int i;
+        for (i = 0; i < UI_CHROME_PATCH_COUNT; i++) {
+            const UiChromePatch *p = &ff9_ui_chrome_patches[i];
+            if (u == p->u && v == p->v && w == p->w && h == p->h)
+                break;
+        }
+        if (i == UI_CHROME_PATCH_COUNT || job->origin[i].x ||
+            aw != w * UI_CHROME_SCALE || ah != h * UI_CHROME_SCALE ||
+            x < UI_CHROME_PAD || y < UI_CHROME_PAD ||
+            x > UI_CHROME_ATLAS_SIZE - UI_CHROME_PAD - aw ||
+            y > UI_CHROME_ATLAS_SIZE - UI_CHROME_PAD - ah) {
+            ok = 0;
+            break;
+        }
+        job->origin[i] = (UiChromeOrigin){(int)x, (int)y};
+        count++;
+    }
+    ok = ok && !ferror(f) && count == UI_CHROME_PATCH_COUNT;
+    fclose(f);
+    return ok;
+}
+
+static void ui_chrome_job_run(ModJob *base) {
+    UiChromeJob *job = (UiChromeJob *)base;
+    if (!ui_chrome_read_rects(job)) return;
+    int w, h;
+    uint8_t *pixels = decode_bg_png(job->atlas_path, 0, 0, 0, &w, &h, NULL);
+    if (!pixels) return;
+    if (w == UI_CHROME_ATLAS_SIZE && h == UI_CHROME_ATLAS_SIZE) {
+        for (size_t i = 0; i < (size_t)w * h * 4; i += 4) {
+            if (pixels[i + 3] && (pixels[i] > 15 || pixels[i + 1] > 15)) {
+                free(pixels);
+                return;
+            }
+        }
+        job->pixels = pixels;
+    } else {
+        free(pixels);
+    }
+}
+
+static void ui_chrome_job_discard(ModJob *base) {
+    UiChromeJob *job = (UiChromeJob *)base;
+    if (ui_chrome.pending == base)
+        ui_chrome.pending = NULL;
+    free(job->pixels);
+    free(job);
+}
+
+static void ui_chrome_job_complete(ModJob *base) {
+    UiChromeJob *job = (UiChromeJob *)base;
+    if (ui_chrome.pending == base && job->pixels) {
+        gl_backend_flush();
+        ui_chrome.texture = upload_bg_rgba(job->pixels, UI_CHROME_ATLAS_SIZE, UI_CHROME_ATLAS_SIZE, 0);
+        if (ui_chrome.texture)
+            memcpy(ui_chrome.origin, job->origin, sizeof(ui_chrome.origin));
+    }
+    ui_chrome_job_discard(base);
+}
+
+static GLuint ui_chrome_texture(void) {
+    if (!backend_active || !overrides_enabled || !hd_ui_enabled || !ui_sprite_paths)
+        return 0;
+    if (ui_chrome.checked)
+        return ui_chrome.texture;
+    ui_chrome.checked = 1;
+
+    UiChromeJob *job = calloc(1, sizeof(*job));
+    if (!job) return 0;
+    if (!mod_registry_resolve(FF9_UI_CHROME_ATLAS, job->atlas_path, sizeof(job->atlas_path)) ||
+        !mod_registry_resolve(FF9_UI_CHROME_RECTS, job->rects_path, sizeof(job->rects_path))) {
+        free(job);
+        return 0;
+    }
+    /* Atlas and coordinates must come from the same mod. */
+    size_t dir_len = (size_t)(strrchr(job->atlas_path, '/') - job->atlas_path);
+    if ((size_t)(strrchr(job->rects_path, '/') - job->rects_path) != dir_len ||
+        _strnicmp(job->atlas_path, job->rects_path, dir_len)) {
+        free(job);
+        return 0;
+    }
+
+    job->base.run = ui_chrome_job_run;
+    job->base.complete = ui_chrome_job_complete;
+    job->base.discard = ui_chrome_job_discard;
+    ui_chrome.pending = &job->base;
+    mod_worker_submit(&job->base, 1);
+    return 0;
+}
+
 void gl_backend_reload_ui_sprites(void) {
     gl_backend_flush();
     for (int i = 0; i < FF9_UI_FACE_COUNT + FF9_UI_ICON_LIMIT + FF9_UI_QM_COUNT; i++) {
@@ -2689,6 +2856,9 @@ void gl_backend_reload_ui_sprites(void) {
         p_glDeleteTextures(1, &hd_font.ui_texture);
     free(hd_font.ui_glyphs);
     memset(&hd_font, 0, sizeof(hd_font));
+    if (ui_chrome.texture)
+        p_glDeleteTextures(1, &ui_chrome.texture);
+    memset(&ui_chrome, 0, sizeof(ui_chrome));
 }
 
 enum { MODEL_TEX_SLOTS = 96, MODEL_TEX_BUDGET = 48 * 1024 * 1024 };
@@ -4320,6 +4490,8 @@ static inline BatchState capture_state(GLenum mode, int textured, int raw, int s
         memset(s.world_mask_uv, 0, sizeof(s.world_mask_uv));
     memset(s.font_fill, 0, sizeof(s.font_fill));
     memset(s.font_outline, 0, sizeof(s.font_outline));
+    s.chrome_x = s.chrome_y = 0;
+    memset(s.chrome_clut, 0, sizeof(s.chrome_clut));
     s.ax0 = gp0_state.area_x0;
     s.ay0 = gp0_state.area_y0;
     s.ax1 = gp0_state.area_x1;
@@ -4375,6 +4547,9 @@ static inline int state_equal(const BatchState *a, const BatchState *b) {
            a->arena_stp_layer == b->arena_stp_layer &&
            a->world_mask == b->world_mask &&
            (!a->world_mask || !memcmp(a->world_mask_uv, b->world_mask_uv, sizeof(a->world_mask_uv))) &&
+           (a->is_override != UI_CHROME_OVERRIDE ||
+            (a->chrome_x == b->chrome_x && a->chrome_y == b->chrome_y &&
+             !memcmp(a->chrome_clut, b->chrome_clut, sizeof(a->chrome_clut)))) &&
            (a->is_override != HD_FONT_OVERRIDE ||
             (!memcmp(a->font_fill, b->font_fill, sizeof(a->font_fill)) &&
              !memcmp(a->font_outline, b->font_outline, sizeof(a->font_outline))));
@@ -4416,6 +4591,16 @@ static void apply_blend_state_wp(int semi, int abr, int field_wing_alpha) {
 
 static void apply_blend_state(int semi, int abr) {
     apply_blend_state_wp(semi, abr, 0);
+}
+
+static void apply_chrome_blend(int semi, int abr) {
+    p_glEnable(GL_BLEND);
+    p_glBlendEquation(semi && abr == 2 ? GL_FUNC_REVERSE_SUBTRACT : GL_FUNC_ADD);
+    if (!semi) {
+        p_glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    } else {
+        p_glBlendFuncSeparate(GL_SRC_ALPHA, abr == 0 ? GL_ONE_MINUS_SRC_ALPHA : GL_ONE, GL_ZERO, GL_ONE);
+    }
 }
 
 static void apply_stencil_state(int check_mask, int set_mask) {
@@ -4504,6 +4689,7 @@ static int spread_wide_batch(int fx, int fy, int fw, int fh, int textured) {
 }
 
 static void emit_batch_draw_calls(int field_wing_mode) {
+    const int chrome = batch_state.is_override == UI_CHROME_OVERRIDE;
     if (batch_state.is_override == HD_FONT_OVERRIDE) {
         p_glUniform1i(loc_stp_pass, 0);
         p_glEnable(GL_BLEND);
@@ -4540,10 +4726,13 @@ static void emit_batch_draw_calls(int field_wing_mode) {
         return;
     }
     if (batch_state.textured && batch_state.semi) {
+        const int defer_stencil = chrome && batch_state.check_mask && batch_state.set_mask;
         /* Pass 1: opaque non-STP pixels (bit 15 = 0). */
         p_glUniform1i(loc_stp_pass, 1);
-        apply_blend_state_wp(0, 0, field_wing_mode);
+        if (chrome) apply_chrome_blend(0, 0);
+        else apply_blend_state_wp(0, 0, field_wing_mode);
         apply_stencil_state(batch_state.check_mask, batch_state.set_mask);
+        if (defer_stencil) p_glStencilMask(0);
         if (batch_state.write_depth != 0) {
             p_glEnable(GL_DEPTH_TEST);
             p_glDepthFunc(GL_ALWAYS);
@@ -4555,8 +4744,11 @@ static void emit_batch_draw_calls(int field_wing_mode) {
         p_glDrawArrays(batch_state.mode, 0, batch_count);
 
         /* Pass 2: semi-transparent STP pixels (bit 15 = 1). */
-        p_glUniform1i(loc_stp_pass, 2);
-        apply_blend_state_wp(1, batch_state.abr, field_wing_mode);
+        /* A mixed chrome sample can touch both passes. Defer the mask write
+         * to pass 2 when setting it in pass 1 would block its own STP term. */
+        p_glUniform1i(loc_stp_pass, defer_stencil ? 4 : 2);
+        if (chrome) apply_chrome_blend(1, batch_state.abr);
+        else apply_blend_state_wp(1, batch_state.abr, field_wing_mode);
         apply_stencil_state(batch_state.check_mask, 1);
         if (batch_state.write_depth == 2 || (field_wing_mode && batch_state.write_depth == 1)) {
             p_glEnable(GL_DEPTH_TEST);
@@ -4569,7 +4761,8 @@ static void emit_batch_draw_calls(int field_wing_mode) {
         p_glDrawArrays(batch_state.mode, 0, batch_count);
     } else {
         p_glUniform1i(loc_stp_pass, 0);
-        apply_blend_state_wp(batch_state.semi, batch_state.abr, field_wing_mode);
+        if (chrome) apply_chrome_blend(0, 0);
+        else apply_blend_state_wp(batch_state.semi, batch_state.abr, field_wing_mode);
         apply_stencil_state(batch_state.check_mask, batch_state.set_mask);
         if (batch_state.write_depth == 2 ||
             (batch_state.write_depth == 1 && (!batch_state.semi || field_wing_mode))) {
@@ -4662,6 +4855,11 @@ void gl_backend_flush(void) {
         if (batch_state.is_override == HD_FONT_OVERRIDE) {
             if (loc_font_fill >= 0) p_glUniform4fv(loc_font_fill, 1, batch_state.font_fill);
             if (loc_font_outline >= 0) p_glUniform4fv(loc_font_outline, 1, batch_state.font_outline);
+        }
+        if (batch_state.is_override == UI_CHROME_OVERRIDE) {
+            p_glUniform2i(loc_chrome_offset, batch_state.chrome_x, batch_state.chrome_y);
+            p_glUniform1fv(loc_chrome_clut, 16, batch_state.chrome_clut);
+            p_glUniform1i(loc_chrome_abr, batch_state.abr);
         }
         if ((batch_state.is_override == ARENA_TEXTURE_OVERRIDE && batch_state.semi) || batch_state.world_mask) {
             p_glUniform1i(loc_arena_stp_layer, batch_state.arena_stp_layer);
@@ -5304,6 +5502,95 @@ static inline void decode_vram_rgb_f(uint16_t raw, float out[3]) {
     out[2] = (float)((b5 << 3) | (b5 >> 2)) / 255.0f;
 }
 
+static int ui_chrome_page(const Gp0Mode *m) {
+    return hd_ui_enabled && overrides_enabled && ui_sprite_paths &&
+           m->textured && m->depth == 0 && m->tx == 0x3C0 && m->ty == 0x100;
+}
+
+static int ui_chrome_has_clut(const UiChromePatch *p, const Gp0Mode *m) {
+    int clut = (m->clut_y << 6) | (m->clut_x >> 4);
+    return clut && (clut == p->cluts[0] || clut == p->cluts[1] || clut == p->cluts[2]);
+}
+
+static int ui_chrome_window(const UiChromePatch *p) {
+    unsigned mx = ~(p->w - 1u) & 0xF8u, my = ~(p->h - 1u) & 0xF8u;
+    return gp0_state.twin_mask_x == mx && gp0_state.twin_mask_y == my &&
+           (gp0_state.twin_off_x & mx) == (p->u & mx) &&
+           (gp0_state.twin_off_y & my) == (p->v & my);
+}
+
+static int ui_chrome_rect_patch(const Gp0Mode *m, const Gp0Vtx *v, int w, int h) {
+    if (!ui_chrome_page(m)) return -1;
+    int windowed = gp0_state.twin_mask_x || gp0_state.twin_mask_y;
+    for (int i = 0; i < UI_CHROME_PATCH_COUNT; i++) {
+        const UiChromePatch *p = &ff9_ui_chrome_patches[i];
+        if (!ui_chrome_has_clut(p, m)) continue;
+        if (!windowed) {
+            if (v->u == p->u && v->v == p->v && w == p->w && h == p->h)
+                return i;
+        } else if (p->repeat && ui_chrome_window(p)) {
+            int u = (v->u & ~gp0_state.twin_mask_x) | (gp0_state.twin_off_x & gp0_state.twin_mask_x);
+            int t = (v->v & ~gp0_state.twin_mask_y) | (gp0_state.twin_off_y & gp0_state.twin_mask_y);
+            /* Rule middles can start partway down an 8-texel hardware
+             * window. Require their complete, fixed vertical span. */
+            if (((p->repeat & UI_CHROME_REPEAT_X) || (u == p->u && w == p->w)) &&
+                ((p->repeat & UI_CHROME_REPEAT_Y) || (t == p->v && h == p->h)))
+                return i;
+        }
+    }
+    return -1;
+}
+
+static int ui_chrome_tail_fill_patch(const Gp0Mode *m, const Gp0Vtx *v, int n) {
+    const UiChromePatch *fill = &ff9_ui_chrome_patches[0];
+    if (n != 4 || m->gouraud || !ui_chrome_page(m) ||
+        !ui_chrome_has_clut(fill, m) || !ui_chrome_window(fill))
+        return -1;
+    for (size_t i = 0; i < sizeof(ff9_ui_chrome_tail_shapes) / sizeof(*ff9_ui_chrome_tail_shapes); i++) {
+        const uint8_t *shape = ff9_ui_chrome_tail_shapes[i];
+        int u = v[0].u - shape[0], t = v[0].v - shape[1];
+        if ((unsigned)u >= fill->w || (unsigned)t >= fill->h) continue;
+        int j;
+        for (j = 1; j < 4; j++) {
+            if (v[j].u != u + shape[2 * j] || v[j].v != t + shape[2 * j + 1] ||
+                v[j].x - v[0].x != shape[2 * j] - shape[0] ||
+                v[j].y - v[0].y != shape[2 * j + 1] - shape[1])
+                break;
+        }
+        if (j == 4) return 0;
+    }
+    return -1;
+}
+
+static void emit_ui_chrome(const Gp0Mode *m, const Gp0Vtx v[4], int patch, GLuint tex) {
+    bg_ov_emit_up_to(psx_ot_slot, GL_BG_MAX_OVERLAYS);
+    int wd = 0;
+    const float z = current_ot_depth(&wd);
+    BatchState next = capture_state(GL_TRIANGLES, 1, m->raw, m->semi, m->abr,
+                                    UI_CHROME_OVERRIDE, 0, tex, wd, 0, 0, 0, -1, NULL);
+    const UiChromePatch *p = &ff9_ui_chrome_patches[patch];
+    next.chrome_x = ui_chrome.origin[patch].x - p->u * UI_CHROME_SCALE;
+    next.chrome_y = ui_chrome.origin[patch].y - p->v * UI_CHROME_SCALE;
+    const uint16_t *clut = psx_vram + (size_t)m->clut_y * VRAM_W + m->clut_x;
+    for (int i = 0; i < 16; i++)
+        next.chrome_clut[i] = clut[i];
+
+    /* Keep both passes of a semi-transparent packet together in OT order. */
+    if (batch_count && (m->semi || !state_equal(&batch_state, &next) || batch_count + 6 > BATCH_MAX_VERTS))
+        gl_backend_flush();
+    if (!batch_count) batch_state = next;
+
+    static const uint8_t quad[] = {0, 1, 2, 2, 1, 3};
+    const uint8_t r = clamp_u8(v[0].r), g = clamp_u8(v[0].g), b = clamp_u8(v[0].b);
+    for (size_t i = 0; i < sizeof(quad); i++) {
+        const Gp0Vtx *q = &v[quad[i]];
+        emit_vtx(q->x, q->y, z, q->u, q->v, r, g, b);
+    }
+    fbo_draw_gen++;
+    stat_tex_draws++;
+    stat_overrides++;
+}
+
 static int emit_hd_font_glyph(const Gp0Mode *m, const Gp0Vtx *v, int w, int h) {
     if (!m->textured || m->depth != 0 || !psx_vram || w <= 0 || h <= 0)
         return 0;
@@ -5562,6 +5849,13 @@ static void gl_poly(const Gp0Mode *m, const Gp0Vtx *v, int n) {
     if (m->textured) {
         if (!psx_vram) {
             stat_fallback++;
+            return;
+        }
+        const int chrome_patch = ui_chrome_tail_fill_patch(m, v, n);
+        const GLuint chrome_tex = chrome_patch >= 0 ? ui_chrome_texture() : 0;
+        if (chrome_tex) {
+            emit_ui_chrome(m, v, chrome_patch, chrome_tex);
+            stat_polys++;
             return;
         }
         const UiSpritePacket *ui = n == 4 ? ui_sprite_packet() : NULL;
@@ -5850,6 +6144,18 @@ static void gl_rect(const Gp0Mode *m, const Gp0Vtx *v, int w, int h) {
             return;
         }
         ui = ui_sprite_packet();
+        const int chrome_patch = !ui ? ui_chrome_rect_patch(m, v, w, h) : -1;
+        const GLuint chrome_tex = chrome_patch >= 0 ? ui_chrome_texture() : 0;
+        if (chrome_tex) {
+            Gp0Vtx q[4] = {*v, *v, *v, *v};
+            q[1].x += w; q[1].u += w;
+            q[2].y += h; q[2].v += h;
+            q[3].x += w; q[3].u += w;
+            q[3].y += h; q[3].v += h;
+            emit_ui_chrome(m, q, chrome_patch, chrome_tex);
+            stat_rects++;
+            return;
+        }
         if (!ui && emit_hd_font_glyph(m, v, w, h)) {
             stat_rects++;
             stat_tex_draws++;
@@ -6496,6 +6802,9 @@ int gl_backend_init(const Gp0Backend *fallback) {
     loc_is_override = p_glGetUniformLocation(prog, "u_is_override");
     loc_font_fill = p_glGetUniformLocation(prog, "u_font_fill");
     loc_font_outline = p_glGetUniformLocation(prog, "u_font_outline");
+    loc_chrome_offset = p_glGetUniformLocation(prog, "u_chrome_offset");
+    loc_chrome_clut = p_glGetUniformLocation(prog, "u_chrome_clut[0]");
+    loc_chrome_abr = p_glGetUniformLocation(prog, "u_chrome_abr");
     loc_twin_mask = p_glGetUniformLocation(prog, "u_twin_mask");
     loc_twin_off = p_glGetUniformLocation(prog, "u_twin_off");
     loc_pos_offset = p_glGetUniformLocation(prog, "u_pos_offset");
@@ -6637,6 +6946,7 @@ void gl_backend_shutdown(void) {
     }
     loc_tex = loc_page_array = loc_textured = loc_raw = loc_stp_pass = loc_is_override = -1;
     loc_font_fill = loc_font_outline = -1;
+    loc_chrome_offset = loc_chrome_clut = loc_chrome_abr = -1;
     loc_twin_mask = loc_twin_off = loc_pos_offset = loc_emissive_strength = -1;
     loc_bg_light_count = loc_bg_light_pos = loc_bg_light_color = loc_bg_light_radius = -1;
     ot_bg_light_count = 0;
