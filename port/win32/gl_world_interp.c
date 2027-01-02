@@ -26,11 +26,13 @@
 #include "gl_backend.h"
 #include "gl_scene.h"
 #include "gl_world_interp.h"
+#include "gp0.h"
 
 /* Overlay 0x0C functions linked with the o0c_ namespace prefix. */
 extern void o0c_wm_clearOT(void);
 extern void o0c_wm_lookAt(MATRIX *out, SVECTOR *eye, SVECTOR *target, VECTOR *up);
 extern void o0c_wm_updateDraw(void);
+extern void port_world_faces_reset_buf(int buf);
 
 enum {
     WM_INTERP_MAX_ACTORS = 32,
@@ -291,15 +293,25 @@ void gl_world_interp_render_subframe(int sub_idx, int total_subs, int fast_forwa
     }
 
     /* Render into the idle 'shown' buffer (currently displayed by dispEnv). */
+    unsigned int *const saved_main_ot = psx_main_ot;
+    const unsigned int saved_main_ot_n = psx_main_ot_n;
+    const unsigned int saved_ot_slot = psx_ot_slot;
+    const unsigned int saved_ot_gen = psx_ot_generation;
     gd->drawBuf = shown;
     *g_worldBufIndex = shown;
     g_worldPrimPtr = g_worldPrimBuffers[shown];
     o0c_wm_clearOT();
+    port_world_faces_reset_buf(shown);
 
     gl_backend_set_interp_subframe(1);
     o0c_wm_updateDraw();
     DrawOTagEnv(gd->ot[shown] + OT_LAST, &g_gameState->drawEnv[shown]);
     gl_backend_flush();
+    port_world_faces_reset_buf(shown);
+    psx_main_ot = saved_main_ot;
+    psx_main_ot_n = saved_main_ot_n;
+    psx_ot_slot = saved_ot_slot;
+    psx_ot_generation = saved_ot_gen;
     gl_backend_set_interp_subframe(0);
 
     /* Restore all actor, camera, and buffer state verbatim. */

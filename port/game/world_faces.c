@@ -70,6 +70,12 @@ void port_world_wide(int on) {
     port_world_wide_margin(on ? WIDE_X : 0);
 }
 
+void port_world_faces_reset_buf(int buf) {
+    buf &= 1;
+    wf_nchains[buf] = 0;
+    if (wf_buf == buf) wf_buf = -1;
+}
+
 static inline u32 *wf_ptr(u32 word) { return (u32 *)(((uintptr_t)psx_ram & 0xFF000000) | (word & 0xFFFFFF)); }
 
 static inline void wf_link(u32 *slot, u32 *p, u32 len, WfChain *ch, int *nch) {

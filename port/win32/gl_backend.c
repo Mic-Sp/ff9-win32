@@ -44,6 +44,7 @@ enum {
     VRAM_W = 1024,
     VRAM_H = 512,
     BATCH_MAX_VERTS = 8192,
+    VBO_RING_VERTS = 262144, /* 262144 * 24 B = 6 MiB streaming ring VBO */
     TEX_GL_SLOTS = 512,
     TEX_GL_MASK = TEX_GL_SLOTS - 1,
     TEX_GL_MAX_PROBE = 16,
@@ -785,6 +786,7 @@ static BgFadeQuad ot_bg_fades[4];
 static GLuint prog;
 static GLuint vao;
 static GLuint vbo;
+static GLint vbo_vert_offset;
 
 static GLint loc_tex = -1;
 static GLint loc_page_array = -1;
@@ -4688,7 +4690,23 @@ static int spread_wide_batch(int fx, int fy, int fw, int fh, int textured) {
     return changed;
 }
 
-static void emit_batch_draw_calls(int field_wing_mode) {
+static GLint vbo_upload(const GlVtx *verts, int count) {
+    const size_t cap_bytes = (size_t)VBO_RING_VERTS * sizeof(GlVtx);
+    const size_t bytes = (size_t)count * sizeof(GlVtx);
+    p_glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    if (vbo_vert_offset + count > VBO_RING_VERTS) {
+        p_glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)cap_bytes, NULL, GL_STREAM_DRAW);
+        vbo_vert_offset = 0;
+    }
+    const GLint first = vbo_vert_offset;
+    p_glBufferSubData(GL_ARRAY_BUFFER,
+                      (GLintptr)((size_t)first * sizeof(GlVtx)),
+                      (GLsizeiptr)bytes, verts);
+    vbo_vert_offset += count;
+    return first;
+}
+
+static void emit_batch_draw_calls(int field_wing_mode, GLint first_vert) {
     const int chrome = batch_state.is_override == UI_CHROME_OVERRIDE;
     if (batch_state.is_override == HD_FONT_OVERRIDE) {
         p_glUniform1i(loc_stp_pass, 0);
@@ -4722,7 +4740,7 @@ static void emit_batch_draw_calls(int field_wing_mode) {
             p_glDisable(GL_DEPTH_TEST);
             p_glDepthMask(GL_FALSE);
         }
-        p_glDrawArrays(batch_state.mode, 0, batch_count);
+        p_glDrawArrays(batch_state.mode, first_vert, batch_count);
         return;
     }
     if (batch_state.textured && batch_state.semi) {
@@ -4741,7 +4759,7 @@ static void emit_batch_draw_calls(int field_wing_mode) {
             p_glDisable(GL_DEPTH_TEST);
             p_glDepthMask(GL_FALSE);
         }
-        p_glDrawArrays(batch_state.mode, 0, batch_count);
+        p_glDrawArrays(batch_state.mode, first_vert, batch_count);
 
         /* Pass 2: semi-transparent STP pixels (bit 15 = 1). */
         /* A mixed chrome sample can touch both passes. Defer the mask write
@@ -4758,7 +4776,7 @@ static void emit_batch_draw_calls(int field_wing_mode) {
             p_glDisable(GL_DEPTH_TEST);
             p_glDepthMask(GL_FALSE);
         }
-        p_glDrawArrays(batch_state.mode, 0, batch_count);
+        p_glDrawArrays(batch_state.mode, first_vert, batch_count);
     } else {
         p_glUniform1i(loc_stp_pass, 0);
         if (chrome) apply_chrome_blend(0, 0);
@@ -4773,7 +4791,7 @@ static void emit_batch_draw_calls(int field_wing_mode) {
             p_glDisable(GL_DEPTH_TEST);
             p_glDepthMask(GL_FALSE);
         }
-        p_glDrawArrays(batch_state.mode, 0, batch_count);
+        p_glDrawArrays(batch_state.mode, first_vert, batch_count);
     }
 }
 
@@ -4811,11 +4829,12 @@ void gl_backend_flush(void) {
             have_wp = 1;
     }
 
-    /* In World Map (mode 3) 16:9 Hor+ fast-forward, gl_backend_present_wide()
-     * blits native_wp->fbo directly, so skip the redundant main-FBO draw. */
+    /* In World Map (mode 3) 16:9 Hor+, gl_backend_present_wide() blits
+     * native_wp->fbo directly (and gl_copy/capture_fb_sample sync from wp->fbo),
+     * so skip the redundant main-FBO draw on both native and interpolated frames. */
     const int skip_main_fbo = (have_wp &&
-        ((fast_forward_on && batch_state.game_mode == 3) ||
-         (interp_subframe_on && (batch_state.game_mode == 2 || batch_state.game_mode == 3))));
+        (batch_state.game_mode == 3 ||
+         (interp_subframe_on && batch_state.game_mode == 2)));
 
     const float sub_ox = (interp_subframe_on && batch_state.write_depth != 2) ? interp_subframe_ofs_x : 0.0f;
     const float sub_oy = (interp_subframe_on && batch_state.write_depth != 2) ? interp_subframe_ofs_y : 0.0f;
@@ -4875,16 +4894,18 @@ void gl_backend_flush(void) {
     }
 
     p_glBindVertexArray(vao);
-    p_glBindBuffer(GL_ARRAY_BUFFER, vbo);
-    p_glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)((size_t)batch_count * sizeof(GlVtx)), batch_verts);
+    GLint first_vert = 0;
+    int uploaded = 0;
 
     p_glEnable(GL_SCISSOR_TEST);
     if (!skip_main_fbo) {
+        first_vert = vbo_upload(batch_verts, batch_count);
+        uploaded = 1;
         p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
         p_glViewport(0, 0, VRAM_W * fbo_scale, VRAM_H * fbo_scale);
         p_glScissor(ax0 * fbo_scale, ay0 * fbo_scale,
                     (ax1 - ax0 + 1) * fbo_scale, (ay1 - ay0 + 1) * fbo_scale);
-        emit_batch_draw_calls(0);
+        emit_batch_draw_calls(0, first_vert);
     }
 
     /* Mirror native 3D Field (mode 1), Battle (mode 2) & World Map (mode 3)
@@ -4910,16 +4931,19 @@ void gl_backend_flush(void) {
             for (int i = 0; i < batch_count; i++) {
                 batch_verts[i].x = cx + (batch_verts[i].x - cx) * sx;
             }
-            p_glBufferSubData(GL_ARRAY_BUFFER, 0,
-                              (GLsizeiptr)((size_t)batch_count * sizeof(GlVtx)), batch_verts);
+            first_vert = vbo_upload(batch_verts, batch_count);
+            uploaded = 1;
             if (is_wm_swirl_mesh) {
                 p_glActiveTexture(GL_TEXTURE0);
                 p_glBindTexture(GL_TEXTURE_2D, fb_sample_wide_tex);
             }
         } else if (batch_state.game_mode != 1 &&
                    spread_wide_batch(wp->fx, wp->fy, wp->fw, wp->fh, batch_state.textured)) {
-            p_glBufferSubData(GL_ARRAY_BUFFER, 0,
-                              (GLsizeiptr)((size_t)batch_count * sizeof(GlVtx)), batch_verts);
+            first_vert = vbo_upload(batch_verts, batch_count);
+            uploaded = 1;
+        } else if (!uploaded) {
+            first_vert = vbo_upload(batch_verts, batch_count);
+            uploaded = 1;
         }
         p_glBindFramebuffer(GL_FRAMEBUFFER, wp->fbo);
         p_glViewport(0, 0, VRAM_W * fbo_scale, VRAM_H * fbo_scale);
@@ -4929,7 +4953,7 @@ void gl_backend_flush(void) {
             p_glUniform2f(loc_pos_offset, (float)(wp->margin_x - wp->fx) + sub_ox,
                           (float)(-wp->fy) + sub_oy);
         }
-        emit_batch_draw_calls(batch_state.game_mode == 1);
+        emit_batch_draw_calls(batch_state.game_mode == 1, first_vert);
     }
 
     if (loc_pos_offset >= 0) p_glUniform2f(loc_pos_offset, 0.0f, 0.0f);
@@ -5011,24 +5035,23 @@ static void tile_batch_flush(TileBatch *tb) {
         p_glActiveTexture(GL_TEXTURE0);
         p_glBindTexture(GL_TEXTURE_2D, tb->tex);
     }
-    p_glBufferSubData(GL_ARRAY_BUFFER, 0,
-                      (GLsizeiptr)((size_t)tb->count * sizeof(GlVtx)), batch_verts);
+    const GLint first_vert = vbo_upload(batch_verts, tb->count);
 
     if (tb->semi) {
         p_glUniform1i(loc_stp_pass, 1);
         apply_blend_state(0, 0);
         p_glDepthMask(GL_TRUE);
-        p_glDrawArrays(GL_TRIANGLES, 0, tb->count);
+        p_glDrawArrays(GL_TRIANGLES, first_vert, tb->count);
 
         p_glUniform1i(loc_stp_pass, 2);
         apply_blend_state(1, tb->abr);
         p_glDepthMask(GL_FALSE);
-        p_glDrawArrays(GL_TRIANGLES, 0, tb->count);
+        p_glDrawArrays(GL_TRIANGLES, first_vert, tb->count);
     } else {
         p_glUniform1i(loc_stp_pass, 0);
         apply_blend_state(0, 0);
         p_glDepthMask(GL_TRUE);
-        p_glDrawArrays(GL_TRIANGLES, 0, tb->count);
+        p_glDrawArrays(GL_TRIANGLES, first_vert, tb->count);
     }
 
     stat_wing_flushes++;
@@ -5215,7 +5238,7 @@ static void draw_bg_override_quad(const BgOverrideLayer *ol, const GlVtx q[6], i
     p_glUniform1i(loc_raw, raw);
 
     if (draw_base) {
-        p_glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)(sizeof(GlVtx) * 6u), q);
+        const GLint first_vert = vbo_upload(q, 6);
         p_glUniform1i(loc_is_override, 6); /* Premultiplied field background. */
         p_glBindTexture(GL_TEXTURE_2D, ol->tex);
         if (ol->semi) {
@@ -5227,7 +5250,7 @@ static void draw_bg_override_quad(const BgOverrideLayer *ol, const GlVtx q[6], i
             apply_blend_state(0, 0);
             p_glDepthMask(GL_TRUE);
         }
-        p_glDrawArrays(GL_TRIANGLES, 0, 6);
+        p_glDrawArrays(GL_TRIANGLES, first_vert, 6);
     }
 
     if (draw_em) {
@@ -5241,7 +5264,7 @@ static void draw_bg_override_quad(const BgOverrideLayer *ol, const GlVtx q[6], i
             eq[k].u = u[k];
             eq[k].v = v[k];
         }
-        p_glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)sizeof(eq), eq);
+        const GLint em_first = vbo_upload(eq, 6);
         p_glUniform1i(loc_is_override, 3);
         p_glUniform1i(loc_stp_pass, 0);
         if (loc_emissive_strength >= 0)
@@ -5249,7 +5272,7 @@ static void draw_bg_override_quad(const BgOverrideLayer *ol, const GlVtx q[6], i
         p_glBindTexture(GL_TEXTURE_2D, ol->emissive.tex);
         apply_blend_state(1, 1); /* Unlit additive: GL_ONE, GL_ONE */
         p_glDepthMask(GL_FALSE);
-        p_glDrawArrays(GL_TRIANGLES, 0, 6);
+        p_glDrawArrays(GL_TRIANGLES, em_first, 6);
     }
 }
 
@@ -5736,26 +5759,33 @@ static int capture_fb_sample(int src_x, int src_y, int src_w, int src_h, int wmo
     p_glDisable(GL_SCISSOR_TEST);
     p_glDisable(GL_STENCIL_TEST);
     p_glDisable(GL_BLEND);
-    p_glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
-    p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fb_sample_fbo);
-    p_glBlitFramebuffer(src_x * s, src_y * s, (src_x + src_w) * s, (src_y + src_h) * s,
-                        0, 0, src_w * s, src_h * s,
-                        GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    const WidePlane *swp = (widescreen_on && (wmode == 2 || wmode == 3))
+        ? wide_plane_find(src_x, src_y, src_w, src_h, wmode) : NULL;
+    if (wmode == 3 && swp && swp->fbo) {
+        p_glBindFramebuffer(GL_READ_FRAMEBUFFER, swp->fbo);
+        p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fb_sample_fbo);
+        p_glBlitFramebuffer(swp->margin_x * s, 0, (swp->margin_x + src_w) * s, src_h * s,
+                            0, 0, src_w * s, src_h * s,
+                            GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    } else {
+        p_glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+        p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fb_sample_fbo);
+        p_glBlitFramebuffer(src_x * s, src_y * s, (src_x + src_w) * s, (src_y + src_h) * s,
+                            0, 0, src_w * s, src_h * s,
+                            GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    }
 
     fb_sample_wide_valid = 0;
-    if (widescreen_on && (wmode == 2 || wmode == 3)) {
-        const WidePlane *swp = wide_plane_find(src_x, src_y, src_w, src_h, wmode);
-        if (swp && swp->fbo && swp->tex_w > 0 && swp->tex_h > 0 &&
-            ensure_sample_fbo(&fb_sample_wide_fbo, &fb_sample_wide_tex,
-                              &fb_sample_wide_w, &fb_sample_wide_h,
-                              swp->tex_w, swp->tex_h)) {
-            p_glBindFramebuffer(GL_READ_FRAMEBUFFER, swp->fbo);
-            p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fb_sample_wide_fbo);
-            p_glBlitFramebuffer(0, 0, swp->tex_w, swp->tex_h,
-                                0, 0, swp->tex_w, swp->tex_h,
-                                GL_COLOR_BUFFER_BIT, GL_NEAREST);
-            fb_sample_wide_valid = 1;
-        }
+    if (swp && swp->fbo && swp->tex_w > 0 && swp->tex_h > 0 &&
+        ensure_sample_fbo(&fb_sample_wide_fbo, &fb_sample_wide_tex,
+                          &fb_sample_wide_w, &fb_sample_wide_h,
+                          swp->tex_w, swp->tex_h)) {
+        p_glBindFramebuffer(GL_READ_FRAMEBUFFER, swp->fbo);
+        p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fb_sample_wide_fbo);
+        p_glBlitFramebuffer(0, 0, swp->tex_w, swp->tex_h,
+                            0, 0, swp->tex_w, swp->tex_h,
+                            GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        fb_sample_wide_valid = 1;
     }
 
     p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -6401,13 +6431,14 @@ static int gl_copy(int sx, int sy, int dx, int dy, int w, int h) {
             p_glDisable(GL_SCISSOR_TEST);
             p_glDisable(GL_STENCIL_TEST);
             p_glDisable(GL_BLEND);
-            /* Sync World Map wide_plane center into fbo before fbo->fbo copy so
-             * skip_main_fbo (Ctrl+F12 / F10) never leaves stale pixels in fbo. */
-            if (wmode == 3 && ws_p && ws_p->fbo &&
-                sx == ws_p->fx && sy == ws_p->fy && w == ws_p->fw && h == ws_p->fh) {
+            /* Sync World Map wide_plane region into fbo before fbo->fbo copy so
+             * skip_main_fbo never leaves stale pixels in fbo. */
+            if (wmode == 3 && ws_p && ws_p->fbo) {
+                const int wsx0 = sx - ws_p->fx + ws_p->margin_x;
+                const int wsy0 = sy - ws_p->fy;
                 p_glBindFramebuffer(GL_READ_FRAMEBUFFER, ws_p->fbo);
                 p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
-                p_glBlitFramebuffer(ws_p->margin_x * s, 0, (ws_p->margin_x + w) * s, h * s,
+                p_glBlitFramebuffer(wsx0 * s, wsy0 * s, (wsx0 + w) * s, (wsy0 + h) * s,
                                     sx * s, sy * s, (sx + w) * s, (sy + h) * s,
                                     GL_COLOR_BUFFER_BIT, GL_NEAREST);
             }
@@ -6587,8 +6618,8 @@ void psx_gpu_ot_begin(const unsigned int *ot) {
     {
         const int cur_mode = gl_scene_current_mode();
         ot_skip_soft_fallback = (backend_active &&
-            ((fast_forward_on && cur_mode == 3) ||
-             (interp_subframe_on && (cur_mode == 1 || cur_mode == 2 || cur_mode == 3)))) ? 1 : 0;
+            (cur_mode == 3 ||
+             (interp_subframe_on && (cur_mode == 1 || cur_mode == 2)))) ? 1 : 0;
     }
     ot_bg_active = 1;
     ot_bg_pass = bg_pass_for_draw(ax0, ay0);
@@ -6732,9 +6763,8 @@ void gl_backend_sync_display(int dx, int dy, int dw, int dh) {
         if (loc_pos_offset >= 0) p_glUniform2f(loc_pos_offset, 0.0f, 0.0f);
 
         p_glBindVertexArray(vao);
-        p_glBindBuffer(GL_ARRAY_BUFFER, vbo);
-        p_glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)sizeof(q), q);
-        p_glDrawArrays(GL_TRIANGLES, 0, 6);
+        const GLint first_vert = vbo_upload(q, 6);
+        p_glDrawArrays(GL_TRIANGLES, first_vert, 6);
         p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
     }
 
@@ -6839,7 +6869,10 @@ int gl_backend_init(const Gp0Backend *fallback) {
     p_glGenBuffers(1, &vbo);
     p_glBindVertexArray(vao);
     p_glBindBuffer(GL_ARRAY_BUFFER, vbo);
-    p_glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)sizeof(batch_verts), NULL, GL_STREAM_DRAW);
+    p_glBufferData(GL_ARRAY_BUFFER,
+                   (GLsizeiptr)((size_t)VBO_RING_VERTS * sizeof(GlVtx)),
+                   NULL, GL_STREAM_DRAW);
+    vbo_vert_offset = 0;
     p_glEnableVertexAttribArray(0);
     p_glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, (GLsizei)sizeof(GlVtx),
                             (const void *)offsetof(GlVtx, x));
@@ -6930,6 +6963,7 @@ void gl_backend_shutdown(void) {
     if (vbo && p_glDeleteBuffers) {
         p_glDeleteBuffers(1, &vbo);
         vbo = 0;
+        vbo_vert_offset = 0;
     }
     if (vao && p_glDeleteVertexArrays) {
         p_glDeleteVertexArrays(1, &vao);
@@ -7169,7 +7203,8 @@ int gl_backend_overrides_enabled(void) {
 
 void gl_backend_set_fast_forward(int on) {
     fast_forward_on = on ? 1 : 0;
-    if (!fast_forward_on && !interp_subframe_on)
+    if (!fast_forward_on && !interp_subframe_on &&
+        !(ot_bg_active && backend_active && gl_scene_current_mode() == 3))
         ot_skip_soft_fallback = 0;
 }
 
@@ -7180,7 +7215,8 @@ void gl_backend_set_interp_subframe(int on) {
     } else {
         interp_subframe_ofs_x = 0.0f;
         interp_subframe_ofs_y = 0.0f;
-        if (!fast_forward_on)
+        if (!fast_forward_on &&
+            !(ot_bg_active && backend_active && gl_scene_current_mode() == 3))
             ot_skip_soft_fallback = 0;
     }
     bg_subframe_source.count = 0;
@@ -7401,8 +7437,8 @@ static void draw_flat_fades(const BgFadeQuad *fades, int fade_count,
                 { p3rx, p3ry, 0.0f, 0.0f, 0.0f, fq->r2, fq->g2, fq->b2, 255 },
                 { p3lx, p3ly, 0.0f, 0.0f, 0.0f, fq->r2, fq->g2, fq->b2, 255 }
             };
-            p_glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)sizeof(wq_v), wq_v);
-            p_glDrawArrays(GL_TRIANGLES, 0, 18);
+            const GLint first_vert = vbo_upload(wq_v, 18);
+            p_glDrawArrays(GL_TRIANGLES, first_vert, 18);
         } else {
             GlVtx fq_v[6] = {
                 { 0.0f,    0.0f,   0.0f, 0.0f, 0.0f, fq->r, fq->g, fq->b, 255 },
@@ -7412,8 +7448,8 @@ static void draw_flat_fades(const BgFadeQuad *fades, int fade_count,
                 { 1024.0f, 512.0f, 0.0f, 0.0f, 0.0f, fq->r, fq->g, fq->b, 255 },
                 { 0.0f,    512.0f, 0.0f, 0.0f, 0.0f, fq->r, fq->g, fq->b, 255 }
             };
-            p_glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)sizeof(fq_v), fq_v);
-            p_glDrawArrays(GL_TRIANGLES, 0, 6);
+            const GLint first_vert = vbo_upload(fq_v, 6);
+            p_glDrawArrays(GL_TRIANGLES, first_vert, 6);
         }
     }
 
@@ -8598,9 +8634,8 @@ int gl_backend_present_wide(int dx, int dy, int dw, int dh,
             p_glBindTexture(GL_TEXTURE_2D, field_wp->depth_tex);
 
             p_glBindVertexArray(vao);
-            p_glBindBuffer(GL_ARRAY_BUFFER, vbo);
-            p_glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)((size_t)wq_verts * sizeof(GlVtx)), wq);
-            p_glDrawArrays(GL_TRIANGLES, 0, wq_verts);
+            const GLint first_vert = vbo_upload(wq, wq_verts);
+            p_glDrawArrays(GL_TRIANGLES, first_vert, wq_verts);
 
             p_glActiveTexture(GL_TEXTURE1);
             p_glBindTexture(GL_TEXTURE_2D, 0);
@@ -8762,9 +8797,8 @@ static void dbg_flush_lines(GlVtx *verts, int count, int dx, int dy, int dw, int
     if (loc_pos_offset >= 0) p_glUniform2f(loc_pos_offset, 0.0f, 0.0f);
 
     p_glBindVertexArray(vao);
-    p_glBindBuffer(GL_ARRAY_BUFFER, vbo);
-    p_glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)((size_t)count * sizeof(GlVtx)), verts);
-    p_glDrawArrays(GL_LINES, 0, count);
+    const GLint first_vert = vbo_upload(verts, count);
+    p_glDrawArrays(GL_LINES, first_vert, count);
 
     p_glDisable(GL_SCISSOR_TEST);
     p_glDisable(GL_STENCIL_TEST);
