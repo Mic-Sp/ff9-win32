@@ -30,12 +30,12 @@
   - Offline generator `tools/generate_hd_font.py` decrypting Steam's `TBUDGoStd-Bold` from `p_fa.mpc` into 4× RG-mask atlases (`R` = fill, `G` = outline): `font_atlas.png` + `font_metrics.tsv` (178 glyphs) and `ui_digits_atlas.png` + `ui_digits_metrics.tsv` (258 sprites including large/small digits, `HP`/`MP`/`G`/`Lv`, `HELP`, `ui_buildLabel`, `SPRT_8` small glyphs, and `UI_SPRITE_TIME` / `icon_TIME` `0xB1`).
   - Async `mod_worker` loading and `HD_FONT_OVERRIDE` shader branch in `port/win32/gl_backend.c` reading live `(fill, outline)` RGB values from `psx_vram` across `(0x380, 0x100)` and `(0x3C0, 0x100)`.
   - Bespoke Title Screen TIM artwork (`TITLE_IMG_NEW_GAME` / `TITLE_IMG_CONTINUE` in `title_menu.c`) intentionally left native PS1.
+- [x] **Alpha Packaging & Launcher UX** — Integrate `tools/generate_hd_font.py` output into release/packaging (keeping `ff9_asset_importer.exe` strictly `KERNEL32.dll` + `msvcrt.dll` only) and run a clean-room end-to-end test from a fresh folder with no `mods/` directory.
 
 ## Current Priority Queue (Next Up)
 
 - [ ] **Verification** — Live in-game smoke test of an actual Tetra Master match (`ovl_0d/tm_game.c` board tiling, flips, arrows, blocks) and final Stage F2 regression sweep across battle HUD, Items/Abilities, and `F11` / `Shift+F11` / `F7` toggles.
 - [ ] **Optional UI Polish (Stage F3)** — Window borders, corners, scrollbars, and ATB/HP/MP gauge bars on `VRAM_UI_SHEET (0x3C0, 0x100)` (plus optional 4× upscale for Title Screen TIM artwork).
-- [ ] **Alpha Packaging & Launcher UX** — Integrate `tools/generate_hd_font.py` output into release/packaging (keeping `ff9_asset_importer.exe` strictly `KERNEL32.dll` + `msvcrt.dll` only) and run a clean-room end-to-end test from a fresh folder with no `mods/` directory.
 
 ## Planned / Up Next
 
@@ -46,7 +46,7 @@
 
 ### Phase 1: Quick Wins
 
-- [ ] In-game Quick Menu (M)
+- [x] In-game Quick Menu (M)
 - [ ] Persistent in-game settings extending `ff9_config.ini` (S)
 - [ ] Vibration, in-game key rebinding, button icons, and FXAA/SMAA (S each)
 - [x] Speed toggle with normal-tempo music (M) — Hold `Tab` for 3× gameplay with a decoupled 60 Hz audio clock that keeps music and SFX at 1×.
@@ -75,7 +75,7 @@
 - [ ] ★ Relit scene pack built on upscaled backgrounds (M, growing per area)
 - [ ] Higher-precision vertices and perspective-correct textures (L)
 - [ ] Mod tab and optional DuckStation texture pack support (M)
-- [ ] **Native Steam/GOG asset importer tool** — Parse and convert user-supplied Steam/GOG FF9 backgrounds, textures, models, and animations into `ff9-win32`'s `./mods/` override format (L)
+- [x] **Native Steam/GOG asset importer tool** — Parse and convert user-supplied Steam/GOG FF9 backgrounds, textures, models, and animations into `ff9-win32`'s `./mods/` override format (L)
 - [ ] **Moguri Mod asset importer tool** — Map and convert user-supplied Moguri Mod HD backgrounds, layer metadata, and texture overrides into `./mods/backgrounds/` and `./mods/textures/` (L)
 - [ ] Verify World Map Hor+ skybox and horizon, fog, terrain pop-in, minimap and compass, and transitions
 - [ ] Validate battle Vivi (`5415.glb` / `5415.json`) and field Vivi (`8.glb`)

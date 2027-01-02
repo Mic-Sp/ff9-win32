@@ -12,7 +12,7 @@
  *       OT[B]/work->ot[B]/prims[B] hold tick T waiting for btl_endFrame(),
  *       and OT[B ^ 1]/work->ot[B ^ 1]/prims[B ^ 1] are completely idle.
  *     - VBlank 0 (sub == 0): render lerp(T - 2, T - 1, 1/4) into drawEnv[B]
- *                            using idle OT[B ^ 1] + 60 Hz UI overlay.
+ *                            using idle OT[B ^ 1], before the VBlank UI draw.
  *     - VBlank 1 (sub == 1): same at alpha = 2/4.
  *     - VBlank 2 (sub == 2): same at alpha = 3/4.
  *     - VBlank 3 (sub == 3): VSync(0) flips naturally to drawEnv[B ^ 1]
@@ -33,11 +33,14 @@
 #include "gl_backend.h"
 #include "gl_battle_interp.h"
 #include "gl_scene.h"
+#include "gp0.h"
 
 /* Avoid <math.h> conflicts with psyq.h declarations. */
 extern float sqrtf(float);
 extern float acosf(float);
 extern float sinf(float);
+
+extern const u32 *psx_gpu_packet;
 
 /* Overlay 0x0B functions linked with the o0b_ namespace prefix. */
 extern u8 *o0b_btlbg_draw(MATRIX *view, s32 bgData, s32 prim, u32 *ot, s32 bgOt);
@@ -108,6 +111,7 @@ static BtlInterpSnap snap_t0;
 static int cycle_active;
 static int cycle_sub;
 static int in_subframe;
+static int subframe_redrawn;
 
 static inline float fabs_f32(float v) {
     return (v < 0.0f) ? -v : v;
@@ -500,11 +504,16 @@ void gl_battle_interp_reset(void) {
     cycle_active = 0;
     cycle_sub = 0;
     in_subframe = 0;
+    subframe_redrawn = 0;
     gl_scene_clear_battle_interp_cam();
 }
 
 int gl_battle_interp_in_subframe(void) {
     return in_subframe;
+}
+
+int gl_battle_interp_subframe_redrawn(void) {
+    return subframe_redrawn;
 }
 
 void gl_battle_interp_on_vsync_begin(unsigned int frames) {
@@ -529,6 +538,7 @@ void gl_battle_interp_on_vsync_begin(unsigned int frames) {
 void gl_battle_interp_render_subframe(int fast_forward) {
     const int sub = cycle_sub;
     cycle_sub++;
+    subframe_redrawn = 0;
 
     if (!btl_interp_on || fast_forward) return;
     if (!cycle_active || sub < 0 || sub > 2) return;
@@ -565,10 +575,14 @@ void gl_battle_interp_render_subframe(int fast_forward) {
                          iabs32(snap_t1.proj_dist - snap_t2.proj_dist) > BTL_INTERP_CAM_SNAP_PROJ);
 
     MATRIX interp_view;
-    s32 interp_proj;
-    if (cam_cut) {
-        interp_view = snap_t1.view_mat;
-        interp_proj = snap_t1.proj_dist;
+    const s32 interp_proj = cam_cut ? snap_t1.proj_dist : lerp_s32(snap_t2.proj_dist, snap_t1.proj_dist, alpha);
+    const MATRIX *view0 = &snap_t2.view_mat;
+    const MATRIX *view1 = &snap_t1.view_mat;
+    const int same_view = __builtin_memcmp(view0->m, view1->m, sizeof(view1->m)) == 0 &&
+                          __builtin_memcmp(view0->t, view1->t, sizeof(view1->t)) == 0;
+    /* Rebuilding an unchanged fixed-point view can shift projected pixels between subframes and VBlank 3. */
+    if (cam_cut || same_view) {
+        interp_view = *view1;
     } else {
         BtlQuat iq = quat_slerp(snap_t2.cam_q, snap_t1.cam_q, alpha);
         float ieye[3] = {
@@ -583,7 +597,6 @@ void gl_battle_interp_render_subframe(int fast_forward) {
         interp_view.t[0] = round_f32(-(r[0][0] * ieye[0] + r[0][1] * ieye[1] + r[0][2] * ieye[2]));
         interp_view.t[1] = round_f32(-(r[1][0] * ieye[0] + r[1][1] * ieye[1] + r[1][2] * ieye[2]));
         interp_view.t[2] = round_f32(-(r[2][0] * ieye[0] + r[2][1] * ieye[1] + r[2][2] * ieye[2]));
-        interp_proj = lerp_s32(snap_t2.proj_dist, snap_t1.proj_dist, alpha);
     }
 
     /* Save all globals mutated during scene submission. */
@@ -595,6 +608,15 @@ void gl_battle_interp_render_subframe(int fast_forward) {
     const s32 saved_bg_sky = g_btlbgSkyAngle;
     const Unk801051F0 saved_banner = g_btlBanner;
     const BtlPopupRing saved_popups = battle->popups;
+    const u32 *const saved_gpu_packet = psx_gpu_packet;
+    Gp0Saved saved_gp0;
+    gp0_save(&saved_gp0);
+
+    int draw_x, draw_y, draw_w, draw_h;
+    psx_gpu_draw_area(&draw_x, &draw_y, &draw_w, &draw_h);
+    DRAWENV restore_env = g_gameState->drawEnv[idle];
+    restore_env.clip = (RECT){draw_x, draw_y, draw_w, draw_h};
+    restore_env.isbg = 0;
 
     /* Apply interpolated camera and unit poses. */
     gd->viewMatrix = interp_view;
@@ -624,6 +646,10 @@ void gl_battle_interp_render_subframe(int fast_forward) {
     /* Build scene into the idle ordering table & primitive buffer, targeting
      * drawEnv[orig_drawBuf] (currently displayed on screen). */
     gd->drawBuf = idle;
+    unsigned int *const saved_main_ot = psx_main_ot;
+    const unsigned int saved_main_ot_n = psx_main_ot_n;
+    const unsigned int saved_ot_slot = psx_ot_slot;
+    const unsigned int saved_ot_gen = psx_ot_generation;
     ClearOTagR(gd->ot[idle] - OT_PAD, OT_LEN + 2 * OT_PAD);
     ClearOTagR((u32 *)work->ot[idle], BTL_BG_OT_LEN);
     ClearOTagR((u32 *)o0b_btl_getBannerOt(idle), 1);
@@ -688,12 +714,17 @@ void gl_battle_interp_render_subframe(int fast_forward) {
     addPrim(&((u32 *)work->ot[idle])[BTL_BG_OT_LEN - 1], &g_btlFrameEndStp[idle].bgStp);
 
     gl_backend_set_interp_subframe(1);
-    DrawOTagEnv(&((u32 *)work->ot[idle])[BTL_BG_OT_LEN - 1], &g_gameState->drawEnv[orig_drawBuf]);
+    DRAWENV subframe_env = g_gameState->drawEnv[orig_drawBuf];
+    DrawOTagEnv(&((u32 *)work->ot[idle])[BTL_BG_OT_LEN - 1], &subframe_env);
     DrawOTag(&gd->ot[idle][OT_LAST]);
-    if (g_btluiState.enabled != 0 && g_btluiState.skipFrames == 0) {
-        DrawOTag(&g_ot[0x17]);
-    }
     gl_backend_flush();
+
+    /* Restore the main OT identity for the normal btl_endFrame() draw. */
+    psx_main_ot = saved_main_ot;
+    psx_main_ot_n = saved_main_ot_n;
+    psx_ot_slot = saved_ot_slot;
+    psx_ot_generation = saved_ot_gen;
+
     gl_backend_set_interp_subframe(0);
 
     in_subframe = 0;
@@ -717,8 +748,15 @@ void gl_battle_interp_render_subframe(int fast_forward) {
     gd->projDist = (s16)saved_proj;
     SetGeomScreen(gd->projDist);
     gd->drawBuf = orig_drawBuf;
+
+    /* Restore PutDrawEnv's cached framebuffer without clearing it, then restore the live registers. */
+    PutDrawEnv(&restore_env);
+    gp0_restore(&saved_gp0);
+    psx_gpu_packet = saved_gpu_packet;
+    subframe_redrawn = 1;
 }
 
 void gl_battle_interp_post_present(void) {
+    subframe_redrawn = 0;
     gl_scene_clear_battle_interp_cam();
 }

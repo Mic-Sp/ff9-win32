@@ -1,7 +1,18 @@
 #include "ovl_0b.h"
 #if defined(_WIN32) && defined(PORT_SINGLE_SCREEN)
 #include "ui_sprite.h"
+extern int gl_backend_is_active(void);
+extern int gl_battle_interp_enabled(void);
+extern int gl_battle_interp_subframe_redrawn(void);
 #endif
+
+static inline s32 btlui_skipPanelBackdrop(void) {
+#if defined(_WIN32) && defined(PORT_SINGLE_SCREEN)
+    return gl_battle_interp_enabled() && gl_backend_is_active() && g_gameState->vsyncMode == 4;
+#else
+    return 0;
+#endif
+}
 
 void btlui_vsync(void) {
     GameData *gd;
@@ -302,6 +313,7 @@ void btlui_update(void) {
 
 void btlui_cacheFrame(void) {
     if (g_btluiState.frameReady != 0) {
+        /* Skipped subframe redraws still need the endpoint's backdrop strips. */
         btlui_cacheRows();
         btlui_cacheCmdIcons();
         btlui_cacheHeader();
@@ -309,9 +321,11 @@ void btlui_cacheFrame(void) {
 }
 
 void btlui_drawCached(void) {
-    btlui_drawCachedRows();
-    btlui_drawCachedCmdIcons();
-    btlui_drawCachedHeader();
+    if (!btlui_skipPanelBackdrop()) {
+        btlui_drawCachedRows();
+        btlui_drawCachedCmdIcons();
+        btlui_drawCachedHeader();
+    }
 }
 
 void btlui_onVsync(void) {
@@ -3363,7 +3377,11 @@ void btlui_drawPanelHighlight(void) {
     POLY_G4 *prim;
     s32 y;
     s32 rowOfs = 4;
-    if (row != 0xFF && g_btluiFrameReady != 0) {
+    s32 redrawHighlight = g_btluiFrameReady != 0;
+#if defined(_WIN32) && defined(PORT_SINGLE_SCREEN)
+    redrawHighlight |= gl_battle_interp_subframe_redrawn();
+#endif
+    if (row != 0xFF && redrawHighlight) {
         y = g_btluiPanel->y + (row * BTLUI_PANEL_ROW_H + rowOfs);
         prim = &g_btluiPrims->highlight[g_drawBufs.cur];
         prim->y0 = prim->y1 = y;

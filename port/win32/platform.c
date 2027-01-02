@@ -1398,6 +1398,10 @@ void plat_vsync_begin(unsigned int frames) {
     gl_field_interp_on_vsync_begin(frames);
 }
 
+void plat_before_vsync_callback(void) {
+    gl_battle_interp_render_subframe(fast_forward_active());
+}
+
 void plat_wait_frame(void) {
     static double deadline;
     static double next_audio_log;
@@ -1429,7 +1433,6 @@ void plat_wait_frame(void) {
         ff_skip = 0;
         if (!ff) {
             gl_world_interp_render_subframe(vsync_sub_frame, vsync_total_frames, ff);
-            gl_battle_interp_render_subframe(ff);
             gl_field_interp_render_subframe(vsync_sub_frame, vsync_total_frames, ff);
         }
         present();

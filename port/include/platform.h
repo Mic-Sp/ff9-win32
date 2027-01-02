@@ -14,6 +14,9 @@ void plat_audio_update(void);
  * working count toward them, as the PS1's VSync(n) counts them, so a slow frame doesn't wait again (DS display.c). */
 void plat_vsync_begin(unsigned int frames);
 
+/* Draw any platform scene work that must precede the game's VBlank callback. */
+void plat_before_vsync_callback(void);
+
 /* Called once the PS1 memory (VRAM/SPU shadows) is allocated: platform video setup. */
 void plat_video_init(void);
 

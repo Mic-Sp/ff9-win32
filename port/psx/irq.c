@@ -271,6 +271,8 @@ int psx_frame_early(void) {
     return 1;
 }
 
+__attribute__((weak)) void plat_before_vsync_callback(void) {}
+
 void psx_frame(void) {
     port_canary("game code before psx_frame");
     polls = 0;
@@ -293,6 +295,7 @@ void psx_frame(void) {
         vblanks++;
         psx_pad_update();
         if (vsync_cb) {
+            plat_before_vsync_callback();
             vsync_cb();
         }
         port_canary("VSync callback");

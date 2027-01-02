@@ -13,5 +13,7 @@ void gl_battle_interp_on_vsync_begin(unsigned int frames);
 void gl_battle_interp_render_subframe(int fast_forward);
 void gl_battle_interp_post_present(void);
 int gl_battle_interp_in_subframe(void);
+/* True after the current VBlank's scene redraw completes, through presentation. */
+int gl_battle_interp_subframe_redrawn(void);
 
 #endif

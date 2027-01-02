@@ -115,18 +115,46 @@ bool disc_image_present(const std::string &dir, int disc) {
     return !dir.empty() && file_present(dir + "\\raw\\FF9 CD" + std::to_string(disc) + ".img");
 }
 
-std::string select_game_data(const std::string &exe_dir, const std::string &saved_data) {
-    const std::string saved = absolute_path(saved_data);
-    if (disc_image_present(saved, 1)) return saved;
+bool directory_present(const std::string &path) {
+    const DWORD attrs = GetFileAttributesA(path.c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY);
+}
 
-    const std::string local = exe_dir + "\\data";
-    const std::string dev = absolute_path(exe_dir + "\\..\\..\\decomp\\disks\\us");
-    for (const auto &candidate : {local, dev}) {
+std::string select_game_root(const std::string &exe_dir) {
+    // A build/win32 launcher shares the checkout's mods and saves with the CLI.
+    const std::string root = absolute_path(exe_dir + "\\..\\..");
+    if (root.empty()) return exe_dir;
+    if (file_present(root + "\\port\\win32\\platform.c")) return root;
+
+    if (directory_present(exe_dir + "\\mods") &&
+        (disc_image_present(exe_dir + "\\disks\\us", 1) || disc_image_present(exe_dir + "\\data", 1)))
+        return exe_dir;
+
+    if (directory_present(root + "\\mods") && disc_image_present(root + "\\disks\\us", 1))
+        return root;
+    return exe_dir;
+}
+
+std::string select_game_data(const std::string &exe_dir, const std::string &cwd,
+                             const std::string &saved_data) {
+    if (!saved_data.empty()) {
+        const bool rooted = saved_data[0] == '\\' || saved_data[0] == '/' ||
+                            (saved_data.size() > 1 && saved_data[1] == ':');
+        const std::string path = rooted ? saved_data : cwd + "\\" + saved_data;
+        const std::string full = absolute_path(path);
+        if (!rooted && cwd != exe_dir && !directory_present(full)) {
+            const std::string beside_exe = absolute_path(exe_dir + "\\" + saved_data);
+            if (directory_present(beside_exe)) return beside_exe;
+        }
+        return full.empty() ? path : full;
+    }
+
+    for (const auto &candidate : {exe_dir + "\\data", cwd + "\\data"}) {
         if (disc_image_present(candidate, 1) && disc_image_present(candidate, 2) &&
             disc_image_present(candidate, 3) && disc_image_present(candidate, 4))
             return candidate;
     }
-    return local;
+    return cwd + "\\disks\\us";
 }
 
 Settings read_settings(const std::string &ini) {
@@ -1195,12 +1223,10 @@ void asset_importer_panel(SDL_Window *window, const std::string &cwd, Settings &
 void show_launcher(SDL_Window *window, const std::string &dir) {
     const std::string ini = dir + "\\ff9_config.ini";
     const std::string exe = dir + "\\ff9.exe";
-    // Source-tree runs use the same saves/ and mods/ as the documented CLI.
-    std::string cwd = absolute_path(dir + "\\..\\..");
-    if (!file_present(cwd + "\\port\\win32\\platform.c")) cwd = dir;
+    const std::string cwd = select_game_root(dir);
 
     Settings s = read_settings(ini);
-    s.data = select_game_data(dir, s.data);
+    s.data = select_game_data(dir, cwd, s.data);
     s.source = absolute_path(s.source);
     if (!s.steam_dir.empty()) s.steam_dir = absolute_path(s.steam_dir);
     {
