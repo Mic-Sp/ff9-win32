@@ -48,7 +48,7 @@ enum {
     TEX_GL_SLOTS = 512,
     TEX_GL_MASK = TEX_GL_SLOTS - 1,
     TEX_GL_MAX_PROBE = 16,
-    PAGE_ARRAY_LAYERS = 256,
+    PAGE_ARRAY_LAYERS = 256, /* hard cap: GlVtx.a packs layer into uint8_t (v_layer = int(a_color.a * 255.0 + 0.5)) */
     DUMP_DEDUP_SLOTS = 4096,
     DUMP_DEDUP_MASK = DUMP_DEDUP_SLOTS - 1,
     DUMP_DEDUP_MAX_PROBE = 32,

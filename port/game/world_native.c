@@ -6,6 +6,15 @@
 #include "native_mesh.h"
 #include "model_texture.h"
 #include "port_hw.h"
+#include "gp0.h"
+#include <stddef.h>
+
+extern unsigned short *psx_vram;
+extern int psx_load_image_skip;
+extern int psx_gpu_walking(void);
+s32 o0c_wm_lerp(s32 from, s32 to, s32 t);
+void o0c_wm_depthCueClut(u16 *src, u16 *dst, s32 cue, s16 *backColor);
+void o0c_wm_setActorFog(EvtObject *act, s32 depth);
 
 #ifdef _WIN32
 int port_world_texture_dataset(void) {
@@ -82,4 +91,71 @@ PORT_OVERLAY_CODE(0c) void o0c_wm_drawBackdrop(s32 arg0, s32 arg1) {
     n.draw_y = g_gameState->drawEnv[g_gameState->gameData->drawBuf].clip.y;
     if (port_native_world_block(&n)) return;
     g_worldPrimPtr = o0c_wm_backdropFaces(arg0, g_worldPrimPtr, ot);
+}
+
+/* Override wm_setActorFog (ovl_0c w_movement.c) to skip redundant 16x1 CLUT LoadImage uploads
+ * during interpolated subframes (psx_load_image_skip) and when VRAM already holds identical bytes. */
+PORT_OVERLAY_CODE(0c) void o0c_wm_setActorFog(EvtObject *act, s32 depth) {
+    s16 col[3];
+    s32 t;
+    s32 cue;
+    s32 fogOff;
+    s32 fogBase;
+    s32 i;
+    s32 id;
+    WmPalAnim *palAnim;
+    RECT *rect;
+
+    id = act->modelId;
+    palAnim = g_gameState->gameData->ctx.world->obj->palAnims;
+    t = -act->pos.vy;
+    t -= 0xC1F;
+    t <<= 12;
+    t /= 2176;
+    if (t > ONE) {
+        t = ONE;
+    }
+    if (t < 0) {
+        t = 0;
+    }
+    fogOff = o0c_wm_lerp(g_worldWeatherData.work[0].fog[1].fogOffset, g_worldWeatherData.work[0].fog[0].fogOffset, t);
+    col[0] = o0c_wm_lerp(g_worldWeatherData.work[0].fog[1].color[0], g_worldWeatherData.work[0].fog[0].color[0], t);
+    col[1] = o0c_wm_lerp(g_worldWeatherData.work[0].fog[1].color[1], g_worldWeatherData.work[0].fog[0].color[1], t);
+    col[2] = o0c_wm_lerp(g_worldWeatherData.work[0].fog[1].color[2], g_worldWeatherData.work[0].fog[0].color[2], t);
+    SetFarColor((u8)col[0], (u8)col[1], (u8)col[2]);
+    if (psx_load_image_skip) {
+        return;
+    }
+    cue = (depth * 8 + (fogBase = fogOff - 0x8000)) >> 2;
+    if (cue < 0) {
+        cue = 0;
+    }
+    if (cue >= ONE) {
+        cue = 0xFFF;
+    }
+    for (i = 0; i < g_gameState->gameData->ctx.world->obj->palAnimCount; i++, palAnim++) {
+        if (palAnim->modelId == id) {
+            u16 *work = palAnim->workPal[*g_worldBufIndex];
+            if (cue < 0) {
+                cue = 0;
+            }
+            if (cue > ONE) {
+                cue = ONE;
+            }
+            o0c_wm_depthCueClut(palAnim->srcPal, work, cue, g_worldWeatherData.work[0].fxBackColor);
+            const int cx = (int)palAnim->clutX & 1023;
+            const int cy = (int)palAnim->clutY & 511;
+            if (psx_vram && !gp0_state.check_mask && !gp0_state.set_mask &&
+                !psx_gpu_walking() && cx + 16 <= 1024 &&
+                __builtin_memcmp(psx_vram + (size_t)cy * 1024u + (size_t)cx, work, 16 * sizeof(u16)) == 0) {
+                continue;
+            }
+            rect = (RECT *)g_worldPrimPtr;
+            rect->x = palAnim->clutX;
+            rect->y = palAnim->clutY;
+            rect->w = 16;
+            rect->h = 1;
+            LoadImage(rect, (u32 *)work);
+        }
+    }
 }

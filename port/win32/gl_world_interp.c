@@ -33,6 +33,7 @@ extern void o0c_wm_clearOT(void);
 extern void o0c_wm_lookAt(MATRIX *out, SVECTOR *eye, SVECTOR *target, VECTOR *up);
 extern void o0c_wm_updateDraw(void);
 extern void port_world_faces_reset_buf(int buf);
+extern int psx_load_image_skip;
 
 enum {
     WM_INTERP_MAX_ACTORS = 32,
@@ -304,7 +305,10 @@ void gl_world_interp_render_subframe(int sub_idx, int total_subs, int fast_forwa
     port_world_faces_reset_buf(shown);
 
     gl_backend_set_interp_subframe(1);
+    const int saved_load_image_skip = psx_load_image_skip;
+    psx_load_image_skip = 1;
     o0c_wm_updateDraw();
+    psx_load_image_skip = saved_load_image_skip;
     DrawOTagEnv(gd->ot[shown] + OT_LAST, &g_gameState->drawEnv[shown]);
     gl_backend_flush();
     port_world_faces_reset_buf(shown);

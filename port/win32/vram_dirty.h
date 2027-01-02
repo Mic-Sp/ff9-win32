@@ -1,6 +1,8 @@
 /* Standalone Win32 VRAM dirty-cell generation tracker.
  * Partitions 1024x512 PS1 VRAM into 32x32 halfword cells (32x16 = 512 cells)
- * and overrides the weak psx_vram_touch() hook in port/psx/gpu.c. */
+ * for texture/display rects, plus 16x1 halfword cells (64x512) for exact
+ * single-scanline CLUT dirty checks, overriding the weak psx_vram_touch() hook
+ * in port/psx/gpu.c. */
 #ifndef WIN32_VRAM_DIRTY_H
 #define WIN32_VRAM_DIRTY_H
 
