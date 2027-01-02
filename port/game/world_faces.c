@@ -36,6 +36,23 @@ typedef struct { u32 tag; u32 *head; u32 count; } WfChain;
 static WfChain wf_chains[2][WF_CHAINS];
 static int wf_nchains[2], wf_buf = -1;
 extern const unsigned char *psx_ot_marker_lo, *psx_ot_marker_hi;
+
+/* Per-OT-slot grouping when chains are unavailable (e.g. Win32 where wf_chains
+ * sits outside psx_ram's 16 MB 24-bit link window). Keeps each OT slot in exact
+ * draw order: [opaque POLY_G3 (0x30)] -> [textured POLY_GT3 (0x34)] ->
+ * [semi-transparent POLY_G3 (0x32)] -> previous slot head. */
+#define WF_OT_SLOTS 4096u
+enum { WF_KIND_OP = 0, WF_KIND_TER = 1, WF_KIND_FOG = 2 };
+typedef struct {
+    u32 gen;
+    u32 head;
+    u32 *op_tail;
+    u32 *ter_tail;
+} WfSlot;
+static WfSlot wf_slots[2][WF_OT_SLOTS];
+static u32 wf_slot_gen[2] = { 1, 1 };
+static const u32 *wf_slot_ot[2];
+static uintptr_t wf_last_pkt[2];
 /* the renderer's: a chain's packets drawn at once (1), or not taken (0: drawn one by one) */
 __attribute__((weak)) int port_terrain_chain(u32 *head, u32 count) { (void)head; (void)count; return 0; }
 /* (the scene drawn wide, psx_wide.h / GL 16:9 Hor+: a face is dropped only when all its vertices are left of the
@@ -70,13 +87,66 @@ void port_world_wide(int on) {
     port_world_wide_margin(on ? WIDE_X : 0);
 }
 
+static inline void wf_slots_reset_buf(int buf) {
+    buf &= 1;
+    if (++wf_slot_gen[buf] == 0) {
+        memset(wf_slots[buf], 0, sizeof wf_slots[buf]);
+        wf_slot_gen[buf] = 1;
+    }
+    wf_slot_ot[buf] = NULL;
+    wf_last_pkt[buf] = 0;
+}
+
 void port_world_faces_reset_buf(int buf) {
     buf &= 1;
     wf_nchains[buf] = 0;
+    wf_slots_reset_buf(buf);
     if (wf_buf == buf) wf_buf = -1;
 }
 
 static inline u32 *wf_ptr(u32 word) { return (u32 *)(((uintptr_t)psx_ram & 0xFF000000) | (word & 0xFFFFFF)); }
+
+static inline void wf_link_batched(u32 *slot, u32 otz, u32 *p, u32 len, int kind, WfSlot *slots, u32 gen) {
+    const u32 p_addr = (u32)(uintptr_t)p & 0xFFFFFF;
+    if (otz >= WF_OT_SLOTS) {
+        p[0] = (*slot & 0xFFFFFF) | (len << 24);
+        *slot = p_addr;
+        return;
+    }
+    WfSlot *s = &slots[otz];
+    if (s->gen != gen || (*slot & 0xFFFFFF) != s->head) {
+        s->gen = gen;
+        s->head = *slot & 0xFFFFFF;
+        s->op_tail = NULL;
+        s->ter_tail = NULL;
+    }
+    if (kind == WF_KIND_OP) {
+        p[0] = (*slot & 0xFFFFFF) | (len << 24);
+        *slot = p_addr;
+        s->head = p_addr;
+        if (!s->op_tail) s->op_tail = p;
+    } else if (kind == WF_KIND_TER) {
+        if (s->op_tail) {
+            p[0] = (s->op_tail[0] & 0xFFFFFF) | (len << 24);
+            s->op_tail[0] = (s->op_tail[0] & 0xFF000000u) | p_addr;
+        } else {
+            p[0] = (*slot & 0xFFFFFF) | (len << 24);
+            *slot = p_addr;
+            s->head = p_addr;
+        }
+        if (!s->ter_tail) s->ter_tail = p;
+    } else {
+        u32 *prev = s->ter_tail ? s->ter_tail : s->op_tail;
+        if (prev) {
+            p[0] = (prev[0] & 0xFFFFFF) | (len << 24);
+            prev[0] = (prev[0] & 0xFF000000u) | p_addr;
+        } else {
+            p[0] = (*slot & 0xFFFFFF) | (len << 24);
+            *slot = p_addr;
+            s->head = p_addr;
+        }
+    }
+}
 
 static inline void wf_link(u32 *slot, u32 *p, u32 len, WfChain *ch, int *nch) {
     WfChain *c = (WfChain *)(void *)wf_ptr(*slot);
@@ -143,16 +213,23 @@ static inline __attribute__((always_inline)) s32 wf_mesh(u8 *o, s32 pkt, s32 ot,
      * frame before the field, and the walk stopped at the first chain as a link outside known buffers: issue 14,
      * leaving field 1600 a second time) */
     const int buf = *g_worldBufIndex & 1;
+    const int use_chains = !(((uintptr_t)wf_chains ^ (uintptr_t)psx_ram) >> 24);
     if (psx_ot_marker_lo != (const unsigned char *)wf_chains) wf_buf = -1, wf_nchains[0] = wf_nchains[1] = 0;
     if (buf != wf_buf) {
         wf_buf = buf;
         wf_nchains[buf] = 0;
+        wf_slots_reset_buf(buf);
         psx_ot_marker_lo = (const unsigned char *)wf_chains;
         psx_ot_marker_hi = (const unsigned char *)(wf_chains + 2);
+    } else if (otp != wf_slot_ot[buf] || (uintptr_t)p < wf_last_pkt[buf]) {
+        wf_slots_reset_buf(buf);
     }
+    wf_slot_ot[buf] = otp;
     WfChain *const ch = wf_chains[buf];
-    int nch = ((uintptr_t)wf_chains ^ (uintptr_t)psx_ram) >> 24 ? WF_CHAINS : wf_nchains[buf];
+    int nch = use_chains ? wf_nchains[buf] : WF_CHAINS;
     int *const pn = &nch;
+    WfSlot *const slots = wf_slots[buf];
+    const u32 slot_gen = wf_slot_gen[buf];
     u32 s0, s1, s2;
     do {
         const u32 w = face[0];
@@ -191,7 +268,10 @@ static inline __attribute__((always_inline)) s32 wf_mesh(u8 *o, s32 pkt, s32 ot,
             p[1] = (fg0 & 0xFFFFFF) | (litOr ? 0x32000000 : 0x30000000);
             p[3] = fg1;
             p[5] = fg2;
-            wf_link(slot, p, 6, ch, pn);
+            if (use_chains)
+                wf_link(slot, p, 6, ch, pn);
+            else
+                wf_link_batched(slot, otz, p, 6, litOr ? WF_KIND_FOG : WF_KIND_OP, slots, slot_gen);
             p += 7;
         }
         if ((flags & WF_NEED_LIT) && !litOr) continue;
@@ -226,10 +306,14 @@ static inline __attribute__((always_inline)) s32 wf_mesh(u8 *o, s32 pkt, s32 ot,
         p[3] = uv0;
         p[6] = uv1;
         p[9] = uv2;
-        wf_link(slot, p, 9, ch, pn);
+        if (use_chains)
+            wf_link(slot, p, 9, ch, pn);
+        else
+            wf_link_batched(slot, otz, p, 9, WF_KIND_TER, slots, slot_gen);
         p += 10;
     } while (--n != 0);
-    if (nch <= WF_CHAINS && !(((uintptr_t)wf_chains ^ (uintptr_t)psx_ram) >> 24)) wf_nchains[buf] = nch;
+    wf_last_pkt[buf] = (uintptr_t)p;
+    if (nch <= WF_CHAINS && use_chains) wf_nchains[buf] = nch;
     gte_ldsxy3(s0, s1, s2); /* (the GTE as the last face left it) */
     gte_nclip();
     return (s32)(uintptr_t)p;
